@@ -1,34 +1,53 @@
-# Sound Drive 简体中文版
+# 模拟声浪安装与构建指南
 
-此分支仅提供模拟声浪 1.2.3 和配套音频服务 Sound Drive Audio。
+[返回项目首页](README.md)
 
-## 通过 MGU Store 安装
+本分支提供「模拟声浪」应用 **1.2.4** 和配套的后台服务 **Sound Drive Audio 1.2.3**。两者版本号不同是正常的。应用 1.2.4 调整了中文字库的打包方式，音频服务沿用 1.2.3。
 
-在 Settings → Add source 输入 `4utumnW1nd/sound-drive`，选择 `zh-cn` 分支，刷新后查找“模拟声浪”和 Sound Drive Audio。车机需支持 Python 源码构建与自动提供 SDK。若已安装原版，请先核对来源，避免重复安装同一声浪服务。
+## 通过 MGU Store 安装或更新
 
-## 离线预览
+车机上的 MGU Store 需要支持用 Python 从源码构建应用，并能自动提供宝马应用开发工具包（OAP SDK）。使用这种方式安装时，无需手动提取 SDK。
 
-在项目根目录运行以下命令。需要 Python 3 和 Node.js。构建会重新生成 dist/iconix_sounds 目录。
+1. 打开「设置 → 添加来源」（Settings → Add source），输入 `4utumnW1nd/sound-drive`。
+2. 选择 **`zh-cn`** 分支。已添加该分支的用户可直接进入下一步。
+3. 在「设置」中选择「立即检查」（Check now），刷新应用列表。
+4. 找到「模拟声浪」，核对来源和版本，安装或更新应用。确认配套的 Sound Drive Audio 服务已安装。
+
+如果已从其他来源安装过原版，请先核对现有应用的来源，避免重复安装。若系统标题正常、应用内的中文却显示为问号，请先确认应用已更新到 1.2.4。此版本将中文字库与其他字体一起打包，避免应用安装时因名称冲突而被分配新标识后漏装字库。
+
+## 在电脑上预览
+
+需要 Python 3 和 Node.js。在项目根目录运行以下命令。构建会重新生成 `dist/iconix_sounds` 目录。
 
 ~~~powershell
 python kit/tools/build.py iconix_sounds --language zh-CN --preview-only
 node kit/tools/test_sound_zh.js --preview
 ~~~
 
-预览图片位于 dist 目录。sound-wide.png 和 sound-split.png 对应宽屏与分屏。settings.png 展示设置首页。diagnosis、offline、details、calibration 分别展示音频诊断、服务离线、技术详情和音量校准。图片使用模拟车辆数据，不包含车机系统顶栏。
+预览图保存在 `dist` 目录，使用模拟车辆数据，不包含车机系统顶栏。文件名中的 `wide` 表示宽屏，`split` 表示分屏。
 
-## 车机包
+| 文件名 | 预览内容 |
+|---|---|
+| `sound-wide.png`、`sound-split.png` | 声浪选择和音量调节 |
+| `settings.png` | 设置首页 |
+| `diagnosis-*.png` | 音频诊断 |
+| `offline-*.png` | 音频服务离线时的提示 |
+| `details-*.png` | 技术详情 |
+| `calibration-*.png` | 音量校准 |
 
-离线预览不能安装。具备自有 BMW oap-sdk 的 index.js 和 package.json 后，将两者置于项目根目录的 oap-sdk 文件夹，再执行以下命令。
+## 在电脑上构建车机安装包
+
+离线预览仅供查看界面。要在电脑上生成可安装的车机包，请将自有 BMW OAP SDK 的 `index.js` 和 `package.json` 放在项目根目录的 `oap-sdk` 文件夹中，再运行以下命令。
 
 ~~~powershell
 python kit/tools/build.py iconix_sounds --language zh-CN
 ~~~
 
-应用仍依赖 Sound Drive Audio 1.2.3。当前未在车机上安装或验证。不要公开分发包含专有 SDK 的构建产物。
+生成的 `.mgu` 和 `.tgz` 文件位于 `dist` 目录。请勿公开分发包含宝马专有 SDK 的构建产物。
 
-## 维护与验证
+## 中文资源与验证
 
-- 词表位于 kit/runtime/locales/zh-CN.json。自 1.2.4 起，中文字库 kit/runtime/fonts/cjk.json 随运行时打包，使用 Noto Sans SC，许可文件在同一目录。新增字符时须同步更新字库。
-- 界面汉化保留声浪 ID、选项值和默认参数。服务返回的原始日志、设备名和错误码可能保留原文。
-- 本地中文渲染、音频路由、自启动与 ALSA 播放测试通过。
+- [简体中文词表](kit/runtime/locales/zh-CN.json) 存放界面译文。汉化保留了声浪标识、选项值和默认参数。服务日志、设备名和错误码可能保留原文。
+- [中文字库](kit/runtime/fonts/cjk.json) 使用 Noto Sans SC，详见[字库许可证](kit/runtime/fonts/OFL-NotoSansSC.txt)。新增译文时，请检查字库是否包含所需汉字。
+- [中文界面测试](kit/tools/test_sound_zh.js) 检查字形覆盖、绘图指令和设置值。[安装标识测试](kit/tools/test_sound_alias.py) 检查商店为应用标识添加数字后缀时，构建产物是否仍包含中文字库。
+- 本地已验证中文渲染、音频路由、自启动和音频播放。1.2.4 的中文字库修复仍待实车确认。

@@ -1,119 +1,93 @@
-# Sound Drive · 模拟声浪
+# 模拟声浪（Sound Drive）
 
-此分支只提供一个车机应用「模拟声浪」。Sound Drive Audio 是它依赖的后台音频服务，请一并保留。
+模拟声浪读取车辆的实时转速、发动机扭矩和车速，合成发动机声音，通过原车扬声器播放。踩下油门时，声浪逐渐饱满。匀速巡航时，声音退到背景里。松开油门滑行时，可以听到低沉的排气声。
 
-在 MGU Store 的 Settings → Add source 中输入 `4utumnW1nd/sound-drive`，选择 `zh-cn` 分支。查看[中文安装与构建说明](README.zh-CN.md)。
+这个分支只提供「模拟声浪」一个车机应用。配套的 **Sound Drive Audio** 是负责合成和播放声音的后台服务，使用时请保留。
 
-请停车后设置音量，确保能听到车辆提示音和周围环境声音。本项目为非官方项目，与 BMW AG 无隶属关系。
+> 本项目由爱好者独立开发，与宝马集团（BMW AG）无隶属关系。请在停车后调节音量，确保能听清车辆提示音和周围环境声音。
 
-## Sound Drive
+## 安装与更新
 
-Sound Drive erzeugt live einen Motorsound und spielt ihn über die Fahrzeuglautsprecher ab – ähnlich wie BMWs eigenes
-„Active Sound Design“, aber mit wählbarem Charakter. Grundlage sind die echten Fahrzeugdaten: Drehzahl, Motormoment
-(Last) und Geschwindigkeit. Gibst du Gas, wird der Sound voller; beim Gleiten bleibt er dezent im Hintergrund, im Schub
-blubbert er leise aus.
+在 MGU Store 中打开「设置 → 添加来源」，输入 `4utumnW1nd/sound-drive`，选择 **`zh-cn`** 分支。刷新后安装「模拟声浪」及其配套音频服务。已添加此分支的用户可在「设置」中检查更新。
 
-- **Klingt wie im Innenraum, nicht wie ein Synthesizer.** Jeder Zylinder erzeugt pro Zündung einen Abgas-Druckimpuls
-  (echte Zündfolge), der durch eine nachgebildete Auspuffanlage läuft: Krümmer, Hauptrohr, Schalldämpfer. Dazu kommt
-  Körperschall über Motorlager und Karosserie, und die Karosserie dämpft die Höhen.
-- **Laut, wo ein Motor laut ist.** Eine Pegelkarte gibt die Lautstärke aus Drehzahl, Last und Schub vor: Leerlauf und
-  Rollen leise, Teillast zurückhaltend, Vollgas oben deutlich lauter, Schub leiser als Last.
-- **Mischt sich in die CarPlay-Musik.** Läuft Musik über CarPlay oder Android Auto, kommt der Motorsound direkt in die
-  Musik: nichts wird abgesenkt, nichts pausiert, der Lautstärkeknopf gehört der Musik.
-- **Folgt dem Fahrmodus:** Eco Pro dezent und dumpfer, Comfort normal, Sport lauter und offener, Sport+ noch etwas mehr.
-- **Lauter bei hohem Tempo** (ab 50 km/h, bei 130 km/h +2, +4 oder +6 dB) gegen Wind- und Abrollgeräusche.
-- **Startsound** beim Motorstart, passend zum Profil (abschaltbar).
-- **Startet von selbst** mit dem Auto und läuft im Hintergrund; die App muss nicht geöffnet werden.
-- **Keine schrillen Töne, keine Knackser, kein Rauschen** – Prüfwerkzeuge im Repository messen das automatisch.
+[查看安装步骤、离线预览和构建说明](README.zh-CN.md)
 
-### Die Profile
+## 八种声浪与试听
 
-| Profil | Charakter |
+下表中的六段录音由合成器生成，格式为 24 kHz 单声道。每段依次模拟怠速、全油门加速至 4800 转/分、收油滑行、匀速巡航和部分负载加速。所有八种声浪都可以在车机上试听。
+
+| 声浪类型 | 声音特点 | 试听 |
+|---|---|---|
+| **动力四缸（默认）** | 针对柴油发动机较窄的转速范围调校，高转时依然浑厚有力。 | [播放](docs/audio/sounddrive_power_four.wav) |
+| **Supra 直六** | 运转平顺，略带沙哑，转速攀升时声音舒展。 | [播放](docs/audio/sounddrive_supra.wav) |
+| **水平对置四缸** | 两侧排气歧管长度不同，形成富有节奏的低沉轰鸣。 | [播放](docs/audio/sounddrive_flat_four.wav) |
+| **水平对置六缸** | 低转时浑厚洪亮，高转时声音流畅。 | [播放](docs/audio/sounddrive_flat_six.wav) |
+| **拉力五缸** | 五缸特有的点火节奏带来粗犷、起伏鲜明的颤音。 | [播放](docs/audio/sounddrive_turbo5.wav) |
+| **肌肉 V8** | 模拟十字曲轴 V8，两侧排气脉冲交错，形成不均匀的低沉排气声。 | 车机试听 |
+| **赛道 V10** | 十缸点火脉冲紧密，声浪饱满扎实。 | 车机试听 |
+| **旗舰 V12** | 平顺有力，高转时音调高亢。 | [播放](docs/audio/sounddrive_v12.wav) |
+
+## 使用与设置
+
+应用随车机自动启动并在后台运行，无需一直打开主界面。点按声浪按钮切换类型，点按或拖动音量滑块调节音量。开启「窄屏模式」可为分屏侧窗留出空间。
+
+### 第一次使用
+
+1. 停车后先调低应用音量，选择一种声浪，点按「试听」。约 9 秒的试听会依次模拟怠速、全油门加速和收油滑行。
+2. 打开「设置 → 发动机参数」，根据自己的车辆设置怠速转速、断油转速和最大扭矩。默认值为 800 转/分、4800 转/分和 400 牛·米。
+3. 调整「声浪强度」，控制发动机负载上升时音色变化的幅度。需要更明显的效果时，可开启「运动增强」，将声浪增益提高 30%。
+
+### 音量与音色
+
+| 设置 | 作用 |
 |---|---|
-| **Power Four** (Standard) | Kräftiger Vierzylinder, auf das schmale Drehzahlband eines Diesels abgestimmt: oben satt statt dünn. |
-| **Supra** | Reihensechser im Supra-Stil: seidig und rauchig, dreht frei hoch. |
-| **Flat Four** | Vierzylinder-Boxer: Ungleich lange Krümmer je Seite geben das bekannte Grummeln. |
-| **Flat Six** | Sechszylinder-Boxer: kehlig und sonor, dreht frei hoch. |
-| **Rally Five** | Fünfzylinder: Die ungerade Zündfolge gibt das typische Trällern, rau und kehlig. |
-| **Muscle V8** | Cross-Plane-V8 mit dem typischen ungleichmäßigen Blubbern. |
-| **Track V10** | Voller, dichter Zehnzylinder. |
-| **Grand V12** | Seidig und mächtig, singt oben heraus. |
+| 音量 | 可调范围为 0–100%。当前的 100% 相当于早期版本的 150%。系统会提升较轻的声音并限制峰值。 |
+| 声浪随驾驶模式变化 | 节能模式下较轻柔、低沉，舒适模式保持标准音色，运动模式更响亮、明快，运动增强模式（SPORT+）效果更明显。可关闭联动。 |
+| 高速音量补偿 | 从 50 km/h 开始逐步提高音量，在 130 km/h 达到所选的 2、4 或 6 dB 补偿量，以抵消风噪和胎噪。也可关闭。 |
+| 音色调节 | 所有声浪都支持调节「低频轰鸣」（±6 dB）和「排气爆发声」（50%–150%）。 |
+| 发动机启动音效 | 发动机启动时播放与当前声浪匹配的启动音效，可关闭。 |
+| 停车时静音 | 车辆静止时自动静音。 |
+| 通话或播报时降低音量 | 通话、语音助手、泊车提示音和警告音响起时，声浪降低约 12 dB。导航播报不触发此功能。 |
 
-**Hörproben** (so, wie sie im Auto ankommen: 24 kHz mono; Leerlauf, Vollgas bis 4800 U/min, Schub, Konstantfahrt,
-Teillast):
-[Power Four](docs/audio/sounddrive_power_four.wav) ·
-[Supra](docs/audio/sounddrive_supra.wav) ·
-[Flat Four](docs/audio/sounddrive_flat_four.wav) ·
-[Flat Six](docs/audio/sounddrive_flat_six.wav) ·
-[Rally Five](docs/audio/sounddrive_turbo5.wav) ·
-[Grand V12](docs/audio/sounddrive_v12.wav)
+### 音量旋钮与校准
 
-<details>
-<summary><b>Bedienung und Einstellungen</b></summary>
+通过 CarPlay 或 Android Auto 播放音乐时，旋钮控制音乐音量。音乐暂停或使用收音机、蓝牙及 USB 时，应用会尝试切换到叠加混音通道。车机将这个通道当作播报通道，可能会降低音乐音量，并让旋钮优先控制声浪。
 
-- Profil und Lautstärke per Antippen wählen (den Lautstärke-Regler auch antippen oder ziehen) – große Knöpfe, zwei je
-  Reihe, gut während der Fahrt zu treffen; der iDrive-Knopf und die Lautstärkeregelung des Autos bleiben unangetastet
-- Lautstärke 0–100 % (100 % ist so laut wie früher 150 %: leise Passagen deutlich lauter, Spitzen begrenzt),
-  **Ausprägung** (wie stark der Sound mit der Last aufmacht), Sport-Boost, stumm im Stand
-- **Sound folgt dem Fahrmodus** (abschaltbar); **Schmale Ansicht** lässt Platz für das Seitenfenster der geteilten Ansicht
-- **Lautstärkeknopf:** Mit CarPlay-Musik gehört der Knopf der Musik. Ohne solche Musik (Pause, Radio, Bluetooth) nimmt
-  die App den Overlay-Weg; den behandelt das Auto wie eine Durchsage, senkt die Musik ab und gibt ihm den Knopf. Darum
-  tritt der Motorsound dort beim Drehen kurz zur Seite (abschaltbar) und kommt 2–4 Sekunden nach dem letzten Drehen
-  zurück. **Motorsound bei Radio, Bluetooth und USB** ausgeschaltet: dort bleibt er still, Radio und Knopf verhalten sich
-  wie ohne die App
-- **Motorsound unabhängig vom Lautstärkeknopf** (Standard: Normal): Die App liest die Lautstärke des Autos mit und
-  regelt gegenläufig – der Motorsound bleibt beim Drehen gleich laut
-- **Lautstärke abgleichen:** im Stand mit Musik einschalten, dann bei verschiedenen Auto-Lautstärken mit **+** und
-  **−** nachstellen, bis der Motor gleich laut klingt; der Abgleich bleibt gespeichert
-- **Bei Telefon/Ansagen leiser:** Telefonate, Sprachassistent, Parkpiepser und Warngongs senken den Motorsound um
-  etwa 12 dB ab; Navigationsansagen bewusst nicht
-- **Klang anpassen:** Bass (Dröhnen) ±6 dB und Auspuff-Bellen 50–150 % – für jedes Profil
-- **Motor anpassen:** Leerlauf- und Abregeldrehzahl sowie maximales Drehmoment des eigenen Motors
-- **Testsound:** 9 Sekunden Leerlauf → Vollgas → Schub, auch im Stand
-- **BMW-Lautstärkeanzeige:** Beim Drehen wird genau die Stelle von BMWs Lautstärkebalken für 1,8 Sekunden durchsichtig
-- **Audio-Diagnose** in klaren Worten: Gesamturteil und sechs Karten (Audio-Dienst, Daten vom Auto, Tonweg, Ton,
-  Lautstärke, Start) mit Ampel und Tipp; **Technische Details** zeigt Verbindungen, Quellen, Kanäle und Ringpuffer
-- **QR log** in den Einstellungen: das Log als QR-Codes zum Abfotografieren (für ein Issue ohne SSH)
+- **叠加混音时用旋钮调节音乐**。转动旋钮时，声浪暂时让出通道。停止转动约 2–4 秒后，声浪恢复。可关闭此功能。
+- **收音机、蓝牙及 USB 播放时启用声浪**。关闭后，使用这些音源时不播放声浪，旋钮保持原有功能。
+- **音量旋钮补偿**。默认为「标准」。应用根据车机音量的变化反向调节声浪，尽量保持声浪响度稳定。
+- **转动旋钮时显示 BMW 音量条**。应用会将原车音量条所在区域设为透明，持续约 1.8 秒。
 
-</details>
+如需手动校准，请停车并播放音乐，开启「音量校准」。用车机旋钮选定一个音乐音量，再用声浪主界面的 **＋** 和 **−** 调节声浪。在几个常用音量下重复操作，直到听起来声浪响度基本一致。应用会保存校准结果。
 
-<details>
-<summary><b>So kommt der Ton in die Lautsprecher</b></summary>
+## 音频诊断
 
-Store-Apps haben keine Audio-Schnittstelle. Deshalb erzeugt das Tool **Sound Drive Audio** (ein kleiner Dienst auf dem
-Head Unit) den Sound. Der **Tonweg** ist unter „Experten“ wählbar, Standard ist **Automatisch**:
+打开「音频诊断」查看总体状态。六张卡片分别显示音频服务、车辆数据、音频通道、声音输出、音量和启动情况，每张卡片提供状态指示和相应提示。
 
-- **In der Musik:** Solange CarPlay oder Android Auto Musik spielt, addiert der Dienst den Motorsound auf die Musik im
-  gemeinsamen Speicher (SmartX-Ringpuffer), kurz bevor das Auto sie abholt. Er öffnet keinen Kanal und braucht keine
-  Verbindung. Der Aufbau des Puffers wird vorher streng geprüft; passt etwas nicht, bleibt der Speicher unangetastet.
-- **Overlay-Mix:** sonst. Der Motorsound liegt als eigener Kanal über der Musik, die weiterläuft, aber abgesenkt wird.
-  Ton aus dem Head Unit spielt der Verstärker nur mit angemeldeter Verbindung – darum senkt das Auto Radio, Bluetooth und
-  USB ab, solange der Motorsound läuft.
+「技术详情」列出音频连接、音源、通道和环形缓冲区信息。需要反馈问题时，可以在设置中打开二维码日志（QR log），拍下二维码并附在问题报告中，无需通过 SSH 读取日志。
 
-Die Verbindung im Audiomanager braucht im Auto rund 6 Sekunden, bis sie hörbar ist. Darum baut Sound Drive sie schon
-auf, wenn das Auto aufwacht, und hält sie, solange der Motor läuft – so kommt der Ton beim Anlassen sofort. Der Player
-läuft mit Echtzeit-Priorität, damit es auf einem ausgelasteten Head Unit nicht knistert. Der Overlay-Kanal ist mono.
+## 声浪如何生成和播放
 
-</details>
+每个气缸按点火顺序产生排气压力脉冲。合成器模拟脉冲通过排气歧管、主管和消声器时的传播与反射，再加入通过发动机支架和车身传递的振动声，并衰减高频，模拟座舱内的听感。
 
----
+合成器根据转速、负载和收油状态控制响度。怠速和滑行时较安静，部分负载时较克制，高转全油门时明显增强，收油后又会减弱。仓库中的测试工具可检查尖锐高频、爆音和噪声。
 
-## Danksagung
+MGU Store 应用没有可直接使用的音频输出接口，因此由车机上的 Sound Drive Audio 服务负责生成和播放声浪。「高级设置 → 音频通道（测试用）」默认选择「自动」，按当前音源使用以下两种方式。
 
-- [cauliflowermossgrape/idrive7-apps](https://github.com/cauliflowermossgrape/idrive7-apps): Kit, Laufzeit und Build
-- [Robert Nisipeanu](https://github.com/robertnisipeanu): [MGU Store](https://github.com/robertnisipeanu/mgu-store)
-- Der Audiomanager-Weg folgt dem, was Moonride (JustAnotherPU),
-  [M850i-amn/idrive7-apps](https://github.com/M850i-amn/idrive7-apps) und
-  [loenne007/idrive-enginesound](https://github.com/loenne007/idrive-enginesound) dokumentiert haben (eigene
-  Umsetzung, kein übernommener Code)
-- Der Aufbau des SmartX-Ringpuffers ist aus Intels offenem Quelltext abgelesen
-  ([intel/AVB-AudioModules](https://github.com/intel/AVB-AudioModules), BSD-3-Clause; eigene Umsetzung); dass CarPlay
-  genau diesen Puffer benutzt, hat [NamelsMissing/mgu-apps](https://github.com/NamelsMissing/mgu-apps) beobachtet
-- Die Pegelkarte folgt [TomWrks Sound](https://github.com/pnda420/sounds) 1.4.0 (pnda420, MIT-Lizenz), einem Ableger
-  von Sound Drive; Werte und Aufbau übernommen und an diesen Synth angepasst
-- Die Eingänge des Verstärkers haben [Vizualyse/idrive-apps](https://github.com/Vizualyse/idrive-apps) und
-  [pllanaio/bmw-airplay](https://github.com/pllanaio/bmw-airplay) dokumentiert (eigene Umsetzung)
+- **混入音乐**。CarPlay 或 Android Auto 播放音乐时，服务先检查 SmartX 共享环形缓冲区的结构。结构匹配时，在车机读取音乐数据前将声浪混入其中，无需另开通道，也无需暂停音乐或降低音乐音量。结构不匹配时，服务不会写入缓冲区。
+- **叠加混音**。其他情况下，声浪通过独立的单声道通道播放。原车功放要求先在音频管理器中建立连接，车机可能会在播放声浪期间降低收音机、蓝牙或 USB 音量。
 
-## Lizenz
+原作者在实车上观察到，从建立音频管理器连接到听见声音约需 6 秒。因此，应用会在车辆唤醒时提前连接，并在发动机运转期间保持连接。播放器采用实时调度优先级，以减少车机繁忙时的音频中断和杂音。
 
-[MIT](LICENSE) · [Noto Sans SC 字库许可](kit/runtime/fonts/OFL-NotoSansSC.txt)
+## 致谢
+
+- [cauliflowermossgrape/idrive7-apps](https://github.com/cauliflowermossgrape/idrive7-apps) 提供了应用开发工具包、运行环境和构建工具。
+- [Robert Nisipeanu](https://github.com/robertnisipeanu) 开发了 [MGU Store](https://github.com/robertnisipeanu/mgu-store)。
+- 音频管理器的连接方式参考了 Moonride（JustAnotherPU）、[M850i-amn/idrive7-apps](https://github.com/M850i-amn/idrive7-apps) 和 [loenne007/idrive-enginesound](https://github.com/loenne007/idrive-enginesound) 的文档。相关代码由本项目独立实现。
+- SmartX 环形缓冲区结构参考了英特尔的开源项目 [intel/AVB-AudioModules](https://github.com/intel/AVB-AudioModules)（BSD-3-Clause 许可），相关代码由本项目独立实现。[NamelsMissing/mgu-apps](https://github.com/NamelsMissing/mgu-apps) 发现 CarPlay 使用了该缓冲区。
+- 音量映射的结构和参数取自 pnda420 基于 Sound Drive 开发的 [TomWrks Sound](https://github.com/pnda420/sounds) 1.4.0（MIT 许可），并针对本项目的合成器做了调整。
+- [Vizualyse/idrive-apps](https://github.com/Vizualyse/idrive-apps) 和 [pllanaio/bmw-airplay](https://github.com/pllanaio/bmw-airplay) 记录了功放输入端的工作方式。本项目据此独立实现了相关功能。
+
+## 许可证
+
+[项目代码使用 MIT 许可证](LICENSE) · [Noto Sans SC 字库许可证](kit/runtime/fonts/OFL-NotoSansSC.txt)
