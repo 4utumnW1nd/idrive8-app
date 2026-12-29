@@ -1,7 +1,7 @@
 {
   "id": "iconix_sounds",
   "title": "模拟声浪",
-  "description": "Sound Drive 简体中文版，提供八种发动机声浪。需配合 Sound Drive Audio 使用。",
+  "description": "根据转速和负载模拟八种发动机声浪，通过车载扬声器播放。需配合 Sound Drive Audio 使用。",
   "storeLanguage": "zh-CN",
   "version": "1.2.3",
   "vendor": "custom",

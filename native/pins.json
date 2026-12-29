@@ -1,8 +1,0 @@
-{
-  "upstream": "https://github.com/robertnisipeanu/idrive-apps.git",
-  "commit": "a4bb63cd926eaf429b81987b564e4fbc9a03d896",
-  "map": {
-    "res": "1632x720",
-    "safe": "920x414+356+136"
-  }
-}

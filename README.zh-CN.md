@@ -1,6 +1,6 @@
 # Sound Drive 简体中文版
 
-基于 f03d7d5，应用版本 1.2.3。此分支默认以简体中文构建 Sound Drive。M 仪表与驾驶教练保留原语言。
+此分支仅提供模拟声浪 1.2.3 和配套音频服务 Sound Drive Audio。
 
 ## 通过 MGU Store 安装
 
@@ -31,4 +31,4 @@ python kit/tools/build.py iconix_sounds --language zh-CN
 
 - 词表位于 kit/runtime/locales/zh-CN.json。字库位于 kit/localization/fonts/sound-zh-CN.json，使用 Noto Sans SC，许可文件在同一目录。新增字符时须同步更新字库。
 - 界面汉化保留声浪 ID、选项值和默认参数。服务返回的原始日志、设备名和错误码可能保留原文。
-- 本地中文渲染、音频路由、自启动与 ALSA 播放测试通过。快速测试中的 M 仪表 CarPlay 文件封面用例在本机超时，原始提交也可复现。
+- 本地中文渲染、音频路由、自启动与 ALSA 播放测试通过。

@@ -428,7 +428,7 @@ test('Profile: Auswahl (Standard Power Four), kein Sechser/Dezent/Elektro mehr',
   const opt = j.settings.find((x) => x.key === 'profile');
   assert.deepStrictEqual(opt.options.map((o) => o[0]), Profiles.ids);
   assert.strictEqual(opt.default, 'turbo4');
-  assert.strictEqual(j.title, 'Sound Drive');
+  assert.strictEqual(j.title, '模拟声浪');
 });
 
 test('Gaswegnehmen nach Vollgas: in keinem Profil ein Zischen (keine Höhen-Spitze nach dem Lastwechsel)', () => {
@@ -554,9 +554,13 @@ test('Umlaute: jede Schrift der Oberfläche hat alle Zeichen der App, die alten 
   let text = fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds/app.json'), 'utf8');
   ['ui', 'main', 'diagnose', 'car_route', 'audio_link', 'profiles'].forEach((n) => { text += fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds', n + '.js'), 'utf8'); });
   const chars = Array.from(new Set(text)).filter((c) => c > '~');
+  const cjk = require(path.join(ROOT, 'kit/localization/fonts/sound-zh-CN.json')).sizes[0];
   ['label', 'bold', 'light'].forEach((fam) => [15, 20, 24, 32, 40, 60].forEach((size) => {
     const f = fonts.get(fam, size, 'ä');
-    chars.forEach((c) => assert.ok(f.glyphs[c.codePointAt(0)], fam + ' ' + size + ' ohne ' + c));
+    chars.forEach((c) => {
+      const atlas = /[\u3000-\u9fff\uff00-\uffef]/.test(c) ? cjk : f;
+      assert.ok(atlas.glyphs[c.codePointAt(0)], fam + ' ' + size + ' ohne ' + c);
+    });
     const a = fonts.piece(f, 97), b = fonts.piece(f, 228);
     assert.ok(a !== b && a.y0 === 0 && !a.cacheKey && a.atlasH + b.atlasH === f.atlasH && b.alpha.some((v) => v > 100));
   }));
