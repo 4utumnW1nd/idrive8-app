@@ -197,7 +197,8 @@ class VehicleFeed extends EventEmitter {
   fresh(key) { return Clock.now() - this.v[key + 'At'] < FRESH_MS; }
 
   /** Tempo jetzt (km/h) – unabhängig von der Drehzahl: beim Segeln (Motor aus) kommen keine Drehzahl-Meldungen. */
-  speed() { return Clock.now() - this.v.speedAt < SPEED_FRESH_MS ? this.v.speed : 0; }
+  speedAvailable() { return !!this.v.speedAt && Clock.now() - this.v.speedAt < SPEED_FRESH_MS; }
+  speed() { return this.speedAvailable() ? this.v.speed : 0; }
 
   _sample() {
     const cfg = this.getCfg();

@@ -26,7 +26,7 @@ spec.settings.forEach((s, i) => {
   if (s.options) assert.deepStrictEqual(s.options.map(a => a[0]), before.options.map(a => a[0]));
 });
 const state = { profiles, profile: 'supra', enabled: true, volume: 0.8, mode: 'sport', sport: true,
-  rpm: 3050, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
+  rpm: 3050, load: 0.48, intensity: 0.7, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
 const data = { connected: true, ds: {version:'1.2.3',playing:true}, rpm:3050, speed:86, enabled:true,
   volume:0.8, route:{label:'In der CarPlay-Musik', mixing:true, compStep:1, compDb:2, vol:15, points:2},
   marks:[{name:'app',text:'AUTOSTART',up:7}] };
@@ -34,7 +34,9 @@ function render(name, changes) {
   const canvas = new Canvas(ui.W,ui.H);
   const g = app('graphics')(canvas);
   const labels = [], draw = g.text;
-  g.text = (s,...args) => { labels.push(g.translate(s)); draw(s,...args); };
+  g.text = (s,...args) => { const label = g.translate(s);
+    for (const ch of label) if (/[一-鿿]/.test(ch)) assert(atlas.glyphs[ch.codePointAt(0)], ch);
+    labels.push(label); draw(s,...args); };
   ui.draw(g, Object.assign({},state,changes));
   if (process.argv.includes('--preview')) {
     fs.writeFileSync(path.join(root,'../../../',name+'.png'),canvas.png());
@@ -45,8 +47,14 @@ function render(name, changes) {
 for (const wide of [true,false]) {
   const suffix = wide ? '-wide' : '-split';
   const labels = render('sound'+suffix,{wide});
-  for (const [,name] of spec.settings.find(s => s.key === 'profile').options) assert(labels.includes(name),name);
-  assert(labels.includes('音量'));
+  const menu = render('profiles'+suffix,{wide,menu:true});
+  for (const [id,name] of spec.settings.find(s => s.key === 'profile').options) {
+    assert(menu.includes(name),name);
+    assert.strictEqual(labels.includes(name),id===state.profile);
+  }
+  for (const label of ['声浪音量','激进程度','切换声浪','48%','收油回火','升挡放炮']) assert(labels.includes(label),label);
+  assert(!labels.some(t => /M240i/.test(t)));
+  assert(render('silent'+suffix,{wide,enabled:false,mode:null,rpm:null,load:null,speed:null}).includes('取消静音'));
   assert(labels.includes('CarPlay 混音 · 播放中'));
   assert(render('calibration'+suffix,{wide,cal:{vol:15,db:2.5}}).includes('校准'));
   const details = { details:true, page:0, lines:['Status: Overlay-Mix: aus'] };

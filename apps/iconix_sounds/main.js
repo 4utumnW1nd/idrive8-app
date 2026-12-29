@@ -100,7 +100,7 @@ function startCore(host) {
     synthCfgCache.mixProbe = synthCfgCache.route === 'auto' ? CarRoute.MIX_CHANNELS : [];
     synthCfgCache.device = rt.device;
     synthCfgCache.steady = String(g('knobCal')) === 'on' && feed.speed() < 1;
-    uiCfg = { muteParked: bool(g('muteParked')), duck: bool(g('duck')), wide: !bool(g('narrow')), knobMusic: bool(g('knobMusic')), radio: bool(g('radio')), knobComp: num(g('knobComp'), 1), cal: String(g('knobCal')) };
+    uiCfg = { parked: parkedMute && bool(g('enabled')), muteParked: bool(g('muteParked')), duck: bool(g('duck')), wide: !bool(g('narrow')), knobMusic: bool(g('knobMusic')), radio: bool(g('radio')), knobComp: num(g('knobComp'), 1), cal: String(g('knobCal')) };
   };
 
   const link = new AudioLink(log, VERSION);
@@ -313,16 +313,17 @@ mgu.run({
     // Wo das Kit den Bildschirm führt: Sound wählt man über die Kacheln, die Einstellungen über den Reiter oben –
     // "Sound wechseln" aus der unteren Leiste nehmen (Einstellungen blendet das Kit dort ohnehin aus), sonst reicht
     // die Breite nicht und "Audio-Diagnose" wird abgeschnitten
-    if (ctx.hideButton) ctx.hideButton('BTN_PROFILE');
+    if (ctx.hideButton) { ctx.hideButton('BTN_PROFILE'); ctx.hideButton('BTN_MUTE'); }
     ctx.ui.onClick('BTN_MUTE', () => set('enabled', !bool(get('enabled'))));
     ctx.ui.onClick('BTN_TEST', () => c.test());
     // Audio-Diagnose (an/aus): Übersicht in klaren Worten, auf Wunsch die technischen Zeilen (Audiomanager und Dienst, kommen
     // asynchron; sie stehen auch im QR-Log)
-    let diag = null, routeLines = [];
+    let menu = false, diag = null, routeLines = [];
     const diagText = () => wrapLines(['Start: ' + c.marks.map(x => x.text + ' ' + x.up + ' s').join(' · ') + ' (nach dem Hochfahren)'].concat(routeLines.length ? routeLines : ['(Audiomanager wird abgefragt …)'],
       c.link.daemonDiag || ['(Dienst wird abgefragt …)']), c.ui().wide ? 100 : 64);
     const refreshDiag = d => { if (diag === d) d.lines = diagText(); };
     const openDiag = () => {
+      menu = false;
       const d = diag = { model: c.diag(), at: Clock.now(), details: false, lines: [], page: 0 };
       d.lines = diagText();
       c.link.diagnose();
@@ -333,7 +334,10 @@ mgu.run({
 
     // Bedienbare Flächen (Profil-Chips, Lautstärke −/+, Stumm) – Geometrie aus ui.js
     const act = h => {
-      if (h.act === 'profile') set('profile', h.arg);
+      if (h.act === 'menu') menu = true;
+      else if (h.act === 'back') menu = false;
+      else if (h.act === 'profile') { set('profile', h.arg); menu = false; }
+      else if (h.act === 'intensity') set('intensity', h.arg);
       else if (h.act === 'vol') changeVolume(h.arg);
       else if (h.act === 'mute') set('enabled', !bool(get('enabled')));
       else if (h.act === 'diagMode' && diag) { diag.details = !diag.details; diag.page = 0; }
@@ -342,6 +346,7 @@ mgu.run({
     };
     // Touch-Ziele je Ansicht (schmal: Seitenfenster frei, breit: ganze Seite)
     const mkHits = wide => ({ main: UI.hits(Profiles.list, wide).map(h => Object.assign({ run: () => act(h) }, h)),
+      menu: UI.hits(Profiles.list, wide, true).map(h => Object.assign({ run: () => act(h) }, h)),
       diag: UI.hitsDiag(wide, false).map(h => Object.assign({ run: () => act(h) }, h)),
       details: UI.hitsDiag(wide, true).map(h => Object.assign({ run: () => act(h) }, h)) });
     const HITS_BY = { narrow: mkHits(false), wide: mkHits(true) };
@@ -357,7 +362,7 @@ mgu.run({
     if (ctx.controller && ctx.controller.grab) { try { ctx.controller.grab(false); } catch (e) { /* egal */ } }
     // Rückfall: Tippen ohne Ziel (falls ein Kit-Stand Taps nur über onTap liefert)
     // Reiter im Kopf (wo das Kit den Bildschirm führt): "Sound" = diese Seite; schließt eine offene Einstellungsseite
-    if (ctx.onTab) ctx.onTab(() => { lastKey = ''; });
+    if (ctx.onTab) ctx.onTab(() => { menu = false; diag = null; lastKey = ''; });
     // Lautstärke-Regler: antippen oder mit dem Finger ziehen (ganze Geste über ctx.onTouch). Rastet in 5-%-Schritten
     // (wie die Auswahl in den Einstellungen). Beim Ziehen gilt der Wert sofort (Vorschau, höchstens alle 60 ms an den
     // Dienst), gespeichert wird erst beim Loslassen.
@@ -377,7 +382,7 @@ mgu.run({
       ctx.onTouch((phase, x, y) => {
         if (phase === 1) {
           if (volDrag) endDrag();
-          if (diag || c.cal()) return false;
+          if (diag || menu || c.cal()) return false;
           const f = UI.volAt(x, y, c.ui().wide);
           if (f < 0) return false;
           volDrag = { t: Clock.now(), f, timer: null };
@@ -399,9 +404,9 @@ mgu.run({
     c.route.onTurn = () => { if (ctx.peekVolume && bool(get('bmwVolume')) && c.route.page) ctx.peekVolume(BMW_SHOW_MS); };
     if (ctx.onTap) {
       ctx.onTap((x, y) => {
-        const h = UI.hitAt(Profiles.list, x, y, diag, c.ui().wide);
+        const h = UI.hitAt(Profiles.list, x, y, diag, c.ui().wide, menu);
         if (h) { act(h); return; }
-        const f = diag || c.cal() ? -1 : UI.volAt(x, y, c.ui().wide);
+        const f = diag || menu || c.cal() ? -1 : UI.volAt(x, y, c.ui().wide);
         if (f >= 0) setVolFrac(f);
       });
     }
@@ -420,8 +425,13 @@ mgu.run({
       const cfg = c.synthCfg();
       const a = audioStatus(c), now = Clock.now(), k = c.cal();
       if (diag && now - diag.at >= 500) { const m = c.diag(); if (JSON.stringify(m) !== JSON.stringify(diag.model)) { diag.model = m; diag.at = now; } }
-      const key = cfg.profile + '|' + cfg.enabled + '|' + cfg.volume + '|' + cfg.sport + '|' + cfg.mode + '|' + c.ui().wide + '|' + cfg.carRedline + '|' +
-        (s ? Math.round(s.rpm / 10) : '-') + '|' + Math.round(c.speed()) + '|' + a.text + '|' + a.ok + '|' +
+      // Use measured RPM on screen, not the audio predictor. Stale readings are unavailable.
+      const fresh = s && c.feed.fresh('rpm');
+      const rpm = fresh ? Math.round(c.feed.v.rpm / 10) * 10 : null;
+      const load = fresh ? Math.round(s.load * 100) / 100 : null;
+      const speed = c.feed.speedAvailable() ? Math.round(c.speed()) : null;
+      const key = [menu, rpm, load, speed, c.feed.mode, cfg.intensity, c.ui().parked].join('|') + '|' + cfg.profile + '|' + cfg.enabled + '|' + cfg.volume + '|' + cfg.sport + '|' + cfg.mode + '|' + c.ui().wide + '|' + cfg.carRedline + '|' +
+        a.text + '|' + a.ok + '|' +
         (diag ? diag.details + ':' + diag.page + ':' + diag.lines.length + ':' + diag.at : '') + (k ? '|' + k.vol + '|' + k.db + '|' + k.off : '');
       if (now - lastDraw < 33 || (key === lastKey && now - lastDraw < 1000)) return undefined;
       lastKey = key; lastDraw = now;
@@ -434,15 +444,16 @@ mgu.run({
       const g = kitGfx(cv);
       if (!!cv.own !== own) { own = !!cv.own; log.info('iconix: Kit führt den Bildschirm: ' + own); lastKey = ''; }
       st.profile = cfg.profile;
-      st.rpm = s ? s.rpm : 0; st.speed = c.speed();
+      st.rpm = rpm; st.load = load; st.speed = speed; st.intensity = cfg.intensity;
+      st.menu = menu; st.parked = c.ui().parked;
       st.redline = cfg.carRedline; st.volume = cfg.volume; st.enabled = cfg.enabled;
-      st.sport = cfg.sport; st.demo = !s; st.mode = cfg.mode; st.wide = c.ui().wide; st.own = own;
+      st.sport = cfg.sport; st.demo = !s; st.mode = c.feed.mode; st.wide = c.ui().wide; st.own = own;
       st.audio = a; st.cal = k;
       st.diag = diag;
       UI.draw(g, st);
       // Ziele nach dem Zeichnen registrieren (wie apps/dyno, live_data: nur wenn cv.own)
       if (own && typeof cv.target === 'function') {
-        const hb = HITS_BY[c.ui().wide ? 'wide' : 'narrow'], list = diag ? (diag.details ? hb.details : hb.diag) : hb.main;
+        const hb = HITS_BY[c.ui().wide ? 'wide' : 'narrow'], list = diag ? (diag.details ? hb.details : hb.diag) : menu ? hb.menu : hb.main;
         for (let i = 0; i < list.length; i++) { const h = list[i]; cv.target(h.x, h.y, h.w, h.h, h.run, h.key, h.r); }
       }
       return ctx.ui.image('MAIN_GFX', cv);

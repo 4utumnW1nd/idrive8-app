@@ -1,71 +1,173 @@
-/*
- * Sound Drive – Hauptbildschirm (1600 x 520) im Stil von BMW iDrive 7
- *
- * Aufbau: links "Sound Drive", darunter der Drehzahlmesser und der Status; rechts der aktive Sound, große
- * Profil-Knöpfe (zwei je Reihe, gut während der Fahrt zu treffen) und die Lautstärke.
- * Standard: alles links von x = 1140, denn mit geteilter Ansicht verdeckt das Seitenfenster von iDrive 7 den
- * rechten Teil der Seite. "Breite Ansicht" (ohne Seitenfenster) nutzt die ganze Breite.
- *
- * Gestaltung angelehnt an iDrive 7 und das digitale Kombiinstrument: dunkler, leicht blauer Grund,
- * dünne Linien, Light-Schrift für Zahlen und Titel, BMW-Blau als einzige Akzentfarbe, flache Kacheln
- * mit feinem Rand, Drehzahlmesser mit Skalenstrichen und rotem Bereich.
- *
- * Zeichnet über ein kleines Grafik-Interface `g`, damit derselbe Code im Auto (Kit-Canvas) und im
- * PC-Simulator (HTML-Canvas) läuft:
- *   g.rect(x, y, w, h, color)
- *   g.rrect(x, y, w, h, radius, color)
- *   g.line(x1, y1, x2, y2, width, color)
- *   g.text(str, x, baselineY, size, color, align /* 'left'|'center'|'right' *\/, weight /* true = fett, 'light' = dünn *\/)
- *   g.arc(cx, cy, radius, thickness, a0, a1, color)   // Winkel in Radiant, 0 = 3 Uhr, im Uhrzeigersinn
- *
- * Leistung: nur Rechtecke, Linien, Bögen und Text; keine Allokation pro Bild außer kurzen Strings.
- */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.IconixUI = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var W = 1600, H = 520;
-  var C = {
-    bg: '#06090e', bg2: '#0a0f17', panel: '#0f151e', edge: '#233041', track: '#1b2430', tick: '#4d5a6b',
-    text: '#f2f5f8', dim: '#8d99aa', faint: '#5b6676',
-    accent: '#1c69d4', accent2: '#5fa3ff', hi: '#2f7fe6',
-    warn: '#ffb020', crit: '#e8332f', ok: '#3fbf7f'
+  // 1600 × 520. The top 38 pixels belong to the kit, split view ends at x=1140.
+  const W = 1600, H = 520;
+  const C = {
+    bg:'#060e19', bg2:'#0a1320', panel:'#101e30', edge:'#27394e', text:'#f4f8fc',
+    dim:'#a2b5cd', faint:'#8297b2', accent:'#357fd2', accent2:'#5abaff',
+    ok:'#4ddac6', crit:'#ff5468', warn:'#ffb020'
   };
-  // Im Auto (Kit führt den Bildschirm) sind die oberen 38 px der Seite unter dem Kopf des Kits verborgen: alles
-  // beginnt darunter (y >= 46) und endet über y = 516.
-  var TX = 230, TY = 284, TR = 160;  // Drehzahlmesser: Mitte und Radius
-  var A0 = Math.PI * 0.75, A1 = Math.PI * 2.25; // 135° .. 405° (270°-Skala wie im Kombiinstrument)
+  const X1_NARROW = 1132, X1_WIDE = 1572, X0 = 488;
+  let X1 = X1_NARROW;
+  function setWide(wide) { X1 = wide ? X1_WIDE : X1_NARROW; }
+  const levels = [30, 50, 70, 90, 100];
+  const tone = ['柔和','自然','运动','激进','极致'];
+  const effects = ['关闭','弱','中','强'];
+  const modeNames = { eco:'节能', comfort:'舒适', sport:'运动', sportplus:'运动+' };
+  const kinds = { turbo4:'I4', supra:'I6', boxer:'F4', boxer6:'F6', turbo5:'I5', v8:'V8', v10:'V10', v12:'V12' };
 
-  function pct(x) { return Math.round(x * 100) + ' %'; }
-  var MODE_TAG = { eco: ['ECO', '#3fbf7f'], sport: ['SPORT', '#5fa3ff'], sportplus: ['SPORT+', '#e8332f'] };
+  function box(key, act, arg, x, y, w, h) { return { key, act, arg, x, y, w, h, r: 9 }; }
 
-  // Geometrie der bedienbaren Flächen – EINE Quelle für Zeichnen, Touch-Ziele im Auto (cv.target)
-  // und Klicks im Simulator.
-  var X1_NARROW = 1132, X1_WIDE = 1572;
-  // Lautstärke als senkrechte Leiste rechts (VOLW breit): [+] oben, Regler, [−] unten. Die Sound-Knöpfe nutzen die
-  // ganze Höhe darunter (4 Reihen à CH) und sind so während der Fahrt leichter zu treffen.
-  var VOLW = 88, VGAP = 24, VB = VOLW;   // Breite der Leiste, Abstand zu den Knöpfen; −/+ quadratisch
-  var CHIP_Y = 108, BOTTOM = 510, RGAP = 10, CH = (BOTTOM - CHIP_Y - 3 * RGAP) / 4;
-  var X0 = 488, X1 = X1_NARROW, COLS = 2, GAP = 16, VX = X1 - VOLW, CW = (VX - VGAP - X0 - GAP) / 2;
-  function setWide(wide) { X1 = wide ? X1_WIDE : X1_NARROW; VX = X1 - VOLW; CW = (VX - VGAP - X0 - GAP) / 2; }
-  function chipRect(i) {
-    return { x: X0 + (i % COLS) * (CW + GAP), y: CHIP_Y + Math.floor(i / COLS) * (CH + RGAP), w: CW, h: CH, r: 8 };
-  }
-  /** Bedienbare Flächen: [{ key, act, arg, x, y, w, h, r }] – act: 'profile' | 'vol' */
-  function hits(profiles, wide) {
-    setWide(wide);
-    var out = [], i, c;
-    for (i = 0; i < profiles.length; i++) {
-      c = chipRect(i);
-      out.push({ key: 'profile:' + profiles[i].id, act: 'profile', arg: profiles[i].id, x: c.x, y: c.y, w: c.w, h: c.h, r: c.r });
+  // Home drawing, controller targets and the drag track use the same coordinates.
+  function geometry(wide) {
+    const end = wide ? 1568 : 1120, left = wide ? 789 : 506;
+    const x = wide ? 853 : 548, start = x + (wide ? 135 : 112);
+    const home = [
+      box('menu','menu',null,wide ? 527 : 323,110,wide ? 262 : 183,91),
+      box('mute','mute',null,end-204,48,204,76),
+      box('vol-','vol',-1,start,141,78,82),
+      box('vol+','vol',1,end-166,141,78,82)
+    ];
+    function row(y, options, act) {
+      const step = (end-start+10)/options.length;
+      return options.map((arg,i) => box(act+':'+arg,act,arg,start+step*i,y,step-10,82));
     }
-    out.push({ key: 'vol+', act: 'vol', arg: 1, x: VX, y: CHIP_Y, w: VOLW, h: VB, r: 8 });
-    out.push({ key: 'vol-', act: 'vol', arg: -1, x: VX, y: BOTTOM - VB, w: VOLW, h: VB, r: 8 });
-    return out;
+    const intensity = row(233, levels, 'intensity');
+    return { end, left, x, home:home.concat(intensity), intensity,
+      track:{ a:start+94, b:end-182 }, reserved:[row(325,effects,'overrun'),row(417,effects,'shift')] };
   }
-  // Diagnose-Ansicht: Übersicht (Karten) oder technische Zeilen
+  const layouts = [geometry(false), geometry(true)];
+  function layout(wide) { return layouts[wide ? 1 : 0]; }
+  function hits(profiles, wide, menu) {
+    const l = layout(wide);
+    if (!menu) return l.home;
+    const step = (l.end-32+16)/4;
+    const list = [box('back','back',null,l.end-230,52,230,80)];
+    profiles.forEach((p,i) => list.push(box('profile:'+p.id,'profile',p.id,
+      32+(i%4)*step,151+Math.floor(i/4)*179,step-16,161)));
+    return list;
+  }
+  function volAt(x,y,wide,clamp) {
+    const l = layout(wide), minus = l.home[2], plus = l.home[3];
+    if (!clamp && (x<=minus.x+minus.w || x>=plus.x || y<minus.y || y>minus.y+minus.h)) return -1;
+    return Math.max(0,Math.min(1,(x-l.track.a)/(l.track.b-l.track.a)));
+  }
+  function hitAt(profiles,x,y,diag,wide,menu) {
+    const list = diag ? hitsDiag(wide,diag.details) : hits(profiles,wide,menu);
+    return list.find(h => x>=h.x && x<=h.x+h.w && y>=h.y && y<=h.y+h.h) || null;
+  }
+
+  function button(g,h,label,selected,size,disabled) {
+    tile(g,h.x,h.y,h.w,h.h,h.r,disabled?'#0c1725':selected?'#11375b':C.panel,
+      disabled?'#1b293a':selected?'#296398':C.edge);
+    if (selected) g.rect(h.x+2,h.y+14,5,h.h-28,C.accent2);
+    if (label) g.text(label,h.x+h.w/2,h.y+h.h/2+size*.35,size,
+      disabled?'#718198':selected?C.text:'#d4e2f4','center');
+  }
+  function drawMenu(g,s) {
+    const list = hits(s.profiles,s.wide,true);
+    g.text('选择声浪',32,103,35,C.text);
+    button(g,list[0],'返回',false,26);
+    s.profiles.forEach((p,i) => {
+      const h = list[i+1], on = p.id===s.profile;
+      button(g,h,null,on);
+      g.text(kinds[p.id] || '',h.x+24,h.y+51,27,on?C.accent2:C.dim,'left',true);
+      if (on) g.text('已选',h.x+h.w-24,h.y+48,21,C.accent2,'right');
+      g.text(p.name,h.x+24,h.y+121,s.wide?35:28,C.text);
+    });
+  }
+  function drawInfo(g,s,right) {
+    const compact = right<600, blue=C.accent2, dim=C.dim;
+    const mode = '驾驶模式   ' + (modeNames[s.mode] || '--');
+    g.text(mode,32,85,compact?19:23,blue,'left',true);
+    const audio = s.audio || { ok:false, text:'Audio-Dienst nicht verbunden' };
+    const status = s.parked?'停车时静音':!s.enabled?'已静音':translated(g,audio.text);
+    const color = !s.enabled ? C.warn : audio.ok ? C.ok : C.crit;
+    const statusSize = compact?18:22, maxWidth=right-(compact?198:238);
+    const text = g.width ? fit(g,status,statusSize,maxWidth) : cut(status,22);
+    const length = g.width ? g.width(text,statusSize) : text.length*statusSize/2;
+    g.rrect(right-length-24,69,12,12,6,color);
+    g.text(text,right,84,statusSize,s.enabled?dim:C.warn,'right','light');
+    const current = s.profiles.find(p => p.id===s.profile);
+    g.text(current?current.name:'--',32,176,compact?36:53,C.text,'left',true);
+    if (!s.diag) {
+      const menu=layout(s.wide).home[0];
+      button(g,menu,'切换声浪',false,compact?23:27);
+      g.line(right-29,146,right-19,156,3,blue);
+      g.line(right-19,156,right-29,166,3,blue);
+    }
+    g.line(32,222,right,222,1,C.edge);
+    g.text('转速',32,263,22,dim);
+    g.text('车速',right,263,22,dim,'right');
+    const number = v => v==null?'--':String(Math.round(v));
+    g.text(number(s.rpm),30,345,compact?61:86,C.text,'left',true);
+    g.text('rpm',compact?201:278,343,compact?20:27,dim);
+    g.text(number(s.speed),right-(compact?67:94),344,compact?49:74,C.text,'right',true);
+    g.text('km/h',right,343,compact?20:26,dim,'right');
+
+    const limit = s.redline || 4800, top = Math.ceil(limit/1000)*1000;
+    const count = compact?35:56, step = (right-32)/count;
+    for(let i=0;i<count;i++) {
+      const high = i/count*top >= limit-500;
+      const lit = i/count*top < (s.rpm || 0);
+      g.rect(32+i*step,367,step-3,30,lit?(high?C.crit:blue):(high?'#653041':'#22374e'));
+    }
+    for(let n=0;n<=top;n+=1000) {
+      const align = n===0?'left':n===top?'right':'center';
+      g.text(String(n),32+(right-32)*n/top,424,compact?16:20,n>=limit-500?C.crit:dim,align);
+    }
+    const load = Math.max(0,Math.min(1,s.load||0)), width=right-288;
+    g.text('发动机负载',32,487,compact?20:23,dim);
+    g.rrect(170,470,width,11,5,C.edge);
+    if (load>0) g.rect(170,470,width*load,11,C.ok);
+    g.text(s.load==null?'--':Math.round(load*100)+'%',right,488,compact?28:34,C.ok,'right',true);
+  }
+  function drawControls(g,s,l) {
+    const size = s.wide?25:21;
+    g.line((l.x+l.left)/2,55,(l.x+l.left)/2,496,1,C.edge);
+    g.text('声浪调节',l.x,100,31,C.text);
+    const muted = !s.enabled && !s.parked;
+    button(g,l.home[1],muted?'取消静音':'静音',muted,26);
+    g.text(s.cal?'校准':'声浪音量',l.x,193,size,C.dim);
+    for (const h of [l.home[2],l.home[3]]) {
+      button(g,h,null,false);
+      const cx=h.x+h.w/2;
+      g.line(cx-14,182,cx+14,182,3,C.text);
+      if(h.arg>0) g.line(cx,168,cx,196,3,C.text);
+    }
+    const a=l.track.a,b=l.track.b;
+    if(s.cal) {
+      const k=s.cal;
+      const msg=k.off?'补偿已关闭':k.vol==null?'等待读取车机音量':'车机音量 '+k.vol+'   '+(k.db>0?'+':'')+Math.round(k.db*2)/2+' dB';
+      g.text(msg,(a+b)/2,190,s.wide?22:16,C.warn,'center');
+    } else {
+      const v=Math.max(0,Math.min(1,s.volume)), pos=a+(b-a)*v;
+      g.rrect(a,178,b-a,8,4,C.edge);
+      if(v>0) g.rect(a,178,pos-a,8,C.accent2);
+      g.rrect(pos-9,164,18,36,7,C.text);
+      g.text(Math.round(v*100)+'%',l.end,193,28,C.text,'right',true);
+    }
+    g.text('激进程度',l.x,285,size,C.dim);
+    l.intensity.forEach((h,i)=>button(g,h,tone[i],h.arg===Math.round(s.intensity*100),s.wide?23:20));
+    l.reserved.forEach((row,i)=>{
+      g.text(i?'升挡放炮':'收油回火',l.x,row[0].y+52,size,C.faint);
+      row.forEach(h=>button(g,h,h.arg,false,22,true));
+    });
+  }
+  function draw(g,s) {
+    setWide(s.wide);
+    g.rect(0,0,W,H,C.bg);
+    const l=layout(s.wide);
+    if(s.menu && !s.diag) return drawMenu(g,s);
+    drawInfo(g,s,s.diag?436:l.left);
+    if(s.diag) drawDiag(g,s);
+    else drawControls(g,s,l);
+  }
+
   var DIAG_LINES = 12;   // 126 + 11 * 27 = 423: über den Knöpfen (458)
   function hitsDiag(wide, details) {
     if (wide !== undefined) setWide(wide);
@@ -74,178 +176,17 @@
     out.push({ key: 'diag-close', act: 'diagClose', arg: null, x: X1 - 206, y: 458, w: 206, h: 46, r: 6 });
     return out;
   }
-  // Regler der Lautstärke (zwischen [+] und [−]): Bahn von T0 (100 %) bis T1 (0 %)
-  var T0 = CHIP_Y + VB + 70, T1 = BOTTOM - VB - 20;
-  /**
-   * Lautstärke unter dem Finger (0..1), wenn (x, y) auf dem Regler liegt (die ganze Fläche zwischen [+] und [−],
-   * etwas breiter als die Leiste), sonst -1. clamp: Finger außerhalb (beim Ziehen) auf den Rand begrenzen.
-   */
-  function volAt(x, y, wide, clamp) {
-    setWide(!!wide);
-    if (!clamp && (x < VX - 16 || x > X1 + 8 || y < CHIP_Y + VB + 4 || y > BOTTOM - VB - 4)) return -1;
-    return Math.max(0, Math.min(1, (T1 - y) / (T1 - T0)));
-  }
-  function hitAt(profiles, x, y, diag, wide) {
-    var h = diag ? hitsDiag(!!wide, !!diag.details) : hits(profiles, !!wide);
-    for (var i = 0; i < h.length; i++) if (x >= h[i].x && x <= h[i].x + h[i].w && y >= h[i].y && y <= h[i].y + h[i].h) return h[i];
-    return null;
-  }
-
-  // Kachel mit feinem Rand (iDrive: flach, kleiner Radius)
   function tile(g, x, y, w, h, r, fill, edge) {
     g.rrect(x, y, w, h, r, edge);
     g.rrect(x + 1.5, y + 1.5, w - 3, h - 3, Math.max(0, r - 1.5), fill);
   }
 
-  // Untertitel eines Profils (Bauart)
-  function kindOf(p) {
-    if (!p) return '';
-    var n = p.layout ? p.layout.length : 0;
-    var v = { v8: 'V8', v10: 'V10', v12: 'V12', boxer: 'Boxer · 4 Zylinder', boxer6: 'Boxer · 6 Zylinder' }[p.id];
-    return v || (n ? n + ' Zylinder' : '');
-  }
-
-  // Statuszeile auf höchstens zwei Zeilen à n Zeichen umbrechen (an " · ")
-  function wrap2(t, n) {
-    if (t.length <= n) return [t];
-    var parts = t.split(' · '), a = '', i = 0;
-    while (i < parts.length && (a ? a + ' · ' + parts[i] : parts[i]).length <= n) { a = a ? a + ' · ' + parts[i] : parts[i]; i++; }
-    if (!a) {   // erster Teil zu lang: am letzten Leerzeichen trennen, nicht mitten im Wort
-      var sp = t.lastIndexOf(' ', n), cut = sp > n / 2 ? sp : n, rest = t.slice(cut).replace(/^ /, '');
-      return [t.slice(0, cut), rest.length > n ? rest.slice(0, n - 1) + '…' : rest];
-    }
-    var b = parts.slice(i).join(' · ');
-    return [a, b.length > n ? b.slice(0, n - 1) + '…' : b];
-  }
-
-  /**
-   * state = {
-   *   profiles: [{id, name, kind, layout}], profile: 'turbo4',
-   *   rpm, redline, speed, volume (0..1),
-   *   enabled, sport, demo,
-   *   audio: { ok: bool, text: '…' }
-   * }
-   */
-  // Canvas labels are literal. Translate before wrapping, using actual glyph advances.
   function fit(g, text, size, width) {
     if (!g.width || g.width(text, size) <= width) return text;
     while (text && g.width(text + '…', size) > width) text = text.slice(0, -1);
     return text + '…';
   }
   function translated(g, text) { return g.translate ? g.translate(text) : text; }
-  function draw(g, s) {
-    setWide(!!s.wide);
-    g.rect(0, 0, W, H, C.bg);
-
-    // ---- links: App-Name, Drehzahlmesser, Status --------------------------
-    // Titel nur, wenn das Kit ihn nicht schon im Kopf zeigt (im Auto mit GPU-Renderer steht er dort)
-    if (!s.own) g.text('Sound Drive', 28, 72, 30, C.text, 'left', 'light');
-    // Marken neben dem Titel: Fahrmodus (dem der Sound folgt), Sport-Boost, Demo
-    var tags = [], tx = s.own ? 28 : 216, m = MODE_TAG[s.mode];
-    if (m) tags.push(m);
-    if (s.sport) tags.push(['BOOST', C.accent2]);
-    if (s.demo) tags.push(['DEMO', C.warn]);
-    for (var t = 0; t < tags.length && tx < 440; t++) {
-      var tag = translated(g, tags[t][0]);
-      var tw = Math.max(tag.length * 12, g.width ? g.width(tag, 16) : 0) + 26;
-      tile(g, tx, 48, tw, 30, 15, C.bg, tags[t][1]);
-      g.text(tags[t][0], tx + tw / 2, 69, 16, tags[t][1], 'center', true);
-      tx += tw + 8;
-    }
-    drawTacho(g, s);
-    var a = s.audio || { ok: false, text: 'Audio-Dienst nicht verbunden' };
-    var status = translated(g, a.text);
-    var ls = wrap2(status, 38);
-    if (g.width && g.width(status, 21) > 402) {
-      var first = fit(g, status, 21, 402).slice(0, -1);
-      var sep = first.lastIndexOf(' · ');
-      if (sep > 0) first = first.slice(0, sep);
-      ls = [first, fit(g, status.slice(first.length).replace(/^ · /, ''), 21, 402)];
-    }
-    g.rrect(28, 478 - 14, 12, 12, 6, a.ok ? C.ok : C.crit);
-    for (var j = 0; j < ls.length; j++) g.text(ls[j], 50, 478 + j * 27, 21, C.dim, 'left', 'light');
-
-    if (s.diag) { drawDiag(g, s); return; }
-
-    // ---- rechts: aktiver Sound, große Profil-Knöpfe, Lautstärke ----------
-    var x0 = X0, x1 = X1, i, cur = null;
-    for (i = 0; i < s.profiles.length; i++) if (s.profiles[i].id === s.profile) cur = s.profiles[i];
-    g.text(cur ? cur.name : '–', x0, 82, 34, s.enabled ? C.text : C.dim, 'left', 'light');
-    g.text(kindOf(cur), x1, 82, 20, C.faint, 'right', 'light');
-    g.line(x0, 96, x1, 96, 1.5, C.edge);
-    g.line(x0, 96, x0 + 96, 96, 3, C.accent);
-
-    for (i = 0; i < s.profiles.length; i++) {
-      var c = chipRect(i), active = s.profiles[i].id === s.profile;
-      if (active) {
-        g.rrect(c.x, c.y, c.w, c.h, c.r, C.accent);
-        g.rect(c.x + 4, c.y + 2, c.w - 8, 2, C.hi); // Lichtkante oben
-      } else tile(g, c.x, c.y, c.w, c.h, c.r, C.panel, C.edge);
-      g.text(s.profiles[i].name, c.x + c.w / 2, c.y + c.h / 2 + 11, s.wide ? 32 : 24, active ? '#ffffff' : '#c3ccd7', 'center', active ? false : 'light');
-    }
-
-    // ---- Lautstärke: senkrechte Leiste rechts – [+] oben, Wert, Regler, [−] unten ----------
-    var vx = VX, cxv = VX + VOLW / 2, yTop = CHIP_Y, yBot = BOTTOM;
-    tile(g, vx, yTop, VOLW, VB, 8, C.panel, C.edge);                       // [+]
-    g.line(cxv - 14, yTop + VB / 2, cxv + 14, yTop + VB / 2, 3.5, C.text);
-    g.line(cxv, yTop + VB / 2 - 14, cxv, yTop + VB / 2 + 14, 3.5, C.text);
-    tile(g, vx, yBot - VB, VOLW, VB, 8, C.panel, C.edge);                  // [−]
-    g.line(cxv - 14, yBot - VB / 2, cxv + 14, yBot - VB / 2, 3.5, C.text);
-    if (s.cal) { drawCal(g, s.cal, cxv, yTop); return; }
-    g.text('Lautstärke', cxv, yTop + VB + 24, 15, C.dim, 'center', 'light');
-    g.text(s.enabled ? pct(s.volume) : 'Stumm', cxv, yTop + VB + 50, 24, s.enabled ? C.text : C.warn, 'center', 'light');
-    var t0 = T0, t1 = T1;                                                  // Regler von unten (0) nach oben (100 %)
-    g.rrect(cxv - 3, t0, 6, t1 - t0, 3, C.track);
-    var v = Math.max(0, Math.min(1, s.volume)), ky = t1 - (t1 - t0) * v;
-    if (v > 0.01) g.rrect(cxv - 3, ky, 6, t1 - ky, 3, s.enabled ? C.accent : C.faint);
-    g.rrect(cxv - 12, ky - 12, 24, 24, 12, s.enabled ? '#ffffff' : C.dim);
-  }
-
-  // Abgleich der Auto-Lautstärke: statt des Reglers die Korrektur bei der jetzigen Auto-Lautstärke
-  function drawCal(g, k, cx, y) {
-    g.text('Abgleich', cx, y + VB + 26, 18, C.warn, 'center', 'light');
-    if (k.off || k.vol === null || k.vol === undefined) {
-      g.text(k.off ? 'Ausgleich' : 'warte auf', cx, y + VB + 66, 16, C.dim, 'center', 'light');
-      g.text(k.off ? 'ist aus' : 'Auto', cx, y + VB + 88, 16, C.dim, 'center', 'light');
-      return;
-    }
-    g.text('Auto', cx, y + VB + 64, 16, C.dim, 'center', 'light');
-    g.text(String(k.vol), cx, y + VB + 104, 36, C.text, 'center', 'light');
-    g.text((k.db > 0 ? '+' : '') + String(Math.round(k.db * 2) / 2).replace('.', ',') + ' dB', cx, y + VB + 150, 24, C.accent2, 'center', 'light');
-    g.text('+/- bis der', cx, y + VB + 184, 14, C.dim, 'center', 'light');
-    g.text('Motor gleich', cx, y + VB + 202, 14, C.dim, 'center', 'light');
-    g.text('laut klingt', cx, y + VB + 220, 14, C.dim, 'center', 'light');
-  }
-
-  // Drehzahlmesser wie im Kombiinstrument: Skala mit Strichen und Ziffern, roter Bereich, blauer Bogen
-  function drawTacho(g, s) {
-    var cx = TX, cy = TY, r = TR;
-    var redline = s.redline || 4800, top = Math.ceil(redline * 1.1 / 1000) * 1000;
-    var rpm = Math.max(0, s.rpm || 0), frac = Math.min(1, rpm / top), redFrom = redline / top;
-    var span = A1 - A0, k, ang, cs, sn, major, red;
-    g.arc(cx, cy, r, 3, A0, A1, C.track);
-    g.arc(cx, cy, r, 3, A0 + span * redFrom, A1, '#5a1c1f');
-    // Striche alle 500 U/min, Ziffern (x1000) an den vollen Tausendern
-    for (k = 0; k <= top; k += 500) {
-      ang = A0 + span * (k / top); cs = Math.cos(ang); sn = Math.sin(ang);
-      major = k % 1000 === 0; red = k >= redline;
-      var r0 = r - (major ? 24 : 15), r1 = r - 6;
-      g.line(cx + cs * r0, cy + sn * r0, cx + cs * r1, cy + sn * r1, major ? 3 : 2, red ? C.crit : (major ? '#c9d1db' : C.tick));
-      if (major) g.text(String(k / 1000), cx + cs * (r - 46), cy + sn * (r - 46) + 8, 23, red ? C.crit : C.dim, 'center', 'light');
-    }
-    // Bogen bis zur aktuellen Drehzahl (blau, im roten Bereich rot) und schmale Nadel
-    if (frac > 0.003) {
-      var redA = A0 + span * Math.min(frac, redFrom);
-      g.arc(cx, cy, r + 9, 8, A0, redA, s.sport ? C.accent2 : C.accent);
-      if (frac > redFrom) g.arc(cx, cy, r + 9, 8, A0 + span * redFrom, A0 + span * frac, C.crit);
-    }
-    ang = A0 + span * frac; cs = Math.cos(ang); sn = Math.sin(ang);
-    g.line(cx + cs * (r - 30), cy + sn * (r - 30), cx + cs * (r + 10), cy + sn * (r + 10), 4, frac > redFrom ? C.crit : "#ffffff"); // kurz: verdeckt die Ziffern nicht
-    // in der Mitte das Tempo; die Drehzahl zeigt nur die Nadel
-    g.text(String(Math.round(s.speed || 0)), cx, cy + 20, 78, C.text, 'center', 'light');
-    g.text('km/h', cx, cy + 54, 22, C.dim, 'center', 'light');
-  }
-
   var LIGHT = { ok: C.ok, wait: C.warn, bad: C.crit };
 
   // s.diag = { model: diagnose.build(...), details: bool, lines: [...], page: 0 }

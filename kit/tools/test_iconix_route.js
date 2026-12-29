@@ -461,35 +461,28 @@ test('Oberfläche: alles Bedienbare links von x = 1140 (geteilte Ansicht verdeck
   all.forEach((h) => assert.ok(h.x + h.w <= 1140, h.key + ' reicht bis ' + (h.x + h.w)));
 });
 
-test('Oberfläche: Profil-Knöpfe zwei je Reihe, groß, bis unten; Lautstärke senkrecht rechts', () => {
+test('Home has one profile entry point, five intensity choices and no reserved actions', () => {
   const UI = require(path.join(ROOT, 'apps/iconix_sounds/ui.js'));
-  const all = UI.hits(Profiles.list, true), chips = all.filter((h) => h.act === 'profile');
-  assert.strictEqual(new Set(chips.slice(0, 2).map((c) => c.y)).size, 1, 'erste Reihe: zwei Knöpfe');
-  assert.ok(chips[2].y > chips[0].y, 'dritter Knopf in der nächsten Reihe');
-  chips.forEach((c) => assert.ok(c.w >= 400 && c.h >= 85, c.key + ' ' + c.w + 'x' + c.h));
-  const last = chips[chips.length - 1];
-  assert.ok(last.y + last.h >= 500 && last.y + last.h <= 516, 'unterste Reihe reicht bis unten: ' + (last.y + last.h));
-  const vp = all.find((h) => h.key === 'vol+'), vm = all.find((h) => h.key === 'vol-');
-  assert.ok(vp.x > chips[1].x + chips[1].w && vm.x === vp.x && vp.y < vm.y, 'Lautstärke als Leiste rechts: + oben, − unten');
-  [vp, vm].forEach((h) => assert.ok(h.w >= 80 && h.w === h.h, 'quadratisch: ' + h.w + 'x' + h.h));
-  // schmale Ansicht: alles noch bedienbar groß
-  UI.hits(Profiles.list, false).forEach((h) => assert.ok(h.w >= 80 && h.h >= 60 && h.x + h.w <= 1140, h.key));
-  assert.strictEqual(chips.length, 8, 'acht Sounds = vier volle Reihen');
-});
-
-test('Lautstärke-Regler: antippen und ziehen', () => {
-  const UI = require(path.join(ROOT, 'apps/iconix_sounds/ui.js'));
-  for (const wide of [true, false]) {
-    const all = UI.hits(Profiles.list, wide), vp = all.find((h) => h.key === 'vol+'), vm = all.find((h) => h.key === 'vol-');
-    const cx = vp.x + vp.w / 2, top = vp.y + vp.h + 10, bot = vm.y - 10;
-    const hi = UI.volAt(cx, top, wide), lo = UI.volAt(cx, bot, wide), mid = UI.volAt(cx, (top + bot) / 2, wide);
-    assert.ok(hi > 0.9 && lo < 0.1 && mid > 0.3 && mid < 0.7, 'oben laut, unten leise: ' + [hi, mid, lo].map((v) => v.toFixed(2)));
-    assert.strictEqual(UI.volAt(cx, vp.y + 5, wide), -1, '[+] gehört nicht zum Regler');
-    assert.strictEqual(UI.volAt(vp.x - 60, top + 40, wide), -1, 'neben dem Regler: nichts');
-    assert.strictEqual(UI.volAt(cx, 0, wide, true), 1, 'beim Ziehen über den Rand: begrenzt');
-    assert.strictEqual(UI.volAt(cx, 999, wide, true), 0);
-    // keine Überschneidung mit den Knöpfen
-    assert.ok(!UI.hitAt(Profiles.list, cx, (top + bot) / 2, false, wide), 'Regler-Mitte ist kein Knopf');
+  for (const wide of [false, true]) {
+    const home = UI.hits(Profiles.list, wide), menu = UI.hits(Profiles.list, wide, true);
+    assert.deepStrictEqual(home.map(h => h.act), ['menu','mute','vol','vol', ...Array(5).fill('intensity')]);
+    assert.deepStrictEqual(home.filter(h => h.act === 'intensity').map(h => h.arg), [30,50,70,90,100]);
+    assert.deepStrictEqual(menu.filter(h => h.act === 'profile').map(h => h.arg), Profiles.ids);
+    assert(menu.some(h => h.act === 'back'));
+    for (const list of [home, menu]) list.forEach((h,i) => {
+      assert(h.x >= 0 && h.y >= 44 && h.w >= 75 && h.h >= 75 && h.y+h.h <= 516 && h.x+h.w <= (wide?1600:1140));
+      assert.strictEqual(UI.hitAt(Profiles.list,h.x+h.w/2,h.y+h.h/2,null,wide,list===menu).key,h.key);
+      for (const b of list.slice(i+1)) assert(h.x+h.w<=b.x || b.x+b.w<=h.x || h.y+h.h<=b.y || b.y+b.h<=h.y);
+    });
+    const minus = home.find(h => h.key === 'vol-'), plus = home.find(h => h.key === 'vol+');
+    const left = minus.x+minus.w+2, right = plus.x-2, y = minus.y+40;
+    assert.strictEqual(UI.volAt(left,y,wide),0);
+    assert.strictEqual(UI.volAt(right,y,wide),1);
+    assert(Math.abs(UI.volAt((left+right)/2,y,wide)-0.5)<0.01);
+    assert.strictEqual(UI.volAt(plus.x+5,y,wide),-1);
+    assert.strictEqual(UI.volAt(left,y+100,wide),-1);
+    assert.strictEqual(UI.volAt(0,y,wide,true),0);
+    assert.strictEqual(UI.volAt(1600,y,wide,true),1);
   }
   const src = fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds/main.js'), 'utf8');
   assert.ok(/ctx\.onTouch\(/.test(src) && /UI\.volAt\(/.test(src), 'Ziehen über ctx.onTouch');
@@ -1187,9 +1180,8 @@ test('Profile: Namen, Bauart, Umstellung gelöschter Sounds', () => {
   const texts = [];
   const g = { rect() {}, rrect() {}, line() {}, arc() {}, text(t) { texts.push(String(t)); } };
   UI.draw(g, { profiles: Profiles.list, profile: 'boxer6', rpm: 2950, speed: 87, volume: 0.8, enabled: true, wide: true, audio: { ok: true, text: 'x' } });
-  assert.ok(texts.includes('Boxer · 6 Zylinder') && !texts.some((t) => /turbo/i.test(t)), 'Bauart: ' + texts.filter((t) => /Zylinder/.test(t)));
-  // Mitte des Drehzahlmessers: Tempo, keine ausgeschriebene Drehzahl
-  assert.ok(texts.includes('87') && texts.includes('km/h') && !texts.some((t) => /2950|1\/min/.test(t)), texts.join('|'));
+  assert(texts.includes('Flat Six') && !texts.includes('Supra'));
+  assert(texts.includes('87') && texts.includes('km/h') && texts.includes('2950') && texts.includes('rpm'));
   const app = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds/app.json'), 'utf8'));
   const ps = app.settings.find((x) => x.key === 'profile');
   assert.deepStrictEqual(ps.options.map((o) => o[0]), Profiles.ids);
