@@ -126,6 +126,13 @@
    *   audio: { ok: bool, text: '…' }
    * }
    */
+  // Canvas labels are literal. Translate before wrapping, using actual glyph advances.
+  function fit(g, text, size, width) {
+    if (!g.width || g.width(text, size) <= width) return text;
+    while (text && g.width(text + '…', size) > width) text = text.slice(0, -1);
+    return text + '…';
+  }
+  function translated(g, text) { return g.translate ? g.translate(text) : text; }
   function draw(g, s) {
     setWide(!!s.wide);
     g.rect(0, 0, W, H, C.bg);
@@ -139,14 +146,22 @@
     if (s.sport) tags.push(['BOOST', C.accent2]);
     if (s.demo) tags.push(['DEMO', C.warn]);
     for (var t = 0; t < tags.length && tx < 440; t++) {
-      var tw = tags[t][0].length * 12 + 26;
+      var tag = translated(g, tags[t][0]);
+      var tw = Math.max(tag.length * 12, g.width ? g.width(tag, 16) : 0) + 26;
       tile(g, tx, 48, tw, 30, 15, C.bg, tags[t][1]);
       g.text(tags[t][0], tx + tw / 2, 69, 16, tags[t][1], 'center', true);
       tx += tw + 8;
     }
     drawTacho(g, s);
     var a = s.audio || { ok: false, text: 'Audio-Dienst nicht verbunden' };
-    var ls = wrap2(a.text, 38);
+    var status = translated(g, a.text);
+    var ls = wrap2(status, 38);
+    if (g.width && g.width(status, 21) > 402) {
+      var first = fit(g, status, 21, 402).slice(0, -1);
+      var sep = first.lastIndexOf(' · ');
+      if (sep > 0) first = first.slice(0, sep);
+      ls = [first, fit(g, status.slice(first.length).replace(/^ · /, ''), 21, 402)];
+    }
     g.rrect(28, 478 - 14, 12, 12, 6, a.ok ? C.ok : C.crit);
     for (var j = 0; j < ls.length; j++) g.text(ls[j], 50, 478 + j * 27, 21, C.dim, 'left', 'light');
 
@@ -254,16 +269,21 @@
     g.rrect(X0, 110, X1 - X0, 36, 6, LIGHT[m.state]);
     g.rrect(X0 + 1.5, 111.5, X1 - X0 - 3, 33, 5, C.bg2);
     g.rrect(X0 + 14, 122, 12, 12, 6, LIGHT[m.state]);
-    g.text(cut(m.text, s.wide ? 103 : 60), X0 + 38, 135, 20, C.text, 'left', 'light');
+    g.text(fit(g, cut(translated(g, m.text), s.wide ? 103 : 60), 20, X1 - X0 - 46), X0 + 38, 135, 20, C.text, 'left', 'light');
     for (i = 0; i < m.cards.length; i++) {
       var c = m.cards[i], x = X0 + (i % 2) * (w + 16), y = y0 + Math.floor(i / 2) * (h + 8);
       tile(g, x, y, w, h, 8, C.bg2, C.edge);
       g.rrect(x, y + 12, 4, h - 24, 2, LIGHT[c.state]);
       g.text(c.title, x + 18, y + 26, 17, C.dim, 'left', 'light');
-      var v = wrapWords(c.value, max), tip = wrapWords(c.hint, s.wide ? 62 : 35);
+      var value = translated(g, c.value), hint = translated(g, c.hint);
+      var v = wrapWords(value, max), tip = wrapWords(hint, s.wide ? 62 : 35);
+      if (g.width && g.width(value, 20) > w - 28) {
+        var line = fit(g, value, 20, w - 28).slice(0, -1);
+        v = [line, fit(g, value.slice(line.length).trim(), 20, w - 28)];
+      }
       g.text(v[0] || '', x + 18, y + 52, 20, C.text, 'left', 'light');
       if (v[1]) g.text(cut(v.slice(1).join(' '), max), x + 18, y + 76, 20, C.text, 'left', 'light');
-      else if (tip[0]) g.text(cut(tip.join(' '), s.wide ? 62 : 35), x + 18, y + 76, 16, c.state === 'ok' ? C.faint : LIGHT[c.state], 'left', 'light');
+      else if (tip[0]) g.text(fit(g, cut(tip.join(' '), s.wide ? 62 : 35), 16, w - 28), x + 18, y + 76, 16, c.state === 'ok' ? C.faint : LIGHT[c.state], 'left', 'light');
     }
   }
 
@@ -272,7 +292,7 @@
     var page = ((d.page || 0) % pages + pages) % pages;
     g.text('Seite ' + (page + 1) + '/' + pages, X1, 84, 20, C.dim, 'right', 'light');
     var ls = d.lines.slice(page * DIAG_LINES, page * DIAG_LINES + DIAG_LINES), maxL = s.wide ? 102 : 66;   // passend zum Umbruch in main.js
-    for (var i = 0; i < ls.length; i++) g.text(cut(ls[i], maxL), X0, 126 + i * 27, 19, C.dim, 'left', 'light');
+    for (var i = 0; i < ls.length; i++) g.text(fit(g, cut(translated(g, ls[i]), maxL), 19, X1 - X0), X0, 126 + i * 27, 19, C.dim, 'left', 'light');
   }
 
   function cut(t, n) { t = String(t || ''); return t.length > n ? t.slice(0, n - 1) + '…' : t; }

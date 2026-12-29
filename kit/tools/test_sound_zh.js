@@ -1,0 +1,71 @@
+'use strict';
+// Run after build.py iconix_sounds --language zh-CN --preview-only
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const root = path.resolve(__dirname, '../../dist/iconix_sounds/source/javascript');
+const app = name => require(path.join(root, name));
+const { Canvas } = app('kit/canvas');
+const fonts = app('kit/fonts');
+const ui = app('ui');
+const profiles = app('profiles').list;
+const spec = app('kit/app-spec.json');
+const original = require('../../apps/iconix_sounds/app.json');
+const locale = app('kit/locale.json');
+assert.strictEqual(locale.language, 'zh-CN');
+assert(fonts.has('cjk'));
+const atlas = fonts.get('label', 24, '声浪');
+for (const value of Object.values(locale.strings)) {
+  for (const ch of value) assert(atlas.glyphs[ch.codePointAt(0)], 'Missing glyph ' + ch);
+}
+spec.settings.forEach((s, i) => {
+  const before = original.settings[i];
+  assert(/[\u4e00-\u9fff]/.test(s.label));
+  assert.strictEqual(s.key, before.key);
+  assert.strictEqual(s.default, before.default);
+  if (s.options) assert.deepStrictEqual(s.options.map(a => a[0]), before.options.map(a => a[0]));
+});
+const state = { profiles, profile: 'supra', enabled: true, volume: 0.8, mode: 'sport', sport: true,
+  rpm: 3050, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
+const data = { connected: true, ds: {version:'1.2.3',playing:true}, rpm:3050, speed:86, enabled:true,
+  volume:0.8, route:{label:'In der CarPlay-Musik', mixing:true, compStep:1, compDb:2, vol:15, points:2},
+  marks:[{name:'app',text:'AUTOSTART',up:7}] };
+function render(name, changes) {
+  const canvas = new Canvas(ui.W,ui.H);
+  const g = app('graphics')(canvas);
+  const labels = [], draw = g.text;
+  g.text = (s,...args) => { labels.push(g.translate(s)); draw(s,...args); };
+  ui.draw(g, Object.assign({},state,changes));
+  if (process.argv.includes('--preview')) {
+    fs.writeFileSync(path.join(root,'../../../',name+'.png'),canvas.png());
+    console.log(name, labels.slice(12).join(' | '));
+  }
+  return labels;
+}
+for (const wide of [true,false]) {
+  const suffix = wide ? '-wide' : '-split';
+  const labels = render('sound'+suffix,{wide});
+  for (const [,name] of spec.settings.find(s => s.key === 'profile').options) assert(labels.includes(name),name);
+  assert(labels.includes('音量'));
+  assert(labels.includes('CarPlay 混音 · 播放中'));
+  assert(render('calibration'+suffix,{wide,cal:{vol:15,db:2.5}}).includes('校准'));
+  const details = { details:true, page:0, lines:['Status: Overlay-Mix: aus'] };
+  assert(render('details'+suffix,{wide,diag:details}).includes('状态: 叠加混音: 关闭'));
+  const diag = model => ({model:app('diagnose').build(model)});
+  assert(render('diagnosis'+suffix,{wide,diag:diag(data)}).includes('音频诊断'));
+  assert(render('offline'+suffix,{wide,audio:{ok:false,text:'Audio-Dienst: Dienst läuft nicht'},diag:diag(Object.assign({},data,{connected:false,ds:null,why:'Dienst läuft nicht'}))}).includes('服务未运行'));
+}
+console.log('Sound Drive zh-CN OK');
+const {Recorder, play} = app('kit/record');
+const setting = key => spec.settings.find(s => s.key === key);
+const sheet = app('kit/sheet').listSheet({
+  schema: spec.settings,
+  get: key => setting(key).default,
+  display: key => setting(key).options.find(o => o[0] === setting(key).default)[1]
+});
+const recorder = new Recorder(ui.W, ui.H);
+sheet.draw(recorder, app('kit/themes').theme());
+const settingsCanvas = new Canvas(ui.W, ui.H);
+settingsCanvas.fillRect(0, 0, ui.W, ui.H, ui.colors.bg);
+play(recorder.words(), settingsCanvas);
+if (process.argv.includes('--preview')) fs.writeFileSync(path.join(root,'../../../settings.png'), settingsCanvas.png());

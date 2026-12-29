@@ -54,8 +54,11 @@ def localize_spec(spec, language):
     language = normalize_language(language)
     words = load_locale(language)
     s = copy.deepcopy(spec)
-    s['version'] = package_version(s['version'], language)
+    if s.get('storeLanguage') != language:
+        s['version'] = package_version(s['version'], language)
     s['title'] = text(s['title'], words)
+    if 'description' in s:
+        s['description'] = text(s['description'], words)
     for screen in s.get('screens', []):
         if 'title' in screen:
             screen['title'] = text(screen['title'], words)
@@ -65,6 +68,8 @@ def localize_spec(spec, language):
             if len(item) > 2 and isinstance(item[2], str):
                 item[2] = text(item[2], words)
     for setting in s.get('settings', []):
+        if setting.get('group'):
+            setting['group'] = text(setting['group'], words)
         setting['label'] = text(setting['label'], words)
         for option in setting.get('options', []):
             option[1] = text(option[1], words)
