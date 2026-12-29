@@ -50,6 +50,8 @@ function click(key) {
   click('intensity:90');assert.strictEqual(values.intensity,90);
   click('mute');assert.strictEqual(values.enabled,false);
   click('mute');assert.strictEqual(values.enabled,true);
+  click('shiftLevel:2'); click('overrunLevel:1');
+  assert.strictEqual(values.shiftLevel,2); assert.strictEqual(values.overrunLevel,1);
   click('vol-');assert.strictEqual(values.volume,75);
   assert(touch(1,1100,180));assert(touch(3,1233,180));
   assert.strictEqual(values.volume,50);

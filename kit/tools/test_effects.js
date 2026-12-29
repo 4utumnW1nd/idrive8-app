@@ -1,0 +1,121 @@
+'use strict';
+const assert = require('assert');
+const Synth = require('../../tools/iconix-audiod/synth');
+const Feed = require('../../apps/iconix_sounds/vehicle_feed');
+const Clock = require('../../apps/iconix_sounds/clock');
+
+for (const sr of [24000,48000]) {
+  const s = new Synth(sr), buf = new Float32Array(sr);
+  s.setParams({rpm:2000});
+  s.render(buf,sr/2);
+  const threshold = s.rpm + 0.9*(s._virtualRpm(3500)-s.rpm);
+  s.setParams({rpm:3500});
+  let ms = 0;
+  while (s.rpm < threshold && ms < 100) { s.render(buf,sr/1000); ms++; }
+  console.log(sr,'RPM step t90 (ms)',ms);
+  assert(ms <= 31);
+}
+
+function drive(sequence, speed=65, loadSource="auto") {
+  let now=100000, events=[];
+  const original=Clock.now;
+  Clock.now=()=>now;
+  try {
+    const feed=new Feed(null,console,()=>({loadSource,carIdle:800,maxTorque:400}));
+    feed.on('sample',p=>{ if(p.effect) events.push(p.effect); });
+    for(const [rpm,torque,dt=50,v=speed] of sequence) {
+      now+=dt;
+      Object.assign(feed.v,{rpm,torque,torqueAt:now,speed:v,speedAt:now});
+      feed._sample();
+    }
+    return events;
+  } finally { Clock.now=original; }
+}
+const pull=[[3000,260],[3100,260],[3200,260],[3300,260]];
+const lift=pull.concat([[3280,-20],[3240,-20],[3200,-20],[3170,-20],[3140,-20],[3100,-20],[3050,-20]]);
+const shift=pull.concat([[3100,-20],[2650,0],[2500,220],[2550,230],[2600,250]]);
+assert.deepStrictEqual(drive(lift),['overrun']);
+assert.deepStrictEqual(drive(shift),['shift']);
+assert.deepStrictEqual(drive(shift,0),[]);
+const ramp = [[2700,0],[2800,0],[2900,0]].concat(pull);
+assert.deepStrictEqual(drive(ramp.concat(shift.slice(4)),65,'rpm'),['shift']);
+assert.deepStrictEqual(drive(ramp.concat(lift.slice(4)),65,'rpm'),['overrun']);
+assert.deepStrictEqual(drive(ramp.concat([[2900,0],[2500,0],[2350,0],[2200,0]]),65,'rpm'),[]);
+assert.deepStrictEqual(drive(pull.concat([[2400,220,600]])),[]);
+assert.deepStrictEqual(drive(pull.concat([[2400,220,50,54]])),[]);
+assert.deepStrictEqual(drive([[2100,-20],[2700,-10],[2800,-20],[2100,-20]]),[]);
+
+// The 500 ms keepalive must never replay a one-shot event.
+const Link = require('../../apps/iconix_sounds/audio_link');
+const link = new Link(console), packets = [];
+link.send = packet => packets.push(packet);
+const sample = {rpm:2600,load:0.6,speed:70,at:Clock.now()};
+link.params(sample);
+link.params(Object.assign({effect:'shift'},sample));
+link.lastSend -= 501;
+link._tick();
+assert.deepStrictEqual(packets.map(p=>p.effect),[undefined,'shift',undefined]);
+
+function render(effect,level,cfg,sr) {
+  const s=new Synth(sr), buf=new Float32Array(sr);
+  s.configure(Object.assign({[effect+'Level']:level},cfg));
+  const p={rpm:3100,load:0.5,speed:70};
+  s.setParams(p); s.render(buf,sr/2);
+  s.setParams(Object.assign({effect},p));
+  assert(s.render(buf,sr/2)<=0.981);
+  return buf;
+}
+for(const sr of [24000,48000]) for(const effect of ['shift','overrun']) {
+  const base=render(effect,0,{},sr);
+  assert.deepStrictEqual(base,render(null,0,{},sr));
+  let prev=0;
+  for(const level of [1,2,3]) {
+    const buf=render(effect,level,{},sr);
+    const rms=Math.sqrt(buf.reduce((sum,v,i)=>sum+(v-base[i])**2,0)/sr);
+    assert(rms>prev+0.001 && rms<0.2);
+    prev=rms;
+    assert.deepStrictEqual(buf.slice(-100),base.slice(-100));
+  }
+  for(const cfg of [{enabled:false},{hold:true},{volume:0},{duck:true}])
+    assert.deepStrictEqual(render(effect,3,cfg,sr),render(effect,0,cfg,sr));
+}
+console.log('Effects OK');
+
+// Replay the same drive twice through the feed and synth for offline listening.
+if (process.argv.includes('--preview')) {
+  const fs = require('fs'), sr = 24000, n = sr/20;
+  const frames = [], original = Clock.now;
+  let now=100000;
+  Clock.now=()=>now;
+  try {
+    for (const level of [0,2]) {
+      const synth=new Synth(sr), feed=new Feed(null,console,()=>({loadSource:'auto',carIdle:800,maxTorque:400}));
+      synth.configure({profile:'supra',volume:0.55,shiftLevel:level,overrunLevel:level});
+      feed.on('sample',p=>{
+        if (p.effect) console.log(p.effect,frames.length/sr);
+        synth.setParams(p);
+        const buf=new Float32Array(n*2);
+        synth.render(buf,n);
+        for(let i=0;i<n;i++) frames.push(buf[2*i]);
+      });
+      for(let i=0;i<100;i++) {
+        now+=50;
+        const rpm=i<40 ? 1400+60*i : i===40 ? 3540 : i<70 ? 2680+(i-41)*42 : 3850-(i-70)*34;
+        const torque=i>=70 ? -30 : i===40 ? 0 : 280;
+        Object.assign(feed.v,{rpm,torque,torqueAt:now,speed:35+Math.min(i,70)*0.5,speedAt:now});
+        feed._sample();
+      }
+    }
+  } finally { Clock.now=original; }
+  const wav=Buffer.alloc(44+2*frames.length);
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length-8,4); wav.write('WAVEfmt ',8);
+  wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
+  wav.writeUInt32LE(sr,24); wav.writeUInt32LE(2*sr,28); wav.writeUInt16LE(2,32);
+  wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(wav.length-44,40);
+  frames.forEach((v,i)=>{
+    const t=i%(sr*5), fade=Math.min(1,t/1200,(sr*5-t)/2400);
+    wav.writeInt16LE(Math.round(v*fade*25000),44+2*i);
+  });
+  fs.mkdirSync('dist',{recursive:true});
+  fs.writeFileSync('dist/effects-ab.wav',wav);
+}

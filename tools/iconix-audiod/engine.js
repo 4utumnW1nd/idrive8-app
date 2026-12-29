@@ -32,7 +32,7 @@ const LEAD_MS = Number(process.env.ICONIX_LEAD_MS) || 160;
 // Untergrenze 80 ms (siehe FB_LEAD_START für den Start und die Anpassung).
 const FB_LEAD_MS = Number(process.env.ICONIX_FB_LEAD_MS) || 80;
 const FB_LEAD_MAX = 200;
-// Start großzügig (Head Unit beim Hochfahren ausgelastet -> sonst Aussetzer/Quietschen), danach alle 10 s
+// Start großzügig (Head Unit beim Hochfahren ausgelastet -> sonst Aussetzer/Quietschen), danach alle 4 s
 // ohne Aussetzer 10 ms knapper bis zur Untergrenze; bei einem Aussetzer sofort +30 ms.
 // Die Untergrenze merkt sich, wo es zu knapp war (Vorlauf beim Aussetzer + 20 ms): Früher ging es nach jedem Aussetzer
 // wieder bis 60 ms hinunter – bis zum nächsten, also rund alle 30 s einer (62 in 33 min). Sie sinkt nur alle
@@ -518,6 +518,7 @@ Engine.prototype._tick = function () {
   this.lastTick = now;
   const testing = now < this.testUntil || this.steady;
   if (testing) {
+    synth.burst = null;
     // Abgleich: gleichmäßiger Ton zum Vergleichen, sonst Testfahrt
     synth.setParams(this.steady ? { rpm: 2200, load: 0.5, speed: 0, overrun: false } : sweepAt((now - this.testStart) / 1000, synth.cfg));
     synth.stale = false;
@@ -576,7 +577,7 @@ Engine.prototype._tick = function () {
       if (this.fbLead < FB_LEAD_MAX) { this.fbLead = Math.min(FB_LEAD_MAX, this.fbLead + 30); this.log('Aussetzer – Vorlauf jetzt ' + this.fbLead + ' ms'); }
     } else {
       if (this.fbFloor > FB_LEAD_MS && now - this.fbFloorAt > FB_FLOOR_MS) { this.fbFloor = Math.max(FB_LEAD_MS, this.fbFloor - 10); this.fbFloorAt = now; }
-      if (now - this.fbCalm > 10000 && this.fbLead > this.fbFloor) { this.fbLead = Math.max(this.fbFloor, this.fbLead - 10); this.fbCalm = now; }
+      if (now - this.fbCalm > 4000 && this.fbLead > this.fbFloor) { this.fbLead = Math.max(this.fbFloor, this.fbLead - 10); this.fbCalm = now; }
     }
     // Was ansteht: alles, was dieser Player je bekam (out.sent, wird nie zurückgesetzt), minus was er gespielt hat.
     // Nie negativ (Rundung): sonst schriebe der Dienst über den Vorlauf hinaus vor – mehr Verzögerung.

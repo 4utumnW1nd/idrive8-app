@@ -159,7 +159,7 @@
     this.sr = sampleRate || 48000;
     this.cfg = {
       enabled: true, profile: Profiles.DEFAULT,
-      volume: 0.6, intensity: 0.7, sport: false, duck: false, mode: null, hold: false,
+      volume: 0.6, overrunLevel: 0, shiftLevel: 0, intensity: 0.7, sport: false, duck: false, mode: null, hold: false,
       speedVol: 4, startSound: true, bassDb: 0, barkPct: 1,
       carIdle: 800, carRedline: 4800
     };
@@ -181,7 +181,7 @@
     this.now = 0; this.rpmAt = -1; this.rpmRate = 0; this.rpmGap = 0;
     this.offTime = -1; this.startT = -1; this.runG = 0; this.kRun = k(0.08);      // Startsound: Motor-aus-Dauer (-1 = läuft/unbekannt), Zeit im Ablauf
     this.agg = 0; this.aggCab = 0; this.kAgg = k(1.0); this.barkMul = 1;
-    this.kR = k(0.025); this.kL = k(0.04); this.kS = k(0.2); this.kG = k(0.12); this.kGd = k(0.07); this.kV = k(0.1);
+    this.kR = k(0.012); this.kL = k(0.04); this.kS = k(0.2); this.kG = k(0.12); this.kGd = k(0.07); this.kV = k(0.1);
 
     // Impuls-Pool
     this.pR = new Float64Array(MAXP); this.pE1 = new Float64Array(MAXP); this.pE2 = new Float64Array(MAXP);
@@ -241,6 +241,7 @@
   };
 
   Synth.prototype._reset = function () {
+    this.burst = null;
     this.phase = 0; this.dist = this.prep && this.prep.ang ? this.prep.ang[0] + 1e-6 : 0; this.next = 0;
     this.pOn.fill(0); this.pHigh = 0;
     this.hdr0.reset(); this.hdr1.reset(); this.pipe.reset(); this.cham.reset();
@@ -271,6 +272,8 @@
     }
     this.cfg.volume = clamp(finite(+this.cfg.volume, 0.8), 0, 1);
     this.cfg.intensity = clamp(finite(+this.cfg.intensity, 0.7), 0, 1);
+    this.cfg.overrunLevel = clamp(Math.round(finite(+this.cfg.overrunLevel, 0)), 0, 3);
+    this.cfg.shiftLevel = clamp(Math.round(finite(+this.cfg.shiftLevel, 0)), 0, 3);
     this.cfg.carIdle = clamp(finite(+this.cfg.carIdle, 800), 300, 2000);
     this.cfg.carRedline = clamp(finite(+this.cfg.carRedline, 4800), this.cfg.carIdle + 500, 12000);
     this.cfg.speedVol = clamp(finite(+this.cfg.speedVol, 4), 0, 8);
@@ -306,6 +309,37 @@
     this.target.load = clamp(finite(+p.load, this.target.load), 0, 1);
     this.target.speed = clamp(finite(+p.speed, this.target.speed), 0, 400);
     this.target.overrun = !!p.overrun;
+    if (p.effect === 'shift' || p.effect === 'overrun') {
+      var key = p.effect + 'Level';
+      if (this.cfg[key] && this._canBurst()) {
+        this.burst = {key:key, shift:p.effect === 'shift', frame:0, noise:0, seed:1234567};
+      }
+    }
+  };
+
+  Synth.prototype._canBurst = function () {
+    var c = this.cfg;
+    return c.enabled && c.volume > 0 && !c.hold && !c.duck && !this.stale && !this.pending &&
+      this.startT < 0 && this.target.rpm > c.carIdle + 250 && this.target.speed >= 10;
+  };
+
+  // Separate noise stream keeps the underlying engine identical after the transient.
+  // One deep shift thump or three diminishing exhaust pulses, with a tapered tail.
+  Synth.prototype._burstSample = function () {
+    var b = this.burst, t = b.frame++ / this.sr;
+    if (t >= (b.shift ? 0.16 : 0.35)) { this.burst = null; return 0; }
+    var pulse = b.shift ? 0 : t >= 0.23 ? 2 : t >= 0.09 ? 1 : 0;
+    var age = t - (pulse === 2 ? 0.23 : pulse === 1 ? 0.09 : 0);
+    var width = b.shift ? 0.16 : pulse === 0 ? 0.09 : pulse === 1 ? 0.14 : 0.12;
+    var env = smooth(age / 0.002) * smooth((width - age) / 0.012) *
+      Math.exp(-age * (b.shift ? 26 : 39)) * (1 - pulse * 0.24);
+    var x = b.seed;
+    x ^= x << 13; x ^= x >>> 17; x ^= x << 5; b.seed = x;
+    b.noise += (x / 2147483648 - b.noise) * (8500 / this.sr);
+    var phase = TWO_PI * age * ((b.shift ? 115 : 152 - pulse * 16) - 210 * age);
+    var tone = Math.sin(phase) + 0.32 * Math.sin(phase * 2.34);
+    return env * (tone + b.noise * (b.shift ? 1 : 1.6)) * this.cfg[b.key] *
+      (b.shift ? 0.18 : 0.14) * this.gain * this.runG * Math.min(1, this.vol);
   };
 
   // Drehzahl jetzt: zwischen zwei Meldungen die Steigung fortschreiben (höchstens bis zur nächsten erwarteten), danach
@@ -340,6 +374,7 @@
     }
     var p = this.profile;
     // hold: Tonweg gerade nicht hörbar (verbindet, weg, Lautstärkeknopf gedreht) -> weich aus, danach weich ein
+    if (this.burst && (!this._canBurst() || !c[this.burst.key])) this.burst = null;
     var tgtGain = (c.enabled && !c.hold && !this.stale && !this.pending) ? 1 : 0;
     // Lautstärkekurve v^1,5 (vorher v²): 60 % klingen jetzt wie früher ~70 %; über 1 (Boost) geht es gedämpft (^0,75) in den Begrenzer.
     // Einen Pegel je Profil (gain) gibt es nicht mehr: Die Pegelkarte normiert jedes Profil, dazu levelDb.
@@ -565,6 +600,7 @@
       dly[dlyI & 127] = s; s = dly[(dlyI - 2 * CR) & 127]; dlyI++;
       amp += ampStep;
       s *= amp;
+      if (this.burst) s += this._burstSample();
       if (s !== s) { s = 0; bad = true; } else if (s > 0.8 || s < -0.8) s = softLimit(s);
       out[o++] = s; out[o++] = s;
       a = s < 0 ? -s : s;

@@ -33,6 +33,7 @@ jobs:
       - run: node kit/tools/test_sound_zh.js
       - run: node kit/tools/test_sound_controls.js
       - run: python3 kit/tools/test_sound_alias.py
+      - run: node kit/tools/test_effects.js
       - run: node kit/tools/test_iconix_route.js
       - run: node kit/tools/test_autostart.js
       - run: node kit/tools/test_iconix_chaos.js

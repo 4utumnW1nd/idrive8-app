@@ -26,8 +26,8 @@ spec.settings.forEach((s, i) => {
   if (s.options) assert.deepStrictEqual(s.options.map(a => a[0]), before.options.map(a => a[0]));
 });
 const state = { profiles, profile: 'supra', enabled: true, volume: 0.8, mode: 'sport', sport: true,
-  rpm: 3050, load: 0.48, intensity: 0.7, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
-const data = { connected: true, ds: {version:'1.2.3',playing:true}, rpm:3050, speed:86, enabled:true,
+  rpm: 3050, load: 0.48, intensity: 0.7, overrunLevel:2, shiftLevel:1, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
+const data = { connected: true, ds: {version:'1.4.0',playing:true}, rpm:3050, speed:86, enabled:true,
   volume:0.8, route:{label:'In der CarPlay-Musik', mixing:true, compStep:1, compDb:2, vol:15, points:2},
   marks:[{name:'app',text:'AUTOSTART',up:7}] };
 function render(name, changes) {

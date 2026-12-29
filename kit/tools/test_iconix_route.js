@@ -461,11 +461,11 @@ test('Oberfläche: alles Bedienbare links von x = 1140 (geteilte Ansicht verdeck
   all.forEach((h) => assert.ok(h.x + h.w <= 1140, h.key + ' reicht bis ' + (h.x + h.w)));
 });
 
-test('Home has one profile entry point, five intensity choices and no reserved actions', () => {
+test('Home has one profile entry point, five intensity choices and two independent effects', () => {
   const UI = require(path.join(ROOT, 'apps/iconix_sounds/ui.js'));
   for (const wide of [false, true]) {
     const home = UI.hits(Profiles.list, wide), menu = UI.hits(Profiles.list, wide, true);
-    assert.deepStrictEqual(home.map(h => h.act), ['menu','mute','vol','vol', ...Array(5).fill('intensity')]);
+    assert.deepStrictEqual(home.map(h => h.act), ['menu','mute','vol','vol', ...Array(5).fill('intensity'), ...Array(4).fill('overrunLevel'), ...Array(4).fill('shiftLevel')]);
     assert.deepStrictEqual(home.filter(h => h.act === 'intensity').map(h => h.arg), [30,50,70,90,100]);
     assert.deepStrictEqual(menu.filter(h => h.act === 'profile').map(h => h.arg), Profiles.ids);
     assert(menu.some(h => h.act === 'back'));

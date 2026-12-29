@@ -5,7 +5,7 @@
  * darf die Tonkanäle des Autos nicht öffnen.
  *
  * Protokoll: eine JSON-Nachricht pro Zeile.
- *   App -> Dienst: hello, config {cfg}, params {rpm, load, speed, overrun}, test, diag
+ *   App -> Dienst: hello, config {cfg}, params {rpm, load, speed, overrun, effect}, test, diag
  *   Dienst -> App: status {error, backend, playing, underruns, ...}, diag {lines}
  * Zusätzlich schreibt der Dienst /tmp/iconix-audiod.json – daran erkennt die App, ob er überhaupt läuft.
  */
@@ -101,22 +101,22 @@ class AudioLink extends EventEmitter {
   configure(cfg) { this.cfg = cfg; this.send({ op: 'config', cfg: cfg }); }
 
   // sofort weitergeben (der Takt unten sendet nur noch Keepalives) – spart im Schnitt ~25 ms Verzögerung
-  params(sample) { this.latest = sample; this._tick(); }
+  params(sample) { this.latest = sample; this._tick(sample.effect); }
 
   test() { return this.send({ op: 'test' }); }
 
   /** Technische Zeilen vom Dienst anfordern; sie kommen als Ereignis 'diag'. */
   diagnose() { return this.send({ op: 'diag' }); }
 
-  _tick() {
+  _tick(effect) {
     const p = this.latest, now = Clock.now();
     if (!p || (now - p.at > STALE_MS && !(p.rpm < 100 && now - p.at < OFF_KEEP_MS))) return;
     const rpm = Math.round(p.rpm), load = Math.round(p.load * 1000) / 1000, speed = Math.round(p.speed * 10) / 10;
     // gerundet senden und Unverändertes nur als Keepalive alle 500 ms
     const key = rpm + '|' + load + '|' + speed + '|' + (p.overrun ? 1 : 0);
-    if (key === this.lastKey && now - this.lastSend < 500) return;
+    if (!effect && key === this.lastKey && now - this.lastSend < 500) return;
     this.lastKey = key; this.lastSend = now;
-    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun });
+    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun, effect: effect });
   }
 
   /** Noch im Aufbau (App gerade gestartet)? */

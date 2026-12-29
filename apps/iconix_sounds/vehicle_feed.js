@@ -200,11 +200,47 @@ class VehicleFeed extends EventEmitter {
   speedAvailable() { return !!this.v.speedAt && Clock.now() - this.v.speedAt < SPEED_FRESH_MS; }
   speed() { return this.speedAvailable() ? this.v.speed : 0; }
 
+  // Use measured RPM and unsmoothed load, before the synthetic downshift blip.
+  _effect(now, rpm, load, coast, idle) {
+    const speed = this.speed(), prev = this.effectAt;
+    this.effectAt = now;
+    if (!prev || now - prev > 220 || speed < 10 || !this.fresh('speed') ||
+        rpm < idle + 550 || now < this.effectCooldown) {
+      this.pull = null;
+      return;
+    }
+    let p = this.pull;
+    if (p && (now - p.at > 350 || speed < p.speed - 2)) this.pull = p = null;
+    if (!p) {
+      if (load >= 0.3 && rpm >= idle + 1200)
+        this.pull = { at:now, start:now, rpm, speed };
+      return;
+    }
+    if (rpm >= p.rpm && load >= 0.3) {
+      p.rpm = rpm; p.at = now; p.speed = speed; p.lift = 0;
+      return;
+    }
+    if (p.at - p.start < 80) return;
+    // A torque cut can precede a shift. Wait briefly before committing to a lift.
+    if (coast && !p.lift) p.lift = now;
+    if (!coast) p.lift = 0;
+    const drop = p.rpm - rpm;
+    let event;
+    if (drop >= Math.max(400, p.rpm * 0.12) && drop < p.rpm * 0.48 &&
+        drop >= (now - p.at) * 2 && load >= 0.18 && !coast) event = 'shift';
+    else if (p.lift && now - p.lift >= 150 && drop >= 0 && drop < p.rpm * 0.12) event = 'overrun';
+    if (event) {
+      this.pull = null;
+      this.effectCooldown = now + 400;
+    }
+    return event;
+  }
+
   _sample() {
     const cfg = this.getCfg();
     const now = Clock.now();
     const rpm = this.v.rpm;
-    let load = 0, overrun = false, src = cfg.loadSource;
+    let load = 0, overrun = false, inferred = false, src = cfg.loadSource;
     // Pedal erst abonnieren, wenn es gebraucht wird: Motor läuft, aber kein Motormoment kommt (Auto ohne FES-Moment)
     if (!this.pedalOn && (src === 'pedal' || (src === 'auto' && rpm > 300 && !this.fresh('torque') && now - (this.startAt || now) > 5000))) this._watchPedal();
 
@@ -223,10 +259,18 @@ class VehicleFeed extends EventEmitter {
       load = this.v.pedal / 100;
       overrun = this.v.pedal < 1 && rpm > cfg.carIdle + 400;
     } else {
+      inferred = true;
       // Ersatz: Drehzahlanstieg
       load = clamp(slope / 1500, 0, 1);
       overrun = slope < -300 && rpm > cfg.carIdle + 400;
     }
+    const prev = this.rpmHist[this.rpmHist.length - 2];
+    // With RPM-only load the 250 ms slope still shows deceleration after a shift.
+    // Require a measured rebound before firing. A continued rapid fall is ambiguous.
+    const recent = prev && now > prev[0] ? (rpm - prev[1]) * 1000 / (now - prev[0]) : 0;
+    const useRecent = inferred && this.pull;
+    const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
+      useRecent ? recent < -300 : overrun, cfg.carIdle);
     // Runterschalten: Das Getriebe gibt Zwischengas, die Drehzahl springt hoch, das Moment bleibt aber klein oder
     // negativ (Schub). Ohne Ausgleich klang das wie Schub. Schneller Drehzahlanstieg = Gasstoß -> Last und kein Schub.
     if (slope > 900 && rpm > cfg.carIdle + 200) {
@@ -239,12 +283,14 @@ class VehicleFeed extends EventEmitter {
     // leicht glätten, damit Lastsprünge nicht knacken (steigend schneller als fallend)
     this.load += (load - this.load) * (load > this.load ? 0.6 : 0.4);
 
-    const ahead = clamp(slope * PREDICT_S, -PREDICT_MAX, PREDICT_MAX);
+    // Stop projecting the old trend on a reversal, stall or data gap.
+    const ahead = prev && now - prev[0] <= 220 && rpm > 300 && prev[1] > 300 &&
+      (rpm - prev[1]) * slope > 0 ? clamp(slope * PREDICT_S, -PREDICT_MAX, PREDICT_MAX) : 0;
     this.emit('sample', {
       rpm: Math.max(0, rpm + ahead),
       load: this.load,
       speed: this.speed(),
-      overrun: overrun,
+      overrun: overrun, effect: effect,
       src: src,
       at: now
     });

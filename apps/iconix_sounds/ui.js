@@ -37,8 +37,9 @@
       return options.map((arg,i) => box(act+':'+arg,act,arg,start+step*i,y,step-10,82));
     }
     const intensity = row(233, levels, 'intensity');
-    return { end, left, x, home:home.concat(intensity), intensity,
-      track:{ a:start+94, b:end-182 }, reserved:[row(325,effects,'overrun'),row(417,effects,'shift')] };
+    const overrun = row(325,[0,1,2,3],'overrunLevel'), shift = row(417,[0,1,2,3],'shiftLevel');
+    return { end, left, x, home:home.concat(intensity,overrun,shift), intensity,
+      track:{ a:start+94, b:end-182 }, effectRows:[overrun,shift] };
   }
   const layouts = [geometry(false), geometry(true)];
   function layout(wide) { return layouts[wide ? 1 : 0]; }
@@ -153,9 +154,9 @@
     }
     g.text('激进程度',l.x,285,size,C.dim);
     l.intensity.forEach((h,i)=>button(g,h,tone[i],h.arg===Math.round(s.intensity*100),s.wide?23:20));
-    l.reserved.forEach((row,i)=>{
-      g.text(i?'升挡放炮':'收油回火',l.x,row[0].y+52,size,C.faint);
-      row.forEach(h=>button(g,h,h.arg,false,22,true));
+    l.effectRows.forEach((row,i)=>{
+      g.text(i?'升挡放炮':'收油回火',l.x,row[0].y+52,size,C.dim);
+      row.forEach(h=>button(g,h,effects[h.arg],h.arg===(s[h.act]||0),22));
     });
   }
   function draw(g,s) {
