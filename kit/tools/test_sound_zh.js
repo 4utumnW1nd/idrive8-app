@@ -55,8 +55,16 @@ for (const wide of [true,false]) {
   assert(render('diagnosis'+suffix,{wide,diag:diag(data)}).includes('音频诊断'));
   assert(render('offline'+suffix,{wide,audio:{ok:false,text:'Audio-Dienst: Dienst läuft nicht'},diag:diag(Object.assign({},data,{connected:false,ds:null,why:'Dienst läuft nicht'}))}).includes('服务未运行'));
 }
-console.log('Sound Drive zh-CN OK');
-const {Recorder, play} = app('kit/record');
+const {Recorder, play, atlasById} = app('kit/record');
+for (const label of ['动力四缸', 'Supra 直六', '肌肉 V8', '设置', '音量', '静音 / 取消静音']) {
+  const r = new Recorder(ui.W, ui.H, {textScale: 1.164});
+  r.text(label, 0, 50, 24, '#ffffff', {literal:true, font:'light'});
+  assert(r.atlases.size > 0);
+  for (const id of r.atlases) assert.strictEqual(atlasById(id).family, 'cjk', label);
+  const fallback = new Recorder(ui.W, ui.H, {textScale: 1.164});
+  fallback.text(label.replace(/[一-鿿]/g, '?'), 0, 50, 24, '#ffffff', {literal:true, font:'light'});
+  assert.notDeepStrictEqual(r.words(), fallback.words());
+}
 const setting = key => spec.settings.find(s => s.key === key);
 const sheet = app('kit/sheet').listSheet({
   schema: spec.settings,
@@ -69,3 +77,4 @@ const settingsCanvas = new Canvas(ui.W, ui.H);
 settingsCanvas.fillRect(0, 0, ui.W, ui.H, ui.colors.bg);
 play(recorder.words(), settingsCanvas);
 if (process.argv.includes('--preview')) fs.writeFileSync(path.join(root,'../../../settings.png'), settingsCanvas.png());
+console.log('Sound Drive zh-CN OK');

@@ -3,7 +3,7 @@
   "title": "模拟声浪",
   "description": "根据转速和负载模拟八种发动机声浪，通过车载扬声器播放。需配合 Sound Drive Audio 使用。",
   "storeLanguage": "zh-CN",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "vendor": "custom",
   "loggingId": "ICXS",
   "iconGlyph": "engine",

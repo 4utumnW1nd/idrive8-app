@@ -718,11 +718,9 @@ def build(app_id, language=None, preview_only=False):
         for name, target in (('cjk-zh-TW.json', 'cjk.json'), ('OFL-NotoSansTC.txt', 'OFL-NotoSansTC.txt')):
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', name), os.path.join(fonts, target))
     if language == 'zh-CN':
-        if app_id == 'iconix_sounds':
-            for name in ('sound-zh-CN.json', 'OFL-NotoSansSC.txt'):
-                target = 'cjk.json' if name.endswith('.json') else name
-                shutil.copy(os.path.join(KIT, 'localization', 'fonts', name),
-                            os.path.join(src, 'javascript', 'kit', 'fonts', target))
+        # Store aliases change app_id. Ship CJK with the other runtime fonts.
+        if not os.path.isfile(os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json')):
+            raise RuntimeError('Missing Simplified Chinese font atlas')
         # Diagnostic glyphs are Chinese-only; keep the English runtime atlas intact.
         if app_id == 'dtc_scanner':
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', 'diagnostic-zh-CN.json'),

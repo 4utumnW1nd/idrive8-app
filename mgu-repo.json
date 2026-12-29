@@ -14,7 +14,6 @@
       "output": "dist/{id}@{version}.tgz",
       "shared": [
         "kit/runtime",
-        "kit/localization/fonts",
         "kit/platform",
         "kit/tools/build.py",
         "kit/tools/pack_data.py",

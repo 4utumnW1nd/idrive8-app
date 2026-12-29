@@ -29,6 +29,6 @@ python kit/tools/build.py iconix_sounds --language zh-CN
 
 ## 维护与验证
 
-- 词表位于 kit/runtime/locales/zh-CN.json。字库位于 kit/localization/fonts/sound-zh-CN.json，使用 Noto Sans SC，许可文件在同一目录。新增字符时须同步更新字库。
+- 词表位于 kit/runtime/locales/zh-CN.json。自 1.2.4 起，中文字库 kit/runtime/fonts/cjk.json 随运行时打包，使用 Noto Sans SC，许可文件在同一目录。新增字符时须同步更新字库。
 - 界面汉化保留声浪 ID、选项值和默认参数。服务返回的原始日志、设备名和错误码可能保留原文。
 - 本地中文渲染、音频路由、自启动与 ALSA 播放测试通过。

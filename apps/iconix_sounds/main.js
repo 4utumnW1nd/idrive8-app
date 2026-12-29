@@ -28,7 +28,7 @@ const CarRoute = require('./car_route');
 const Diagnose = require('./diagnose');
 const Clock = require('./clock');
 
-const VERSION = '1.2.3';
+const VERSION = '1.2.3'; // Audio service protocol and minimum daemon version
 // eigener Reiter "Sound" neben "Settings" im Kopf des Kits (führt aus den Einstellungen zurück)
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
 // Audiomanager-Verbindung: Sie braucht im Auto ~6 s, bis sie hörbar ist (CS_CONNECTED). Darum wird sie schon beim
@@ -204,7 +204,7 @@ function startCore(host) {
   route.start();
   // die Plattform beendet die App (Update, Abschalten): Tonweg sauber freigeben
   if (host.app && typeof host.app.on === 'function') host.app.on('shutdown', () => { route.stop(); });
-  log.info('iconix: Kern gestartet, Version ' + VERSION + ', Tonweg ' + synthCfgCache.route);
+  log.info('iconix: Kern gestartet, Version ' + ((host.spec && host.spec.version) || VERSION) + ', Tonweg ' + synthCfgCache.route);
 
   // Testsound: Tonweg sofort bereitstellen; ist er noch nicht hörbar (verbindet ~6 s), startet der Test, sobald er es ist
   const test = () => { lastActivity = Clock.now(); if (route.audible()) link.test(); else pendingTest = Clock.now(); };

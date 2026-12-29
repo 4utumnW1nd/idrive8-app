@@ -554,7 +554,7 @@ test('Umlaute: jede Schrift der Oberfläche hat alle Zeichen der App, die alten 
   let text = fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds/app.json'), 'utf8');
   ['ui', 'main', 'diagnose', 'car_route', 'audio_link', 'profiles'].forEach((n) => { text += fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds', n + '.js'), 'utf8'); });
   const chars = Array.from(new Set(text)).filter((c) => c > '~');
-  const cjk = require(path.join(ROOT, 'kit/localization/fonts/sound-zh-CN.json')).sizes[0];
+  const cjk = require(path.join(ROOT, 'kit/runtime/fonts/cjk.json')).sizes[0];
   ['label', 'bold', 'light'].forEach((fam) => [15, 20, 24, 32, 40, 60].forEach((size) => {
     const f = fonts.get(fam, size, 'ä');
     chars.forEach((c) => {

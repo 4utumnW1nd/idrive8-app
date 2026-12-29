@@ -116,4 +116,4 @@ läuft mit Echtzeit-Priorität, damit es auf einem ausgelasteten Head Unit nicht
 
 ## Lizenz
 
-[MIT](LICENSE) · [Noto Sans SC 字库许可](kit/localization/fonts/OFL-NotoSansSC.txt)
+[MIT](LICENSE) · [Noto Sans SC 字库许可](kit/runtime/fonts/OFL-NotoSansSC.txt)
