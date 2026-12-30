@@ -786,9 +786,11 @@ test('Hörbar erst ab CS_CONNECTED (Auto braucht ~6 s); verlorene Verbindung sof
   r.want('overlay', true);
   await r._step();
   assert.ok(r.conn && !r.audible(), 'verbindet noch: stumm');
+  assert.ok(r.short().includes(': verbinde'));
   am.conns.forEach((c) => { c.connectionState = 2; });
   r.lastVerify = 0; await r._step();
   assert.ok(r.audible(), 'jetzt verbunden: hörbar');
+  assert.ok(r.short().includes(': verbunden'));
   am.conns = [];                              // CarPlay-Navi übernimmt den Overlay-Platz
   await r._pollDuck();
   assert.ok(!r.conn && !r.audible(), 'Verbindung weg -> stumm, bis neu verbunden');

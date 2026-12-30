@@ -161,7 +161,15 @@ function startCore(host) {
   let switching = null;
   const wantRoute = () => bool(setting(settings, 'enabled')) && lastActivity > 0 && Clock.now() - lastActivity < ROUTE_KEEP_MS;
   // hörbar oder nicht (verbindet noch, Verbindung weg, Lautstärkeknopf gedreht): Ton weich aus- bzw. einblenden
-  route.onChange = audible => { if (switching || held === !audible) return; held = !audible; synthCfgCache.hold = held; link.configure(synthCfgCache); };
+  const syncRouteHold = () => {
+    if (switching) return;
+    const nextHold = !route.audible();
+    if (held === nextHold) return;
+    held = nextHold;
+    synthCfgCache.hold = held;
+    link.configure(synthCfgCache);
+  };
+  route.onChange = syncRouteHold;
   setInterval(() => {
     const ds = link.connected ? link.daemonStatus : null;
     const now = Clock.now();
@@ -188,7 +196,10 @@ function startCore(host) {
       if (ds && ds.playing && !held) { held = true; synthCfgCache.hold = true; link.configure(synthCfgCache); switching = setTimeout(apply, 200); }
       else apply();
     }
-    if (!switching) route.want(effRoute, wantRoute());
+    if (!switching) {
+      route.want(effRoute, wantRoute());
+      syncRouteHold();
+    }
     // Telefon, Navi-Ansage, Parkpiepser: Motorsound absenken (CarRoute beobachtet den Audiomanager)
     if (route.ducked !== ducked) { ducked = route.ducked; synthCfgCache.duck = ducked; link.configure(synthCfgCache); }
     // wartender Testsound: starten, sobald der Tonweg hörbar ist (spätestens nach 10 s)
@@ -256,8 +267,9 @@ function outdated(link) {
 let audioCache = { key: '', val: null };
 function audioStatus(c) {
   const l = c.link, ds = l.connected ? l.daemonStatus : null, r = c.route.short(), old = outdated(l);
-  const svc = !l.connected ? (l.waiting() ? 'verbinde …' : l.why()) : !ds ? 'verbunden' : ds.error ? ds.error : ds.opening ? 'öffnet Kanal' : ds.playing ? 'spielt' : 'bereit';
-  const ok = l.connected && !(ds && ds.error) && (!c.route.needsAm() || /^(verbunden|aus|Pause)/.test(c.route.state));
+  const routeReady = c.route.audible();
+  const svc = !l.connected ? (l.waiting() ? 'verbinde …' : l.why()) : !ds ? 'verbunden' : ds.error ? ds.error : (!routeReady || ds.opening) ? 'öffnet Kanal' : ds.playing ? 'spielt' : 'bereit';
+  const ok = l.connected && routeReady && !(ds && ds.error);
   const key = svc + '|' + ok + '|' + r + '|' + old;
   if (key !== audioCache.key) {
     audioCache = { key, val: old ? { ok: false, text: 'Sound Drive Audio ' + old + ' veraltet – bitte auf ' + VERSION + ' aktualisieren' }
@@ -435,7 +447,8 @@ mgu.run({
       const gear = fresh ? s.gear : null;
       const ds = c.link.connected && c.link.daemonStatus;
       const showOutput = c.ui().wide && !menu && !diag;
-      const outputOn = !!(ds && ds.playing && cfg.enabled && !c.ui().parked);
+      const routeReady = c.route.audible() && !cfg.hold;
+      const outputOn = !!(ds && ds.playing && routeReady && !ds.error && cfg.enabled && !c.ui().parked);
       const peak = outputOn && Number.isFinite(ds.outputPeakDb) ? ds.outputPeakDb : null;
       const report = outputOn && ds.outputEffect;
       const effect = report && Number.isFinite(report.id) && Number.isFinite(report.age) ? report : null;
@@ -455,7 +468,7 @@ mgu.run({
       if (!ds) lastOutputEvent = null;
       const output = showOutput ? {
         now, peak, active: effect && effect.active ? effect.type : null,
-        playing: !!(ds && ds.playing), opening: !!(ds && ds.opening), ducked: !!(ds && ds.ducked),
+        playing: outputOn && peak !== null, opening: !!(ds && !ds.error && (ds.opening || (!routeReady && !c.route.skipped()))), ducked: outputOn && !!ds.ducked,
         samples: outputSamples, events: outputEvents
       } : null;
       const key = [menu, rpm, load, speed, gear, output && (outputEvents.length > 0 || outputSamples.some(point => point.peak !== null)) && Math.floor(now / 125),

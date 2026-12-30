@@ -519,7 +519,8 @@ class CarRoute {
     const r = CarRoute.route(this.routeId);
     if (r.channel) return r.label + (this.ducked ? ' · leiser (Telefon/PDC)' : '');
     if (!this.needsAm()) return r.label + ' (ohne Audiomanager)';
-    let s = r.label + ': ' + this.state;
+    const state = this.state === 'verbunden' && !this.audible() ? 'verbinde' : this.state;
+    let s = r.label + ': ' + state;
     if (this.state === 'verbunden' && this.connState && this.connState !== 'CS_CONNECTED') s += ' (' + this.connState + ')';
     if (this.lastError && this.state !== 'verbunden') s += ' – ' + this.lastError;
     if (this.ducked) s += ' · leiser (Telefon/PDC)';
