@@ -337,9 +337,12 @@
     x ^= x << 13; x ^= x >>> 17; x ^= x << 5; b.seed = x;
     b.noise += (x / 2147483648 - b.noise) * (8500 / this.sr);
     var phase = TWO_PI * age * ((b.shift ? 115 : 152 - pulse * 16) - 210 * age);
-    var tone = Math.sin(phase) + 0.32 * Math.sin(phase * 2.34);
-    return env * (tone + b.noise * (b.shift ? 1 : 1.6)) * this.cfg[b.key] *
-      (b.shift ? 0.18 : 0.14) * this.gain * this.runG * Math.min(1, this.vol);
+    var tone = Math.sin(phase) + 0.38 * Math.sin(phase * 2.34);
+    // Give the attack some midrange so it remains distinct from engine rumble.
+    var crack = smooth(age / 0.0015) * Math.exp(-age * 65) *
+      (0.48 * Math.sin(TWO_PI * age * (b.shift ? 510 : 690)) + 0.35 * b.noise);
+    return (env * (tone + b.noise * (b.shift ? 1 : 1.6)) + crack * (1 - pulse * 0.24)) *
+      this.cfg[b.key] * (b.shift ? 0.39 : 0.23) * this.gain * this.runG * Math.min(1, this.vol);
   };
 
   // Drehzahl jetzt: zwischen zwei Meldungen die Steigung fortschreiben (höchstens bis zur nächsten erwarteten), danach
@@ -602,7 +605,11 @@
       dly[dlyI & 127] = s; s = dly[(dlyI - 2 * CR) & 127]; dlyI++;
       amp += ampStep;
       s *= amp;
-      if (this.burst) s += this._burstSample();
+      if (this.burst) {
+        var burst = this.burst, age = burst.frame / this.sr;
+        var attack = smooth(age / 0.003) * (1 - smooth((age - 0.016) / 0.068));
+        s = s * (1 - 0.10 * this.cfg[burst.key] * attack) + this._burstSample();
+      }
       if (s !== s) { s = 0; bad = true; } else if (s > 0.8 || s < -0.8) s = softLimit(s);
       out[o++] = s; out[o++] = s;
       a = s < 0 ? -s : s;

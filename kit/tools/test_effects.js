@@ -116,6 +116,29 @@ for (let ms = 0; ms < 9000; ms += 17) {
 }
 assert.deepStrictEqual(previewEvents, ['shift', 'overrun']);
 
+function attackContrast(profile, level) {
+  const s = new Synth(24000), buf = new Float32Array(480);
+  s.configure({profile, volume:0.55, shiftLevel:level, overrunLevel:level});
+  const windows = [[], []];
+  for (let k = 0; k < 412; k++) {
+    s.setParams(sweepAt(k / 100, s.cfg, (k - 1) / 100));
+    assert(s.render(buf, 240) <= 0.981);
+    if (k >= 300 && k < 312) windows[0].push(...buf);
+    if (k >= 400) windows[1].push(...buf);
+  }
+  return windows;
+}
+for (const profile of ['supra', 'v12']) {
+  const base = attackContrast(profile, 0), fx = attackContrast(profile, 2);
+  const contrast = fx.map((samples, i) => {
+    const difference = samples.reduce((sum, v, j) => sum + (v - base[i][j]) ** 2, 0);
+    const engine = base[i].reduce((sum, v) => sum + v ** 2, 0);
+    return 10 * Math.log10(difference / engine);
+  });
+  console.log(profile, 'effect attack relative to engine (dB)', contrast.map(x => x.toFixed(1)));
+  assert(contrast[0] > -10 && contrast[1] > -4);
+}
+
 function brightness(profile, intensity) {
   const synth = new Synth(24000);
   synth.configure({profile, intensity});
