@@ -201,34 +201,34 @@ class VehicleFeed extends EventEmitter {
   speed() { return this.speedAvailable() ? this.v.speed : 0; }
 
   // Use measured RPM and unsmoothed load, before the synthetic downshift blip.
-  _effect(now, rpm, load, coast, idle) {
+  _effect(now, rpm, load, coast, idle, inferred) {
     const speed = this.speed(), prev = this.effectAt;
     this.effectAt = now;
-    if (!prev || now - prev > 220 || speed < 10 || !this.fresh('speed') ||
-        rpm < idle + 550 || now < this.effectCooldown) {
+    if (!prev || now - prev > 300 || speed < 10 || now - this.v.speedAt > 3000 ||
+        rpm < idle + 400 || now < this.effectCooldown) {
       this.pull = null;
       return;
     }
     let p = this.pull;
-    if (p && (now - p.at > 350 || speed < p.speed - 2)) this.pull = p = null;
+    if (p && (now - p.at > 500 || speed < p.speed - 3)) this.pull = p = null;
     if (!p) {
-      if (load >= 0.3 && rpm >= idle + 1200)
+      if (load >= 0.16 && !coast && rpm >= idle + 850)
         this.pull = { at:now, start:now, rpm, speed };
       return;
     }
-    if (rpm >= p.rpm && load >= 0.3) {
+    if (load >= 0.16 && !coast && rpm >= p.rpm - 100) {
       p.rpm = rpm; p.at = now; p.speed = speed; p.lift = 0;
       return;
     }
-    if (p.at - p.start < 80) return;
+    if (p.at - p.start < 50) return;
     // A torque cut can precede a shift. Wait briefly before committing to a lift.
     if (coast && !p.lift) p.lift = now;
     if (!coast) p.lift = 0;
     const drop = p.rpm - rpm;
     let event;
-    if (drop >= Math.max(400, p.rpm * 0.12) && drop < p.rpm * 0.48 &&
-        drop >= (now - p.at) * 2 && load >= 0.18 && !coast) event = 'shift';
-    else if (p.lift && now - p.lift >= 150 && drop >= 0 && drop < p.rpm * 0.12) event = 'overrun';
+    if (drop >= Math.max(260, p.rpm * 0.09) && drop < p.rpm * 0.48 &&
+        drop >= (now - p.at) * 1.05 && load >= (inferred ? 0.18 : 0.10) && !coast) event = 'shift';
+    else if (p.lift && now - p.lift >= 200 && drop >= -30 && drop < Math.max(260, p.rpm * 0.13)) event = 'overrun';
     if (event) {
       this.pull = null;
       this.effectCooldown = now + 400;
@@ -269,8 +269,11 @@ class VehicleFeed extends EventEmitter {
     // Require a measured rebound before firing. A continued rapid fall is ambiguous.
     const recent = prev && now > prev[0] ? (rpm - prev[1]) * 1000 / (now - prev[0]) : 0;
     const useRecent = inferred && this.pull;
+    // Some torque feeds report near-zero instead of negative torque on lift.
+    const coasting = useRecent ? recent < -220 :
+      overrun || (!inferred && load <= 0.025 && recent <= 100);
     const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
-      useRecent ? recent < -300 : overrun, cfg.carIdle);
+      coasting, cfg.carIdle, inferred);
     // Runterschalten: Das Getriebe gibt Zwischengas, die Drehzahl springt hoch, das Moment bleibt aber klein oder
     // negativ (Schub). Ohne Ausgleich klang das wie Schub. Schneller Drehzahlanstieg = Gasstoß -> Last und kein Schub.
     if (slope > 900 && rpm > cfg.carIdle + 200) {

@@ -35,6 +35,9 @@ const pull=[[3000,260],[3100,260],[3200,260],[3300,260]];
 const lift=pull.concat([[3280,-20],[3240,-20],[3200,-20],[3170,-20],[3140,-20],[3100,-20],[3050,-20]]);
 const shift=pull.concat([[3100,-20],[2650,0],[2500,220],[2550,230],[2600,250]]);
 assert.deepStrictEqual(drive(lift),['overrun']);
+const lightPull = [[2050,75],[2070,75],[2100,75],[2130,75]];
+assert.deepStrictEqual(drive(lightPull.concat([[2070,0],[1840,10],[1850,48]])), ['shift']);
+assert.deepStrictEqual(drive(lightPull.concat([[2120,4],[2100,6],[2080,4],[2060,6],[2040,4]])), ['overrun']);
 assert.deepStrictEqual(drive(shift),['shift']);
 assert.deepStrictEqual(drive(shift,0),[]);
 const ramp = [[2700,0],[2800,0],[2900,0]].concat(pull);
@@ -78,6 +81,35 @@ for(const sr of [24000,48000]) for(const effect of ['shift','overrun']) {
   }
   for(const cfg of [{enabled:false},{hold:true},{volume:0},{duck:true}])
     assert.deepStrictEqual(render(effect,3,cfg,sr),render(effect,0,cfg,sr));
+}
+const {sweepAt} = require('../../tools/iconix-audiod/engine');
+let previous = 0;
+const previewEvents = [];
+for (let ms = 0; ms < 9000; ms += 17) {
+  const elapsed = ms / 1000;
+  const sample = sweepAt(elapsed, {}, previous);
+  if (sample.effect) previewEvents.push(sample.effect);
+  previous = elapsed;
+}
+assert.deepStrictEqual(previewEvents, ['shift', 'overrun']);
+
+function brightness(profile, intensity) {
+  const synth = new Synth(24000);
+  synth.configure({profile, intensity});
+  synth.setParams({rpm:3000, load:0.65, speed:60});
+  const buf = new Float32Array(48000);
+  synth.render(buf, 24000);
+  synth.render(buf, 24000);
+  let signal = 0, difference = 0;
+  for (let i = 2; i < buf.length; i += 2) {
+    signal += buf[i] ** 2;
+    difference += (buf[i] - buf[i-2]) ** 2;
+  }
+  return Math.sqrt(difference / signal);
+}
+for (const profile of ['supra', 'v12']) {
+  const soft = brightness(profile, 0.3), strong = brightness(profile, 1);
+  assert(strong > soft * 1.15, profile + ' brightness: ' + soft + ' -> ' + strong);
 }
 console.log('Effects OK');
 

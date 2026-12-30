@@ -349,11 +349,13 @@ function toPcm(f32, frames, ch, gain) {
 }
 
 // Test-Sweep: Leerlauf -> Vollgas bis Abregeldrehzahl -> Schub -> Teillast
-function sweepAt(t, cfg) {
+function sweepAt(t, cfg, previous) {
   const idle = cfg.carIdle || 800, red = cfg.carRedline || 4800;
   if (t < 0.8) return { rpm: idle, load: 0.05, speed: 0, overrun: false };
-  if (t < 4.0) { const x = (t - 0.8) / 3.2; return { rpm: idle + (red - idle) * x, load: 1, speed: 120 * x, overrun: false }; }
-  if (t < 5.5) { const x = (t - 4.0) / 1.5; return { rpm: red - (red - 1500) * x, load: 0, speed: 120 - 20 * x, overrun: true }; }
+  if (t < 3.0) { const x = (t - 0.8) / 2.2; return { rpm: idle + (red - idle) * x, load: 1, speed: 90 * x, overrun: false }; }
+  if (t < 4.0) return { rpm: red - (red - idle) * 0.25 * (4 - t), load: 0.8, speed: 90 + 30 * (t - 3),
+    overrun: false, effect: previous < 3 ? 'shift' : undefined };
+  if (t < 5.5) { const x = (t - 4.0) / 1.5; return { rpm: red - (red - 1500) * x, load: 0, speed: 120 - 20 * x, overrun: true, effect: previous < 4 ? 'overrun' : undefined }; }
   if (t < 7.5) { const x = (t - 5.5) / 2; return { rpm: 1500 + 2000 * x, load: 0.5, speed: 100 + 20 * x, overrun: false }; }
   const x = Math.min(1, (t - 7.5) / 1.5);
   return { rpm: 3500 - (3500 - idle) * x, load: 0, speed: 120 * (1 - x), overrun: x < 0.9 };
@@ -432,8 +434,14 @@ Engine.prototype.setDevice = function (d) {
   this._changed();
 };
 
-Engine.prototype.params = function (p) { this.synth.setParams(p); this.lastParams = clock.now(); this.wake(); };
+Engine.prototype.params = function (p) {
+  this.lastParams = clock.now();
+  if (this.lastParams >= this.testUntil && !this.steady) this.synth.setParams(p);
+  this.wake();
+};
 Engine.prototype.test = function () {
+  this.synth.burst = null;
+  this.testElapsed = 0;
   this.testStart = clock.now(); this.testUntil = this.testStart + 9000;
   this.out.error = null;      // nach einem Fehler sofort erneut probieren
   this._changed();
@@ -518,10 +526,12 @@ Engine.prototype._tick = function () {
   this.lastTick = now;
   const testing = now < this.testUntil || this.steady;
   if (testing) {
-    synth.burst = null;
-    // Abgleich: gleichmäßiger Ton zum Vergleichen, sonst Testfahrt
-    synth.setParams(this.steady ? { rpm: 2200, load: 0.5, speed: 0, overrun: false } : sweepAt((now - this.testStart) / 1000, synth.cfg));
+    const elapsed = (now - this.testStart) / 1000;
     synth.stale = false;
+    if (this.steady) synth.burst = null;
+    synth.setParams(this.steady ? { rpm: 2200, load: 0.5, speed: 0, overrun: false } :
+      sweepAt(elapsed, synth.cfg, this.testElapsed));
+    this.testElapsed = elapsed;
   } else {
     synth.stale = now - this.lastParams > STALE_MS;
   }

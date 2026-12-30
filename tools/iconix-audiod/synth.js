@@ -437,13 +437,15 @@
     var rpm = this.rpm, load = this.load;
     var agg = this.agg > 0 ? this.agg * clamp(0.2 + 0.8 * (this.target.overrun ? 0 : load), 0, 1) : this.agg;
     var inten = clamp(c.intensity * (1 + 0.35 * agg), 0.1, 1.3);
-    this.barkMul = clamp(1 + 0.5 * agg, 0.5, 1.7) * c.barkPct;
     // Innenraum-Tiefpass mit dem Fahrmodus: Eco dumpfer, Sport offener (nur neu setzen, wenn er sich merklich ändert)
     // "Auspuff-Bellen" (barkPct): wie weit Schalldämpfer und Innenraumfilter öffnen und wie viel Auspuff im Klang ist
     var bk = c.barkPct, open = Math.pow(bk, 0.8);
-    var cabF = (p.cabinHz || 2600) * (1 + 0.2 * agg) * Math.pow(bk, 0.6);
+    // The explicit tone setting also changes exhaust brightness under load.
+    var tone = (c.intensity - 0.7) * (0.35 + 0.65 * load);
+    var cabF = (p.cabinHz || 2600) * (1 + 0.2 * agg) * Math.pow(bk, 0.6) * Math.exp(4.4 * tone);
+    this.barkMul = clamp(1 + 0.5 * agg, 0.5, 1.7) * c.barkPct * Math.exp(1.6 * tone);
     if (Math.abs(cabF - this.aggCab) > 15) { this.aggCab = cabF; this.fCabin.set('lp', cabF, 0.6, sr); }
-    this.exMixEff = this.exMix * (0.55 + 0.45 * bk);
+    this.exMixEff = this.exMix * (0.55 + 0.45 * bk) * (1 + 0.45 * tone);
     var x = clamp(rpm / p.maxRpm, 0, 1.1);
     // oben kräftiger, unter Last mehr als beim Rollen (in kleinen Schritten neu setzen; 0 dB = der Filter lässt alles durch)
     var td = val(p.topDb, TOP_DB) * smooth((x - TOP_FROM) / (TOP_FULL - TOP_FROM)) * (this.target.overrun ? 0.3 : 0.5 + 0.5 * Math.min(1, load * 1.5));
