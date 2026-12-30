@@ -19,7 +19,8 @@ const IF = {
   CDS: 'de.bmw.infotainment.vehicle.CDS',
   V2: 'de.bmw.infotainment.vehicle.Vehicle2',
   FES: 'de.bmw.infotainment.drivingexcitement.FES',
-  PEDAL: 'de.bmw.powertrain.AcceleratorPedal'
+  PEDAL: 'de.bmw.powertrain.AcceleratorPedal',
+  GEAR: 'de.bmw.infrastructure.VehicleInformation'
 };
 const FRESH_MS = 1500;
 // Das Tempo kommt nur bei Änderung: länger gültig, sonst stünde bei gleichmäßiger Fahrt 0 km/h da
@@ -108,6 +109,23 @@ class VehicleFeed extends EventEmitter {
         this._first('torque', v);
         if (raw === null || raw >= 4095) return; // 12 Bit, 4095 = kein Wert (car.js)
         this.v.torque = raw * 0.5 - 1023.5; this.v.torqueAt = Clock.now();
+      }
+    });
+    this._watch(IF.GEAR, {
+      statusGearboxDrive: v => {
+        const raw = v && v.statusActualGearDrive;
+        const gear = typeof raw === 'number' ? raw - 2 :
+          raw === 'R' ? -1 : raw === 'N_OR_P' ? 0 : /^G(?:10|[1-9])$/.test(raw) ? Number(raw.slice(1)) : NaN;
+        if (!Number.isInteger(gear) || gear < -1 || gear > 10) return;
+        this.hasActualGear = true;
+        this._gear(gear);
+      },
+      DataPowerTrain2: v => {
+        if (this.hasActualGear) return;
+        const raw = v && v.statusGearSelectionDrive;
+        if (Number.isInteger(raw) && raw >= 1 && raw <= 13) this._gear(Math.max(0, raw - 4));
+        else if (/^_[1-9]$/.test(raw)) this._gear(Number(raw.slice(1)));
+        else if (raw === 'P' || raw === 'N' || raw === 'R' || raw === 'NP') this._gear(0);
       }
     });
     this.startAt = Clock.now();
@@ -200,12 +218,30 @@ class VehicleFeed extends EventEmitter {
   speedAvailable() { return !!this.v.speedAt && Clock.now() - this.v.speedAt < SPEED_FRESH_MS; }
   speed() { return this.speedAvailable() ? this.v.speed : 0; }
 
+  _gear(gear) {
+    const previous = this.gear;
+    this.gear = gear;
+    if (gear <= 0 || !(previous > 0)) this.gearChange = null;
+    else if (gear !== previous) this.gearChange = { at: Clock.now(), up: gear > previous };
+  }
+
   // Use measured RPM and unsmoothed load, before the synthetic downshift blip.
   _effect(now, rpm, load, coast, idle, inferred) {
     const speed = this.speed(), prev = this.effectAt;
+    const change = this.gearChange;
+    this.gearChange = null;
     this.effectAt = now;
     if (!prev || now - prev > 300 || speed < 10 || now - this.v.speedAt > 3000 ||
         rpm < idle + 400 || now < this.effectCooldown) {
+      this.pull = null;
+      return;
+    }
+    if (change && now - change.at <= 300) {
+      this.pull = null;
+      this.effectCooldown = now + 400;
+      return change.up ? 'shift' : 'overrun';
+    }
+    if (this.gear <= 0) {
       this.pull = null;
       return;
     }
@@ -226,7 +262,7 @@ class VehicleFeed extends EventEmitter {
     if (!coast) p.lift = 0;
     const drop = p.rpm - rpm;
     let event;
-    if (drop >= Math.max(260, p.rpm * 0.09) && drop < p.rpm * 0.48 &&
+    if (this.gear === undefined && drop >= Math.max(260, p.rpm * 0.09) && drop < p.rpm * 0.48 &&
         drop >= (now - p.at) * 1.05 && load >= (inferred ? 0.18 : 0.10) && !coast) event = 'shift';
     else if (p.lift && now - p.lift >= 200 && drop >= -30 && drop < Math.max(260, p.rpm * 0.13)) event = 'overrun';
     if (event) {
@@ -294,7 +330,7 @@ class VehicleFeed extends EventEmitter {
       load: this.load,
       speed: this.speed(),
       overrun: overrun, effect: effect,
-      src: src,
+      src: src, gear: this.gear,
       at: now
     });
   }

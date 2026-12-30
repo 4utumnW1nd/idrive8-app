@@ -3,7 +3,7 @@
   "title": "模拟声浪",
   "description": "根据转速和负载模拟八种发动机声浪，通过车载扬声器播放。需配合 Sound Drive Audio 使用。",
   "storeLanguage": "zh-CN",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "vendor": "custom",
   "loggingId": "ICXS",
   "iconGlyph": "engine",
@@ -23,6 +23,11 @@
       "statusActualValueTorque2": "s",
       "statusFESVehicleDynamicSwitchHMI": "s",
       "_optional": "Motormoment als Lastquelle und Fahrmodus (ohne: Gaspedal oder Drehzahlanstieg, Sound wie Comfort)"
+    },
+    "de.bmw.infrastructure.VehicleInformation": {
+      "statusGearboxDrive": "s",
+      "DataPowerTrain2": "s",
+      "_optional": "实际挡位，用于识别升挡和降挡"
     },
     "de.bmw.powertrain.AcceleratorPedal": {
       "AngleAcceleratorPedal": "s",

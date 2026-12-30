@@ -23,9 +23,10 @@ function drive(sequence, speed=65, loadSource="auto") {
   try {
     const feed=new Feed(null,console,()=>({loadSource,carIdle:800,maxTorque:400}));
     feed.on('sample',p=>{ if(p.effect) events.push(p.effect); });
-    for(const [rpm,torque,dt=50,v=speed] of sequence) {
+    for(const [rpm,torque,dt=50,v=speed,gear] of sequence) {
       now+=dt;
       Object.assign(feed.v,{rpm,torque,torqueAt:now,speed:v,speedAt:now});
+      if (gear !== undefined) feed._gear(gear);
       feed._sample();
     }
     return events;
@@ -40,6 +41,10 @@ assert.deepStrictEqual(drive(lightPull.concat([[2070,0],[1840,10],[1850,48]])), 
 assert.deepStrictEqual(drive(lightPull.concat([[2120,4],[2100,6],[2080,4],[2060,6],[2040,4]])), ['overrun']);
 assert.deepStrictEqual(drive(shift),['shift']);
 assert.deepStrictEqual(drive(shift,0),[]);
+assert.deepStrictEqual(drive([[2050,55,50,65,3],[2020,45,50,65,4],[1950,55,50,65,4]]), ['shift']);
+assert.deepStrictEqual(drive([[1700,8,50,65,5],[2300,5,50,65,3],[2340,5,50,65,3]]), ['overrun']);
+assert.deepStrictEqual(drive([[1800,0,50,65,0],[2150,45,50,65,1]]), []);
+assert.deepStrictEqual(drive([[2050,55,50,65,3],[2020,45,50,0,4]]), []);
 const ramp = [[2700,0],[2800,0],[2900,0]].concat(pull);
 assert.deepStrictEqual(drive(ramp.concat(shift.slice(4)),65,'rpm'),['shift']);
 assert.deepStrictEqual(drive(ramp.concat(lift.slice(4)),65,'rpm'),['overrun']);
@@ -47,6 +52,24 @@ assert.deepStrictEqual(drive(ramp.concat([[2900,0],[2500,0],[2350,0],[2200,0]]),
 assert.deepStrictEqual(drive(pull.concat([[2400,220,600]])),[]);
 assert.deepStrictEqual(drive(pull.concat([[2400,220,50,54]])),[]);
 assert.deepStrictEqual(drive([[2100,-20],[2700,-10],[2800,-20],[2100,-20]]),[]);
+
+// Exercise both SDK event layouts through the registered callbacks.
+const gearbox = new Feed({ watch() {} }, console, () => ({ loadSource: 'auto' }));
+const handlers = {};
+gearbox._watch = (iface, callbacks) => Object.assign(handlers, callbacks);
+gearbox.start();
+try {
+  handlers.DataPowerTrain2({statusGearSelectionDrive: 7});
+  assert.strictEqual(gearbox.gear, 3);
+  handlers.statusGearboxDrive({statusActualGearDrive:'G4'});
+  assert.strictEqual(gearbox.gear, 4);
+  assert.strictEqual(gearbox.gearChange.up, true);
+  handlers.DataPowerTrain2({statusGearSelectionDrive:'_3'});
+  assert.strictEqual(gearbox.gear, 4);
+  handlers.statusGearboxDrive({statusActualGearDrive:2});
+  assert.strictEqual(gearbox.gear, 0);
+  assert.strictEqual(gearbox.gearChange, null);
+} finally { gearbox.stop(); }
 
 // The 500 ms keepalive must never replay a one-shot event.
 const Link = require('../../apps/iconix_sounds/audio_link');

@@ -222,7 +222,7 @@ function startCore(host) {
   core = { link, feed, route, pushCfg, cal, calAdjust: d => route.calAdjust(d), synthCfg, test, previewVolume, ui: () => uiCfg, last: () => last, speed: () => feed.speed(),
     marks,
     diag: () => Diagnose.build({ connected: link.connected, waiting: link.waiting(), why: link.why(), ds: link.connected ? link.daemonStatus : null, version: VERSION, outdated: outdated(link),
-      rpm: last ? last.rpm : null, rpmAge: last ? Clock.now() - last.at : 0, src: last ? last.src : null, speed: feed.speed(), enabled: bool(setting(settings, 'enabled')), volume: synthCfgCache.volume, route: route.info(), marks }) };
+      rpm: last ? last.rpm : null, rpmAge: last ? Clock.now() - last.at : 0, src: last ? last.src : null, gear: last ? last.gear : null, speed: feed.speed(), enabled: bool(setting(settings, 'enabled')), volume: synthCfgCache.volume, route: route.info(), marks }) };
   return core;
 }
 

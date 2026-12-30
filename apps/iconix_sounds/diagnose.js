@@ -30,6 +30,7 @@ function car(s) {
   else if (s.rpm < 100 || s.rpmAge > DATA_OLD_MS) { c.value = 'Motor aus'; }
   else {
     c.value = Math.round(s.rpm / 10) * 10 + ' U/min, ' + Math.round(s.speed) + ' km/h';
+    if (s.gear > 0) c.value += ' · ' + s.gear + ' 挡';
     if (s.src === 'rpm') { c.state = 'wait'; c.hint = 'kein Motormoment: Last nur aus dem Drehzahlanstieg'; }
   }
   return c;

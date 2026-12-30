@@ -27,7 +27,7 @@ spec.settings.forEach((s, i) => {
 });
 const state = { profiles, profile: 'supra', enabled: true, volume: 0.8, mode: 'sport', sport: true,
   rpm: 3050, load: 0.48, intensity: 0.7, overrunLevel:2, shiftLevel:1, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
-const data = { connected: true, ds: {version:'1.4.0',playing:true}, rpm:3050, speed:86, enabled:true,
+const data = { connected: true, ds: {version:'1.4.1',playing:true}, rpm:3050, speed:86, gear:4, enabled:true,
   volume:0.8, route:{label:'In der CarPlay-Musik', mixing:true, compStep:1, compDb:2, vol:15, points:2},
   marks:[{name:'app',text:'AUTOSTART',up:7}] };
 function render(name, changes) {
@@ -60,7 +60,9 @@ for (const wide of [true,false]) {
   const details = { details:true, page:0, lines:['Status: Overlay-Mix: aus'] };
   assert(render('details'+suffix,{wide,diag:details}).includes('状态: 叠加混音: 关闭'));
   const diag = model => ({model:app('diagnose').build(model)});
-  assert(render('diagnosis'+suffix,{wide,diag:diag(data)}).includes('音频诊断'));
+  const diagnosis = render('diagnosis'+suffix,{wide,diag:diag(data)});
+  assert(diagnosis.includes('音频诊断'));
+  assert(diagnosis.some(label => label.includes('4 挡')));
   assert(render('offline'+suffix,{wide,audio:{ok:false,text:'Audio-Dienst: Dienst läuft nicht'},diag:diag(Object.assign({},data,{connected:false,ds:null,why:'Dienst läuft nicht'}))}).includes('服务未运行'));
 }
 const {Recorder, play, atlasById} = app('kit/record');
