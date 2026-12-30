@@ -28,7 +28,7 @@ const CarRoute = require('./car_route');
 const Diagnose = require('./diagnose');
 const Clock = require('./clock');
 
-const VERSION = '1.4.1'; // Audio service protocol and minimum daemon version
+const VERSION = '1.4.2'; // Audio service protocol and minimum daemon version
 // eigener Reiter "Sound" neben "Settings" im Kopf des Kits (führt aus den Einstellungen zurück)
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
 // Audiomanager-Verbindung: Sie braucht im Auto ~6 s, bis sie hörbar ist (CS_CONNECTED). Darum wird sie schon beim
@@ -421,6 +421,7 @@ mgu.run({
     // Der GPU-Renderer ruft die Schleife bis zu 60x/s auf – ohne diese Bremse würde jedes Mal gezeichnet.
     const st = { profiles: Profiles.list };
     let lastKey = '', lastDraw = 0;
+    let outputSamples = [], outputEvents = [], lastOutputSample = null, lastOutputEvent = null;
     ctx.loop('MAIN', 20, () => {
       const s = c.last();
       const cfg = c.synthCfg();
@@ -431,7 +432,35 @@ mgu.run({
       const rpm = fresh ? Math.round(c.feed.v.rpm / 10) * 10 : null;
       const load = fresh ? Math.round(s.load * 100) / 100 : null;
       const speed = c.feed.speedAvailable() ? Math.round(c.speed()) : null;
-      const key = [menu, rpm, load, speed, c.feed.mode, cfg.intensity, cfg.overrunLevel, cfg.shiftLevel, c.ui().parked].join('|') + '|' + cfg.profile + '|' + cfg.enabled + '|' + cfg.volume + '|' + cfg.sport + '|' + cfg.mode + '|' + c.ui().wide + '|' + cfg.carRedline + '|' +
+      const gear = fresh ? s.gear : null;
+      const ds = c.link.connected && c.link.daemonStatus;
+      const showOutput = c.ui().wide && !menu && !diag;
+      const outputOn = !!(ds && ds.playing && cfg.enabled && !c.ui().parked);
+      const peak = outputOn && Number.isFinite(ds.outputPeakDb) ? ds.outputPeakDb : null;
+      const report = outputOn && ds.outputEffect;
+      const effect = report && Number.isFinite(report.id) && Number.isFinite(report.age) ? report : null;
+      if (showOutput) {
+        const previous = outputSamples[outputSamples.length - 1];
+        if (lastOutputSample === null || now - lastOutputSample >= 250 || (previous && previous.peak !== null && peak === null)) {
+          outputSamples.push({at:now, peak});
+          lastOutputSample = now;
+        }
+        if (effect && effect.id !== lastOutputEvent) {
+          outputEvents.push({at:now - effect.age, type:effect.type, peak});
+          lastOutputEvent = effect.id;
+        }
+        while (outputSamples.length && outputSamples[0].at < now - 5000) outputSamples.shift();
+        while (outputEvents.length && outputEvents[0].at < now - 5000) outputEvents.shift();
+      }
+      if (!ds) lastOutputEvent = null;
+      const output = showOutput ? {
+        now, peak, active: effect && effect.active ? effect.type : null,
+        playing: !!(ds && ds.playing), opening: !!(ds && ds.opening), ducked: !!(ds && ds.ducked),
+        samples: outputSamples, events: outputEvents
+      } : null;
+      const key = [menu, rpm, load, speed, gear, output && (outputEvents.length > 0 || outputSamples.some(point => point.peak !== null)) && Math.floor(now / 125),
+        output && output.peak, output && output.active,
+        output && output.playing, output && output.opening, output && output.ducked, c.feed.mode, cfg.intensity, cfg.overrunLevel, cfg.shiftLevel, c.ui().parked].join('|') + '|' + cfg.profile + '|' + cfg.enabled + '|' + cfg.volume + '|' + cfg.sport + '|' + cfg.mode + '|' + c.ui().wide + '|' + cfg.carRedline + '|' +
         a.text + '|' + a.ok + '|' +
         (diag ? diag.details + ':' + diag.page + ':' + diag.lines.length + ':' + diag.at : '') + (k ? '|' + k.vol + '|' + k.db + '|' + k.off : '');
       if (now - lastDraw < 33 || (key === lastKey && now - lastDraw < 1000)) return undefined;
@@ -445,7 +474,7 @@ mgu.run({
       const g = kitGfx(cv);
       if (!!cv.own !== own) { own = !!cv.own; log.info('iconix: Kit führt den Bildschirm: ' + own); lastKey = ''; }
       st.profile = cfg.profile;
-      st.rpm = rpm; st.load = load; st.speed = speed; st.intensity = cfg.intensity;
+      st.rpm = rpm; st.load = load; st.speed = speed; st.gear = gear; st.output = output; st.intensity = cfg.intensity;
       st.overrunLevel = cfg.overrunLevel; st.shiftLevel = cfg.shiftLevel;
       st.menu = menu; st.parked = c.ui().parked;
       st.redline = cfg.carRedline; st.volume = cfg.volume; st.enabled = cfg.enabled;

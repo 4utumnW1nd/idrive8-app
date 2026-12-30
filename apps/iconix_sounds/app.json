@@ -3,14 +3,14 @@
   "title": "模拟声浪",
   "description": "根据转速和负载模拟八种发动机声浪，通过车载扬声器播放。需配合 Sound Drive Audio 使用。",
   "storeLanguage": "zh-CN",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "vendor": "custom",
   "loggingId": "ICXS",
   "iconGlyph": "engine",
   "mguHmi": ["ID7", "ID8"],
   "autostart": true,
   "requires": {
-    "iconix-audiod": "1.4.1"
+    "iconix-audiod": "1.4.2"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -27,7 +27,7 @@
     "de.bmw.infrastructure.VehicleInformation": {
       "statusGearboxDrive": "s",
       "DataPowerTrain2": "s",
-      "_optional": "实际挡位，用于识别升挡和降挡"
+      "_optional": "Optional gear signal for shift detection"
     },
     "de.bmw.powertrain.AcceleratorPedal": {
       "AngleAcceleratorPedal": "s",

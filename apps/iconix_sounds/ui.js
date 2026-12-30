@@ -24,10 +24,10 @@
 
   // Home drawing, controller targets and the drag track use the same coordinates.
   function geometry(wide) {
-    const end = wide ? 1568 : 1120, left = wide ? 789 : 506;
-    const x = wide ? 853 : 548, start = x + (wide ? 135 : 112);
+    const end = wide ? 1180 : 1120, left = wide ? 550 : 506;
+    const x = wide ? 584 : 548, start = x + (wide ? 124 : 112);
     const home = [
-      box('menu','menu',null,wide ? 527 : 323,110,wide ? 262 : 183,91),
+      box('menu','menu',null,wide ? 350 : 323,110,wide ? 200 : 183,91),
       box('mute','mute',null,end-204,48,204,76),
       box('vol-','vol',-1,start,141,78,82),
       box('vol+','vol',1,end-166,141,78,82)
@@ -44,10 +44,10 @@
   const layouts = [geometry(false), geometry(true)];
   function layout(wide) { return layouts[wide ? 1 : 0]; }
   function hits(profiles, wide, menu) {
-    const l = layout(wide);
-    if (!menu) return l.home;
-    const step = (l.end-32+16)/4;
-    const list = [box('back','back',null,l.end-230,52,230,80)];
+    if (!menu) return layout(wide).home;
+    const end = wide ? 1568 : 1120;
+    const step = (end-32+16)/4;
+    const list = [box('back','back',null,end-230,52,230,80)];
     profiles.forEach((p,i) => list.push(box('profile:'+p.id,'profile',p.id,
       32+(i%4)*step,151+Math.floor(i/4)*179,step-16,161)));
     return list;
@@ -103,12 +103,18 @@
     }
     g.line(32,222,right,222,1,C.edge);
     g.text('转速',32,263,22,dim);
+    g.text('rpm',92,263,18,dim);
     g.text('车速',right,263,22,dim,'right');
+    g.text('km/h',right-59,263,18,dim,'right');
     const number = v => v==null?'--':String(Math.round(v));
-    g.text(number(s.rpm),30,345,compact?61:86,C.text,'left',true);
-    g.text('rpm',compact?201:278,343,compact?20:27,dim);
-    g.text(number(s.speed),right-(compact?67:94),344,compact?49:74,C.text,'right',true);
-    g.text('km/h',right,343,compact?20:26,dim,'right');
+    g.text(number(s.rpm),30,345,60,C.text,'left',true);
+    g.text(number(s.speed),right,345,60,C.text,'right',true);
+    if (!s.diag) {
+      const center = (32 + right) / 2;
+      const gear = s.gear > 0 ? String(s.gear) : s.gear === -1 ? 'R' : s.gear === 0 ? 'N/P' : '--';
+      g.text('挡',center,263,22,dim,'center');
+      g.text(gear,center,344,gear.length > 2 ? 40 : 60,blue,'center',true);
+    }
 
     const limit = s.redline || 4800, top = Math.ceil(limit/1000)*1000;
     const count = compact?35:56, step = (right-32)/count;
@@ -159,6 +165,61 @@
       row.forEach(h=>button(g,h,effects[h.arg],h.arg===(s[h.act]||0),22));
     });
   }
+  function drawOutput(g,s,l) {
+    const x = l.end + 30, w = 1568 - x;
+    tile(g,x,55,w,444,12,C.bg2,C.edge);
+    const left = x + 24, right = x + w - 24;
+    const out = s.output || {};
+    const muted = !s.enabled || s.parked;
+    const state = muted ? '已静音' : out.ducked ? '音量已降低' : out.opening ? '等待播放' :
+      out.playing ? '播放中' : '无输出';
+    const peak = !muted && Number.isFinite(out.peak) ? out.peak : null;
+    g.text('声浪输出',left,106,28,C.text);
+    g.text(state,left,156,22,out.playing && !muted ? C.ok : C.dim);
+    g.line(left,184,right,184,1,C.edge);
+    g.text(peak === null ? '-- dBFS' : peak + ' dBFS',right,156,22,C.dim,'right',true);
+    const plotLeft = left + 39, top = 217, bottom = 348;
+    const xAt = at => plotLeft + (right - plotLeft) * (1 - (out.now - at) / 5000);
+    const yAt = db => top + (bottom - top) * Math.max(0, Math.min(1, -db / 60));
+    for (const db of [0,-30,-60]) {
+      const y = yAt(db);
+      g.text(String(db),plotLeft-8,y+5,16,C.dim,'right');
+      g.line(plotLeft,y,right,y,1,C.edge);
+    }
+    let prev = null;
+    for (const point of out.samples || []) {
+      if (point.peak === null) { prev = null; continue; }
+      if (prev && point.at - prev.at <= 600)
+        g.line(xAt(prev.at),yAt(prev.peak),xAt(point.at),yAt(point.peak),3,C.accent2);
+      prev = point;
+    }
+    for (const event of out.events || []) {
+      const ex = Math.max(plotLeft+6,Math.min(right-6,xAt(event.at)));
+      const ey = Math.max(top+6,Math.min(bottom-6,yAt(event.peak === null ? -60 : event.peak)));
+      outputMarker(g,event.type,ex,ey,event.type === 'overrun' ? C.warn : C.accent2);
+    }
+    g.text('-5 s',plotLeft,378,17,C.dim);
+    g.text('0 s',right,378,17,C.dim,'right');
+    g.line(left,398,right,398,1,C.edge);
+    const half = (right - left - 12) / 2;
+    for (const [i,type,label,onColor] of [[0,'overrun','回火',C.warn],[1,'shift','放炮',C.accent2]]) {
+      const bx = left + i*(half+12), active = !muted && out.active === type;
+      tile(g,bx,423,half,50,8,C.panel,active ? onColor : C.edge);
+      outputMarker(g,type,bx+21,448,active ? onColor : C.faint);
+      g.text(label,bx+38,456,22,active ? C.text : C.dim);
+    }
+  }
+
+  function outputMarker(g,type,x,y,color) {
+    if (type === 'overrun') {
+      g.line(x,y-6,x+6,y,3,color);
+      g.line(x+6,y,x,y+6,3,color);
+      g.line(x,y+6,x-6,y,3,color);
+      g.line(x-6,y,x,y-6,3,color);
+    } else {
+      g.rrect(x-5,y-5,10,10,5,color);
+    }
+  }
   function draw(g,s) {
     setWide(s.wide);
     g.rect(0,0,W,H,C.bg);
@@ -166,7 +227,10 @@
     if(s.menu && !s.diag) return drawMenu(g,s);
     drawInfo(g,s,s.diag?436:l.left);
     if(s.diag) drawDiag(g,s);
-    else drawControls(g,s,l);
+    else {
+      drawControls(g,s,l);
+      if (s.wide) drawOutput(g,s,l);
+    }
   }
 
   var DIAG_LINES = 12;   // 126 + 11 * 27 = 423: über den Knöpfen (458)

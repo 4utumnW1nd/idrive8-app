@@ -53,10 +53,18 @@ function click(key) {
   click('shiftLevel:2'); click('overrunLevel:1');
   assert.strictEqual(values.shiftLevel,2); assert.strictEqual(values.overrunLevel,1);
   click('vol-');assert.strictEqual(values.volume,75);
-  assert(touch(1,1100,180));assert(touch(3,1233,180));
+  const minus = cv.targets.find(t=>t.key==='vol-');
+  const plus = cv.targets.find(t=>t.key==='vol+');
+  const mid = (minus.x + minus.w + plus.x) / 2;
+  assert(touch(1,mid - 6,180));assert(touch(3,mid,180));
   assert.strictEqual(values.volume,50);
-  tap(670,149);frame();assert(cv.targets.some(t=>t.key==='back'));
-  tap(1390,100);frame();assert(cv.targets.some(t=>t.key==='menu'));
+  const tapTarget = key => {
+    const h = cv.targets.find(t=>t.key===key);
+    tap(h.x+h.w/2,h.y+h.h/2);
+    frame();
+  };
+  tapTarget('menu'); assert(cv.targets.some(t=>t.key==='back'));
+  tapTarget('back'); assert(cv.targets.some(t=>t.key==='menu'));
   console.log('Home, profile picker, controller, mute, intensity and touch OK');
   process.exit(0);
 })().catch(e=>{console.error(e);process.exit(1);});

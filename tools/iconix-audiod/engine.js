@@ -449,9 +449,18 @@ Engine.prototype.test = function () {
 };
 
 Engine.prototype.status = function () {
-  const out = this.out;
+  const out = this.out, now = clock.now();
+  const audible = !!out.child && out.opened !== false && !out.error;
+  const recent = audible && this.meterOut === out && now - this.meterAt < 500;
+
+  const effectAge = recent && this.meterEffect ? now - this.meterEffectAt : Infinity;
   return {
     ok: !out.error,
+    outputPeakDb: recent && this.meterPeak > 0 ?
+      Math.max(-60, Math.round(20 * Math.log10(this.meterPeak))) : null,
+    outputEffect: effectAge < 1000 ? {
+      type: this.meterEffect, id: this.meterEffectAt, age: effectAge, active: effectAge < 550
+    } : null,
     playing: !!out.child && out.opened !== false, opening: !!out.child && out.opened === false, openMs: out.openMs, error: out.error, profile: this.synth.pending || this.synth.cfg.profile,
     underruns: out.underruns || 0, xruns: out.xruns || 0, perMs: out.child ? out.perMs : null, late: this.late, gapMs: this.gapMs, bufMs: out.child ? out.bufMs || null : null, rt: out.child ? out.rt || null : null, ducked: !!this.synth.cfg.duck, leadMs: out.played != null && out.child ? (this.fbLead || FB_LEAD_MS) : LEAD_MS,
     device: this.device,
@@ -604,7 +613,20 @@ Engine.prototype._tick = function () {
   while (due >= step && !out.blocked && out.child) {
     let n = Math.min(due, MAX_CHUNK);
     n -= n % step;
-    this.synth.render(this.f32, n / step);
+    const burst = this.synth.burst;
+    const peak = this.synth.render(this.f32, n / step) * gain;
+    if (out.opened !== false) {
+      const sameOutput = this.meterOut === out && now - this.meterAt < 500;
+      this.meterPeak = sameOutput ? Math.max(peak, this.meterPeak * Math.exp((this.meterAt - now) / 240)) : peak;
+      this.meterAt = now;
+      this.meterOut = out;
+      if (!sameOutput) this.meterEffect = null;
+      if (burst && burst.frame > 0 && burst !== this.meterBurst) {
+        this.meterBurst = burst;
+        this.meterEffectAt = now;
+        this.meterEffect = burst.shift ? 'shift' : 'overrun';
+      }
+    }
     out.write(toPcm(this.f32, n / step, out.fmt.ch, gain));
     this.written += n; due -= n;
   }

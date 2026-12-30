@@ -123,9 +123,10 @@ class VehicleFeed extends EventEmitter {
       DataPowerTrain2: v => {
         if (this.hasActualGear) return;
         const raw = v && v.statusGearSelectionDrive;
-        if (Number.isInteger(raw) && raw >= 1 && raw <= 13) this._gear(Math.max(0, raw - 4));
+        if (Number.isInteger(raw) && raw >= 1 && raw <= 13) this._gear(raw === 2 ? -1 : Math.max(0, raw - 4));
         else if (/^_[1-9]$/.test(raw)) this._gear(Number(raw.slice(1)));
-        else if (raw === 'P' || raw === 'N' || raw === 'R' || raw === 'NP') this._gear(0);
+        else if (raw === 'R') this._gear(-1);
+        else if (raw === 'P' || raw === 'N' || raw === 'NP') this._gear(0);
       }
     });
     this.startAt = Clock.now();

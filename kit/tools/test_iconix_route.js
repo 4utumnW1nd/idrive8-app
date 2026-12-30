@@ -264,10 +264,25 @@ test('Dienst rendert für einen 24-kHz-Mono-Kanal halb so viele Frames mit 2 Byt
   eng.params({ rpm: 2000, load: 0.5, speed: 50, overrun: false });
   eng.t0 = Clock.now() - 100; eng.written = 0;
   eng._tick();
+  const peak = eng.status().outputPeakDb;
+  assert.ok(Number.isFinite(peak) && peak >= -60 && peak <= 0);
   const bytes = writes.reduce((a, b) => a + b, 0);
   assert.ok(eng.written % 2 === 0 && eng.written > 0);
   assert.strictEqual(bytes, eng.written / 2 * 2);
   assert.strictEqual(eng.status().wants, true);
+  eng.meterEffect = 'shift';
+  eng.meterEffectAt = E.clock.now();
+  const clockBefore = setClock(() => eng.meterEffectAt + 250);
+  try {
+    assert.strictEqual(eng.status().outputEffect.active, true);
+    setClock(() => eng.meterEffectAt + 600);
+    eng.meterAt = E.clock.now();
+    assert.strictEqual(eng.status().outputEffect.active, false);
+    assert.strictEqual(eng.status().outputEffect.type, 'shift');
+    eng.out.child = null;
+    assert.strictEqual(eng.status().outputPeakDb, null);
+    assert.strictEqual(eng.status().outputEffect, null);
+  } finally { setClock(clockBefore); }
 });
 
 test('Regelkreis mit Rückmeldung des Players: Vorlauf begrenzt (Start 100 ms), auch wenn der Kanal hängt', () => {
@@ -524,12 +539,14 @@ test('Fahrmodus-Wechsel mitten im Ton: weich, ohne Knacken', () => {
   assert.ok(maxStep < ref * 2.5, 'Sprung ' + maxStep.toFixed(3) + ' vs vorher ' + ref.toFixed(3));
 });
 
-test('Breite Ansicht: Knöpfe nutzen die ganze Breite, schmale bleibt links von 1140', () => {
+test('Wide home reserves a read-only output panel; split view stays left of 1140', () => {
   const UI = require(path.join(ROOT, 'apps/iconix_sounds/ui.js'));
   const wide = UI.hits(Profiles.list, true), narrow = UI.hits(Profiles.list, false);
-  assert.ok(Math.max(...wide.map((h) => h.x + h.w)) > 1500 && Math.max(...wide.map((h) => h.x + h.w)) <= 1588);
+  const controlEdge = Math.max(...wide.map(h => h.x + h.w));
+  assert.ok(controlEdge > 1140 && controlEdge <= 1180);
   assert.ok(Math.max(...narrow.map((h) => h.x + h.w)) <= 1140);
-  assert.ok(UI.hitAt(Profiles.list, 1500, 110, false, true), 'Tippen rechts trifft in breiter Ansicht');
+  assert.strictEqual(UI.hitAt(Profiles.list, 1500, 110, false, true), null);
+  assert.ok(UI.hitAt(Profiles.list, 1500, 110, false, true, true), 'profile menu uses full width');
   assert.ok(!UI.hitAt(Profiles.list, 1500, 110, false, false), 'in schmaler Ansicht nicht');
 });
 

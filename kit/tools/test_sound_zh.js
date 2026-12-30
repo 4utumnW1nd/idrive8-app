@@ -26,7 +26,11 @@ spec.settings.forEach((s, i) => {
   if (s.options) assert.deepStrictEqual(s.options.map(a => a[0]), before.options.map(a => a[0]));
 });
 const state = { profiles, profile: 'supra', enabled: true, volume: 0.8, mode: 'sport', sport: true,
-  rpm: 3050, load: 0.48, intensity: 0.7, overrunLevel:2, shiftLevel:1, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
+  rpm: 3050, gear: 4, output: {now:6000, peak:-18, active:'shift', playing:true,
+    samples:[{at:1000,peak:-36},{at:1500,peak:-24},{at:2000,peak:-31},
+      {at:2500,peak:-13},{at:3000,peak:-22},{at:3500,peak:-27},{at:4000,peak:-32},
+      {at:4500,peak:-15},{at:5000,peak:-28},{at:5500,peak:-20},{at:6000,peak:-18}],
+    events:[{at:2500,type:'overrun',peak:-13},{at:5500,type:'shift',peak:-20}]}, load: 0.48, intensity: 0.7, overrunLevel:2, shiftLevel:1, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
 const data = { connected: true, ds: {version:'1.4.1',playing:true}, rpm:3050, speed:86, gear:4, enabled:true,
   volume:0.8, route:{label:'In der CarPlay-Musik', mixing:true, compStep:1, compDb:2, vol:15, points:2},
   marks:[{name:'app',text:'AUTOSTART',up:7}] };
@@ -53,6 +57,8 @@ for (const wide of [true,false]) {
     assert.strictEqual(labels.includes(name),id===state.profile);
   }
   for (const label of ['声浪音量','激进程度','切换声浪','48%','收油回火','升挡放炮']) assert(labels.includes(label),label);
+  assert(labels.includes('挡') && labels.includes('4'));
+  for (const label of ['声浪输出','-18 dBFS','-5 s','0 s','回火','放炮']) assert.strictEqual(labels.includes(label),wide,label);
   assert(!labels.some(t => /M240i/.test(t)));
   assert(render('silent'+suffix,{wide,enabled:false,mode:null,rpm:null,load:null,speed:null}).includes('取消静音'));
   assert(labels.includes('CarPlay 混音 · 播放中'));
