@@ -5,7 +5,7 @@
   'use strict';
 
   // 1600 × 520. The top 38 pixels belong to the kit, split view ends at x=1140.
-  const W = 1600, H = 520;
+  const W = 1600, H = 520, OUTPUT_WINDOW_MS = 15000;
   const C = {
     bg:'#060e19', bg2:'#0a1320', panel:'#101e30', edge:'#27394e', text:'#f4f8fc',
     dim:'#a2b5cd', faint:'#8297b2', accent:'#357fd2', accent2:'#5abaff',
@@ -23,11 +23,27 @@
   function box(key, act, arg, x, y, w, h) { return { key, act, arg, x, y, w, h, r: 9 }; }
 
   // Home drawing, controller targets and the drag track use the same coordinates.
-  function geometry(wide) {
-    const end = wide ? 1180 : 1120, left = wide ? 550 : 506;
-    const x = wide ? 584 : 548, start = x + (wide ? 124 : 112);
+  function homeBounds(place) {
+    if (!place || !place.id8 || !place.full || !(place.scale > 0)) return null;
+    // Coordinates are relative to the existing logical origin, also used for touch.
+    const min = Math.ceil((32 - place.ox) / place.scale);
+    const max = Math.floor((place.w - 32 - place.ox) / place.scale);
+    return max - min >= 1900 ? { min, max } : null;
+  }
+
+  function geometry(wide, bounds) {
+    const origin = bounds ? bounds.min : 32;
+    const width = bounds ? bounds.max - origin : 0;
+    const firstEdge = origin + Math.round(width * 0.35);
+    const secondEdge = origin + Math.round(width * 0.65);
+    const end = bounds ? secondEdge - 15 : wide ? 1180 : 1120;
+    const left = bounds ? firstEdge - 15 : wide ? 550 : 506;
+    const outputLeft = bounds ? secondEdge + 15 : end + 30;
+    const outputRight = bounds ? bounds.max : 1568;
+    const x = bounds ? firstEdge + 15 : wide ? 584 : 548;
+    const start = x + (wide ? 124 : 112);
     const home = [
-      box('menu','menu',null,wide ? 350 : 323,110,wide ? 200 : 183,91),
+      box('menu','menu',null,left-(wide ? 200 : 183),110,wide ? 200 : 183,91),
       box('mute','mute',null,end-204,48,204,76),
       box('vol-','vol',-1,start,141,78,82),
       box('vol+','vol',1,end-166,141,78,82)
@@ -38,13 +54,13 @@
     }
     const intensity = row(233, levels, 'intensity');
     const overrun = row(325,[0,1,2,3],'overrunLevel'), shift = row(417,[0,1,2,3],'shiftLevel');
-    return { end, left, x, home:home.concat(intensity,overrun,shift), intensity,
+    return { end, left, x, origin, outputLeft, outputRight, home:home.concat(intensity,overrun,shift), intensity,
       track:{ a:start+94, b:end-182 }, effectRows:[overrun,shift] };
   }
   const layouts = [geometry(false), geometry(true)];
-  function layout(wide) { return layouts[wide ? 1 : 0]; }
-  function hits(profiles, wide, menu) {
-    if (!menu) return layout(wide).home;
+  function layout(wide, bounds) { return wide && bounds ? geometry(true, bounds) : layouts[wide ? 1 : 0]; }
+  function hits(profiles, wide, menu, bounds) {
+    if (!menu) return layout(wide, bounds).home;
     const end = wide ? 1568 : 1120;
     const step = (end-32+16)/4;
     const list = [box('back','back',null,end-230,52,230,80)];
@@ -52,13 +68,13 @@
       32+(i%4)*step,151+Math.floor(i/4)*179,step-16,161)));
     return list;
   }
-  function volAt(x,y,wide,clamp) {
-    const l = layout(wide), minus = l.home[2], plus = l.home[3];
+  function volAt(x,y,wide,clamp,bounds) {
+    const l = layout(wide,bounds), minus = l.home[2], plus = l.home[3];
     if (!clamp && (x<=minus.x+minus.w || x>=plus.x || y<minus.y || y>minus.y+minus.h)) return -1;
     return Math.max(0,Math.min(1,(x-l.track.a)/(l.track.b-l.track.a)));
   }
-  function hitAt(profiles,x,y,diag,wide,menu) {
-    const list = diag ? hitsDiag(wide,diag.details) : hits(profiles,wide,menu);
+  function hitAt(profiles,x,y,diag,wide,menu,bounds) {
+    const list = diag ? hitsDiag(wide,diag.details) : hits(profiles,wide,menu,bounds);
     return list.find(h => x>=h.x && x<=h.x+h.w && y>=h.y && y<=h.y+h.h) || null;
   }
 
@@ -81,56 +97,57 @@
       g.text(p.name,h.x+24,h.y+121,s.wide?35:28,C.text);
     });
   }
-  function drawInfo(g,s,right) {
-    const compact = right<600, blue=C.accent2, dim=C.dim;
+  function drawInfo(g,s,right,l) {
+    const x = s.diag ? 32 : l.origin;
+    const compact = right-x<568, blue=C.accent2, dim=C.dim;
     const mode = '驾驶模式   ' + (modeNames[s.mode] || '--');
-    g.text(mode,32,85,compact?19:23,blue,'left',true);
+    g.text(mode,x,85,compact?19:23,blue,'left',true);
     const audio = s.audio || { ok:false, text:'Audio-Dienst nicht verbunden' };
     const status = s.parked?'停车时静音':!s.enabled?'已静音':translated(g,audio.text);
     const color = !s.enabled ? C.warn : audio.ok ? C.ok : C.crit;
-    const statusSize = compact?18:22, maxWidth=right-(compact?198:238);
+    const statusSize = compact?18:22, maxWidth=right-x+32-(compact?198:238);
     const text = g.width ? fit(g,status,statusSize,maxWidth) : cut(status,22);
     const length = g.width ? g.width(text,statusSize) : text.length*statusSize/2;
     g.rrect(right-length-24,69,12,12,6,color);
     g.text(text,right,84,statusSize,s.enabled?dim:C.warn,'right','light');
     const current = s.profiles.find(p => p.id===s.profile);
-    g.text(current?current.name:'--',32,176,compact?36:53,C.text,'left',true);
+    g.text(current?current.name:'--',x,176,compact?36:53,C.text,'left',true);
     if (!s.diag) {
-      const menu=layout(s.wide).home[0];
+      const menu=l.home[0];
       button(g,menu,'切换声浪',false,compact?23:27);
       g.line(right-29,146,right-19,156,3,blue);
       g.line(right-19,156,right-29,166,3,blue);
     }
-    g.line(32,222,right,222,1,C.edge);
-    g.text('转速',32,263,22,dim);
-    g.text('rpm',92,263,18,dim);
+    g.line(x,222,right,222,1,C.edge);
+    g.text('转速',x,263,22,dim);
+    g.text('rpm',x+60,263,18,dim);
     g.text('车速',right,263,22,dim,'right');
     g.text('km/h',right-59,263,18,dim,'right');
     const number = v => v==null?'--':String(Math.round(v));
-    g.text(number(s.rpm),30,345,60,C.text,'left',true);
+    g.text(number(s.rpm),x-2,345,60,C.text,'left',true);
     g.text(number(s.speed),right,345,60,C.text,'right',true);
     if (!s.diag) {
-      const center = (32 + right) / 2;
+      const center = (x + right) / 2;
       const gear = s.gear > 0 ? String(s.gear) : s.gear === -1 ? 'R' : s.gear === 0 ? 'N/P' : '--';
       g.text('挡',center,263,22,dim,'center');
       g.text(gear,center,344,gear.length > 2 ? 40 : 60,blue,'center',true);
     }
 
     const limit = s.redline || 4800, top = Math.ceil(limit/1000)*1000;
-    const count = compact?35:56, step = (right-32)/count;
+    const count = compact?35:56, step = (right-x)/count;
     for(let i=0;i<count;i++) {
       const high = i/count*top >= limit-500;
       const lit = i/count*top < (s.rpm || 0);
-      g.rect(32+i*step,367,step-3,30,lit?(high?C.crit:blue):(high?'#653041':'#22374e'));
+      g.rect(x+i*step,367,step-3,30,lit?(high?C.crit:blue):(high?'#653041':'#22374e'));
     }
     for(let n=0;n<=top;n+=1000) {
       const align = n===0?'left':n===top?'right':'center';
-      g.text(String(n),32+(right-32)*n/top,424,compact?16:20,n>=limit-500?C.crit:dim,align);
+      g.text(String(n),x+(right-x)*n/top,424,compact?16:20,n>=limit-500?C.crit:dim,align);
     }
-    const load = Math.max(0,Math.min(1,s.load||0)), width=right-288;
-    g.text('发动机负载',32,487,compact?20:23,dim);
-    g.rrect(170,470,width,11,5,C.edge);
-    if (load>0) g.rect(170,470,width*load,11,C.ok);
+    const load = Math.max(0,Math.min(1,s.load||0)), width=right-x-256;
+    g.text('发动机负载',x,487,compact?20:23,dim);
+    g.rrect(x+138,470,width,11,5,C.edge);
+    if (load>0) g.rect(x+138,470,width*load,11,C.ok);
     g.text(s.load==null?'--':Math.round(load*100)+'%',right,488,compact?28:34,C.ok,'right',true);
   }
   function drawControls(g,s,l) {
@@ -166,7 +183,7 @@
     });
   }
   function drawOutput(g,s,l) {
-    const x = l.end + 30, w = 1568 - x;
+    const x = l.outputLeft, w = l.outputRight - x;
     tile(g,x,55,w,444,12,C.bg2,C.edge);
     const left = x + 24, right = x + w - 24;
     const out = s.output || {};
@@ -179,9 +196,9 @@
     g.line(left,184,right,184,1,C.edge);
     g.text(peak === null ? '-- dBFS' : peak + ' dBFS',right,156,22,C.dim,'right',true);
     const plotLeft = left + 39, top = 217, bottom = 348;
-    const xAt = at => plotLeft + (right - plotLeft) * (1 - (out.now - at) / 5000);
+    const xAt = at => plotLeft + (right - plotLeft) * (1 - (out.now - at) / OUTPUT_WINDOW_MS);
     const yAt = db => top + (bottom - top) * Math.max(0, Math.min(1, -db / 60));
-    for (const db of [0,-30,-60]) {
+    for (const db of [0,-15,-30,-45,-60]) {
       const y = yAt(db);
       g.text(String(db),plotLeft-8,y+5,16,C.dim,'right');
       g.line(plotLeft,y,right,y,1,C.edge);
@@ -198,8 +215,11 @@
       const ey = Math.max(top+6,Math.min(bottom-6,yAt(event.peak === null ? -60 : event.peak)));
       outputMarker(g,event.type,ex,ey,event.type === 'overrun' ? C.warn : C.accent2);
     }
-    g.text('-5 s',plotLeft,378,17,C.dim);
-    g.text('0 s',right,378,17,C.dim,'right');
+    for (let i=0;i<=5;i++) {
+      const seconds = (i / 5 - 1) * OUTPUT_WINDOW_MS / 1000;
+      const tick = plotLeft + (right - plotLeft) * i / 5;
+      g.text(Math.round(seconds) + ' s',tick,378,17,C.dim,i===0?'left':i===5?'right':'center');
+    }
     g.line(left,398,right,398,1,C.edge);
     const half = (right - left - 12) / 2;
     for (const [i,type,label,onColor] of [[0,'overrun','回火',C.warn],[1,'shift','放炮',C.accent2]]) {
@@ -223,9 +243,9 @@
   function draw(g,s) {
     setWide(s.wide);
     g.rect(0,0,W,H,C.bg);
-    const l=layout(s.wide);
+    const l=layout(s.wide,s.bounds);
     if(s.menu && !s.diag) return drawMenu(g,s);
-    drawInfo(g,s,s.diag?436:l.left);
+    drawInfo(g,s,s.diag?436:l.left,l);
     if(s.diag) drawDiag(g,s);
     else {
       drawControls(g,s,l);
@@ -311,5 +331,5 @@
     return out;
   }
 
-  return { W: W, H: H, colors: C, draw: draw, hits: hits, hitsDiag: hitsDiag, hitAt: hitAt, volAt: volAt, DIAG_LINES: DIAG_LINES, X1_NARROW: X1_NARROW, X1_WIDE: X1_WIDE };
+  return { W: W, H: H, OUTPUT_WINDOW_MS, homeBounds, colors: C, draw: draw, hits: hits, hitsDiag: hitsDiag, hitAt: hitAt, volAt: volAt, DIAG_LINES: DIAG_LINES, X1_NARROW: X1_NARROW, X1_WIDE: X1_WIDE };
 });

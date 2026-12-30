@@ -7,14 +7,15 @@ const load = name => require(path.join(root,name));
 const { Recorder } = load('kit/record');
 const cv = new Recorder(1600,520,{textScale:1.164});
 cv.own = true;
-let app, draw, tap, touch, now=100000;
+let app, draw, tap, touch, place, settingsChanged, now=100000;
 const spec = load('kit/app-spec.json');
 const values = Object.fromEntries(spec.settings.map(s => [s.key,s.default]));
 const clicks = {};
 const ctx = {
   spec, log:{info(){},warn(){}}, ui:{onClick:(k,fn)=>{clicks[k]=fn;},image:(_,c)=>c},
-  settings:{get:k=>values[k],set:(k,v)=>{values[k]=v;}},
-  canvas:()=>cv.reset(), loop:(_,fps,fn)=>{draw=fn;},
+  settings:{get:k=>values[k],set:(k,v)=>{values[k]=v; if(settingsChanged)settingsChanged(k);},
+    onChange:fn=>{settingsChanged=fn;}},
+  canvas:()=>{ cv.reset(); cv.place = place; return cv; }, loop:(_,fps,fn)=>{draw=fn;},
   onTap:fn=>{tap=fn;}, onTouch:fn=>{touch=fn;}
 };
 require.cache[require.resolve(path.join(root,'kit/mgu'))]={loaded:true,exports:{run:impl=>{app=impl;}}};
@@ -65,6 +66,26 @@ function click(key) {
   };
   tapTarget('menu'); assert(cv.targets.some(t=>t.key==='back'));
   tapTarget('back'); assert(cv.targets.some(t=>t.key==='menu'));
+
+  place = { id8:true, full:true, w:2880, scale:1.319, ox:384 };
+  now += 1000;
+  frame();
+  const expanded = cv.targets.find(t=>t.key==='menu');
+  assert(expanded.x !== 350 && expanded.x * place.scale + place.ox > 32);
+  const intensity = cv.targets.filter(t=>t.key.startsWith('intensity:'));
+  assert(intensity.every(t=>t.w >= 75));
+  assert(intensity.at(-1).x * place.scale + place.ox < 2880 * 0.65);
+  tapTarget('intensity:50');
+  assert.strictEqual(values.intensity,50);
+  const wideMinus = cv.targets.find(t=>t.key==='vol-');
+  const widePlus = cv.targets.find(t=>t.key==='vol+');
+  const wideMid = (wideMinus.x + wideMinus.w + widePlus.x) / 2;
+  assert(touch(1,wideMid - 6,180)); assert(touch(3,wideMid,180));
+  assert.strictEqual(values.volume,50);
+  ctx.settings.set('narrow',true);
+  now += 1000;
+  frame();
+  assert.strictEqual(cv.targets.find(t=>t.key==='menu').x,323);
   console.log('Home, profile picker, controller, mute, intensity and touch OK');
   process.exit(0);
 })().catch(e=>{console.error(e);process.exit(1);});

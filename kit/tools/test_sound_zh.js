@@ -58,7 +58,7 @@ for (const wide of [true,false]) {
   }
   for (const label of ['声浪音量','激进程度','切换声浪','48%','收油回火','升挡放炮']) assert(labels.includes(label),label);
   assert(labels.includes('挡') && labels.includes('4'));
-  for (const label of ['声浪输出','-18 dBFS','-5 s','0 s','回火','放炮']) assert.strictEqual(labels.includes(label),wide,label);
+  for (const label of ['声浪输出','-18 dBFS','-15 s','0 s','回火','放炮']) assert.strictEqual(labels.includes(label),wide,label);
   assert(!labels.some(t => /M240i/.test(t)));
   assert(render('silent'+suffix,{wide,enabled:false,mode:null,rpm:null,load:null,speed:null}).includes('取消静音'));
   assert(labels.includes('CarPlay 混音 · 播放中'));

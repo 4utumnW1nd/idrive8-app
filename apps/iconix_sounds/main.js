@@ -371,10 +371,11 @@ mgu.run({
     //  - sonst: Bedienung über die Knöpfe der Seite (Sound wechseln, Stumm, Testsound) und die Einstellungen.
     // Der iDrive-Knopf wird bewusst NICHT mehr belegt (controller.grab): Er blieb sonst auch außerhalb der App
     // gefangen und regelte nur noch Sound Drive statt der Musik.
-    let own = false;
+    let own = false, bounds = null;
     if (ctx.controller && ctx.controller.grab) { try { ctx.controller.grab(false); } catch (e) { /* egal */ } }
     // Rückfall: Tippen ohne Ziel (falls ein Kit-Stand Taps nur über onTap liefert)
     // Reiter im Kopf (wo das Kit den Bildschirm führt): "Sound" = diese Seite; schließt eine offene Einstellungsseite
+    if (ctx.onLayout) ctx.onLayout(() => { lastKey = ''; });
     if (ctx.onTab) ctx.onTab(() => { menu = false; diag = null; lastKey = ''; });
     // Lautstärke-Regler: antippen oder mit dem Finger ziehen (ganze Geste über ctx.onTouch). Rastet in 5-%-Schritten
     // (wie die Auswahl in den Einstellungen). Beim Ziehen gilt der Wert sofort (Vorschau, höchstens alle 60 ms an den
@@ -396,7 +397,7 @@ mgu.run({
         if (phase === 1) {
           if (volDrag) endDrag();
           if (diag || menu || c.cal()) return false;
-          const f = UI.volAt(x, y, c.ui().wide);
+          const f = UI.volAt(x, y, c.ui().wide, false, bounds);
           if (f < 0) return false;
           volDrag = { t: Clock.now(), f, timer: null };
           armDrag();
@@ -404,7 +405,7 @@ mgu.run({
           return true;
         }
         if (!volDrag) return false;
-        volDrag.f = UI.volAt(x, y, c.ui().wide, true);
+        volDrag.f = UI.volAt(x, y, c.ui().wide, true, bounds);
         if (phase === 3) { endDrag(); return true; }
         armDrag();
         if (Clock.now() - volDrag.t >= 60) { volDrag.t = Clock.now(); c.previewVolume(volOf(volDrag.f)); }
@@ -417,9 +418,9 @@ mgu.run({
     c.route.onTurn = () => { if (ctx.peekVolume && bool(get('bmwVolume')) && c.route.page) ctx.peekVolume(BMW_SHOW_MS); };
     if (ctx.onTap) {
       ctx.onTap((x, y) => {
-        const h = UI.hitAt(Profiles.list, x, y, diag, c.ui().wide, menu);
+        const h = UI.hitAt(Profiles.list, x, y, diag, c.ui().wide, menu, bounds);
         if (h) { act(h); return; }
-        const f = diag || menu || c.cal() ? -1 : UI.volAt(x, y, c.ui().wide);
+        const f = diag || menu || c.cal() ? -1 : UI.volAt(x, y, c.ui().wide, false, bounds);
         if (f >= 0) setVolFrac(f);
       });
     }
@@ -462,8 +463,8 @@ mgu.run({
           outputEvents.push({at:now - effect.age, type:effect.type, peak});
           lastOutputEvent = effect.id;
         }
-        while (outputSamples.length && outputSamples[0].at < now - 5000) outputSamples.shift();
-        while (outputEvents.length && outputEvents[0].at < now - 5000) outputEvents.shift();
+        while (outputSamples.length && outputSamples[0].at < now - UI.OUTPUT_WINDOW_MS) outputSamples.shift();
+        while (outputEvents.length && outputEvents[0].at < now - UI.OUTPUT_WINDOW_MS) outputEvents.shift();
       }
       if (!ds) lastOutputEvent = null;
       const output = showOutput ? {
@@ -486,6 +487,8 @@ mgu.run({
       cv.tabInfo = TAB_INFO;
       const g = kitGfx(cv);
       if (!!cv.own !== own) { own = !!cv.own; log.info('iconix: Kit führt den Bildschirm: ' + own); lastKey = ''; }
+      bounds = cv.own && c.ui().wide ? UI.homeBounds(cv.place) : null;
+      st.bounds = bounds;
       st.profile = cfg.profile;
       st.rpm = rpm; st.load = load; st.speed = speed; st.gear = gear; st.output = output; st.intensity = cfg.intensity;
       st.overrunLevel = cfg.overrunLevel; st.shiftLevel = cfg.shiftLevel;
@@ -497,8 +500,10 @@ mgu.run({
       UI.draw(g, st);
       // Ziele nach dem Zeichnen registrieren (wie apps/dyno, live_data: nur wenn cv.own)
       if (own && typeof cv.target === 'function') {
-        const hb = HITS_BY[c.ui().wide ? 'wide' : 'narrow'], list = diag ? (diag.details ? hb.details : hb.diag) : menu ? hb.menu : hb.main;
-        for (let i = 0; i < list.length; i++) { const h = list[i]; cv.target(h.x, h.y, h.w, h.h, h.run, h.key, h.r); }
+        const hb = HITS_BY[c.ui().wide ? 'wide' : 'narrow'];
+        const list = diag ? (diag.details ? hb.details : hb.diag) : menu ? hb.menu :
+          bounds ? UI.hits(Profiles.list, true, false, bounds) : hb.main;
+        for (let i = 0; i < list.length; i++) { const h = list[i]; cv.target(h.x, h.y, h.w, h.h, h.run || (() => act(h)), h.key, h.r); }
       }
       return ctx.ui.image('MAIN_GFX', cv);
     });

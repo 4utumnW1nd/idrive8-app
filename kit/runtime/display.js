@@ -595,7 +595,7 @@ class Display {
             const ah = h - this.headH() - this.barH();
             const s = Math.floor(Math.min(w / src.w, ah / src.h) * 1000) / 1000;
             pl = {
-                x: a.x, y: a.y, w: a.w, h, full: true,
+                x: a.x, y: a.y, w: a.w, h, full: true, id8: HMI === HMI8,
                 scale: s,
                 ox: HMI.left + Math.round((w - src.w * s) / 2 - src.x * s),
                 oy: Math.round(this.headH() + (ah - src.h * s) / 2 - src.y * s),
