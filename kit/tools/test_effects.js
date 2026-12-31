@@ -81,17 +81,22 @@ link.params(Object.assign({effect:'shift'},sample));
 link.lastSend -= 501;
 link._tick();
 assert.deepStrictEqual(packets.map(p=>p.effect),[undefined,'shift',undefined]);
+link.params(Object.assign({}, sample, {effect:'overrun',overrun:true,liftLoad:0.72}));
+link.lastSend -= 501;
+link._tick();
+assert.strictEqual(packets[3].liftLoad,0.72);
+assert.strictEqual(packets[4].liftLoad,undefined);
 
 function render(effect,level,cfg,sr) {
   const s=new Synth(sr), buf=new Float32Array(sr);
-  s.configure(Object.assign({[effect+'Level']:level},cfg));
+  s.configure(Object.assign({[effect === 'shift' ? 'shiftLevel' : 'overrunLevel']:level},cfg));
   const p={rpm:3100,load:0.5,speed:70};
   s.setParams(p); s.render(buf,sr/2);
   s.setParams(Object.assign({effect},p));
   assert(s.render(buf,sr/2)<=0.981);
   return buf;
 }
-for(const sr of [24000,48000]) for(const effect of ['shift','overrun']) {
+for(const sr of [24000,48000]) for(const effect of ['shift','downshift']) {
   const base=render(effect,0,{},sr);
   assert.deepStrictEqual(base,render(null,0,{},sr));
   let prev=0;
@@ -173,6 +178,16 @@ const downshift = new Synth(24000);
 downshift.configure({overrunLevel:2});
 downshift.setParams({rpm:2700, speed:65, overrun:true, effect:'downshift'});
 assert(downshift.burst && !downshift.lift);
+assert.strictEqual(downshift.burst.duration,0.13);
+const upshift = new Synth(24000);
+upshift.configure({shiftLevel:2});
+upshift.setParams({rpm:3500, speed:65, effect:'shift'});
+assert.strictEqual(upshift.burst.duration,0.102);
+assert.strictEqual(upshift.burst.center,820);
+const liftWithoutMetadata = new Synth(24000);
+liftWithoutMetadata.configure({overrunLevel:2});
+liftWithoutMetadata.setParams({rpm:3500, speed:65, effect:'overrun'});
+assert.strictEqual(liftWithoutMetadata.burst,null);
 
 function brightness(profile, intensity) {
   const synth = new Synth(24000);

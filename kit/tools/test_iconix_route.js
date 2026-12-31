@@ -480,7 +480,7 @@ test('Home has one profile entry point, five intensity choices and two independe
   const UI = require(path.join(ROOT, 'apps/iconix_sounds/ui.js'));
   for (const wide of [false, true]) {
     const home = UI.hits(Profiles.list, wide), menu = UI.hits(Profiles.list, wide, true);
-    assert.deepStrictEqual(home.map(h => h.act), ['menu','mute','vol','vol', ...Array(5).fill('intensity'), ...Array(4).fill('overrunLevel'), ...Array(4).fill('shiftLevel')]);
+    assert.deepStrictEqual(home.map(h => h.act), ['menu','mute','vol','vol', ...Array(5).fill('intensity'), ...Array(2).fill('overrunTone'), ...Array(2).fill('overrunPattern')]);
     assert.deepStrictEqual(home.filter(h => h.act === 'intensity').map(h => h.arg), [30,50,70,90,100]);
     assert.deepStrictEqual(menu.filter(h => h.act === 'profile').map(h => h.arg), Profiles.ids);
     assert(menu.some(h => h.act === 'back'));

@@ -51,8 +51,8 @@ function click(key) {
   click('intensity:90');assert.strictEqual(values.intensity,90);
   click('mute');assert.strictEqual(values.enabled,false);
   click('mute');assert.strictEqual(values.enabled,true);
-  click('shiftLevel:2'); click('overrunLevel:1');
-  assert.strictEqual(values.shiftLevel,2); assert.strictEqual(values.overrunLevel,1);
+  click('overrunTone:heavy'); click('overrunPattern:single');
+  assert.strictEqual(values.overrunTone,'heavy'); assert.strictEqual(values.overrunPattern,'single');
   click('vol-');assert.strictEqual(values.volume,75);
   const minus = cv.targets.find(t=>t.key==='vol-');
   const plus = cv.targets.find(t=>t.key==='vol+');

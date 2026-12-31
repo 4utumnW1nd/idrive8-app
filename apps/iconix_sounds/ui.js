@@ -16,7 +16,7 @@
   function setWide(wide) { X1 = wide ? X1_WIDE : X1_NARROW; }
   const levels = [30, 50, 70, 90, 100];
   const tone = ['柔和','自然','运动','激进','极致'];
-  const effects = ['关闭','弱','中','强'];
+  const effectLabels = { crisp:'清脆', heavy:'厚重', single:'单响', series:'连响' };
   const modeNames = { eco:'节能', comfort:'舒适', sport:'运动', sportplus:'运动+' };
   const kinds = { turbo4:'I4', supra:'I6', boxer:'F4', boxer6:'F6', turbo5:'I5', v8:'V8', v10:'V10', v12:'V12' };
 
@@ -53,9 +53,9 @@
       return options.map((arg,i) => box(act+':'+arg,act,arg,start+step*i,y,step-10,82));
     }
     const intensity = row(233, levels, 'intensity');
-    const overrun = row(325,[0,1,2,3],'overrunLevel'), shift = row(417,[0,1,2,3],'shiftLevel');
-    return { end, left, x, origin, outputLeft, outputRight, home:home.concat(intensity,overrun,shift), intensity,
-      track:{ a:start+94, b:end-182 }, effectRows:[overrun,shift] };
+    const voice = row(325,['crisp','heavy'],'overrunTone'), pattern = row(417,['single','series'],'overrunPattern');
+    return { end, left, x, origin, outputLeft, outputRight, home:home.concat(intensity,voice,pattern), intensity,
+      track:{ a:start+94, b:end-182 }, effectRows:[voice,pattern] };
   }
   const layouts = [geometry(false), geometry(true)];
   function layout(wide, bounds) { return wide && bounds ? geometry(true, bounds) : layouts[wide ? 1 : 0]; }
@@ -178,8 +178,8 @@
     g.text('激进程度',l.x,285,size,C.dim);
     l.intensity.forEach((h,i)=>button(g,h,tone[i],h.arg===Math.round(s.intensity*100),s.wide?23:20));
     l.effectRows.forEach((row,i)=>{
-      g.text(i?'升挡放炮':'收油回火',l.x,row[0].y+52,size,C.dim);
-      row.forEach(h=>button(g,h,effects[h.arg],h.arg===(s[h.act]||0),22));
+      g.text(i?'回火节奏':'回火声音',l.x,row[0].y+52,size,C.dim);
+      row.forEach(h=>button(g,h,effectLabels[h.arg],h.arg===s[h.act],22));
     });
   }
   function drawOutput(g,s,l) {

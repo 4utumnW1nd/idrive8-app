@@ -28,7 +28,7 @@ const CarRoute = require('./car_route');
 const Diagnose = require('./diagnose');
 const Clock = require('./clock');
 
-const VERSION = '1.4.5'; // Audio service protocol and minimum daemon version
+const VERSION = '1.4.6'; // Audio service protocol and minimum daemon version
 // eigener Reiter "Sound" neben "Settings" im Kopf des Kits (führt aus den Einstellungen zurück)
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
 // Audiomanager-Verbindung: Sie braucht im Auto ~6 s, bis sie hörbar ist (CS_CONNECTED). Darum wird sie schon beim
@@ -357,7 +357,7 @@ mgu.run({
       if (h.act === 'menu') menu = true;
       else if (h.act === 'back') menu = false;
       else if (h.act === 'profile') { set('profile', h.arg); menu = false; }
-      else if (h.act === 'intensity' || h.act === 'overrunLevel' || h.act === 'shiftLevel') set(h.act, h.arg);
+      else if (h.act === 'intensity' || h.act === 'overrunTone' || h.act === 'overrunPattern') set(h.act, h.arg);
       else if (h.act === 'vol') changeVolume(h.arg);
       else if (h.act === 'mute') set('enabled', !bool(get('enabled')));
       else if (h.act === 'diagMode' && diag) { diag.details = !diag.details; diag.page = 0; refreshDiag(diag); }
@@ -481,7 +481,7 @@ mgu.run({
       } : null;
       const key = [menu, rpm, load, speed, gear, output && (outputEvents.length > 0 || outputSamples.some(point => point.peak !== null)) && Math.floor(now / 125),
         output && output.peak, output && output.active,
-        output && output.playing, output && output.opening, output && output.ducked, c.feed.mode, cfg.intensity, cfg.overrunLevel, cfg.shiftLevel, c.ui().parked].join('|') + '|' + cfg.profile + '|' + cfg.enabled + '|' + cfg.volume + '|' + cfg.sport + '|' + cfg.mode + '|' + c.ui().wide + '|' + cfg.carRedline + '|' +
+        output && output.playing, output && output.opening, output && output.ducked, c.feed.mode, cfg.intensity, cfg.overrunTone, cfg.overrunPattern, c.ui().parked].join('|') + '|' + cfg.profile + '|' + cfg.enabled + '|' + cfg.volume + '|' + cfg.sport + '|' + cfg.mode + '|' + c.ui().wide + '|' + cfg.carRedline + '|' +
         a.text + '|' + a.ok + '|' +
         (diag ? diag.details + ':' + diag.page + ':' + diag.lines.length + ':' + diag.at : '') + (k ? '|' + k.vol + '|' + k.db + '|' + k.off : '');
       if (now - lastDraw < 33 || (key === lastKey && now - lastDraw < 1000)) return undefined;
@@ -498,7 +498,7 @@ mgu.run({
       st.bounds = bounds;
       st.profile = cfg.profile;
       st.rpm = rpm; st.load = load; st.speed = speed; st.gear = gear; st.output = output; st.intensity = cfg.intensity;
-      st.overrunLevel = cfg.overrunLevel; st.shiftLevel = cfg.shiftLevel;
+      st.overrunTone = cfg.overrunTone; st.overrunPattern = cfg.overrunPattern;
       st.menu = menu; st.parked = c.ui().parked;
       st.redline = cfg.carRedline; st.volume = cfg.volume; st.enabled = cfg.enabled;
       st.sport = cfg.sport; st.demo = !s; st.mode = c.feed.mode; st.wide = c.ui().wide; st.own = own;

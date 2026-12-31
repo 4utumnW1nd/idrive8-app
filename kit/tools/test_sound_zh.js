@@ -30,7 +30,7 @@ const state = { profiles, profile: 'supra', enabled: true, volume: 0.8, mode: 's
     samples:[{at:1000,peak:-36},{at:1500,peak:-24},{at:2000,peak:-31},
       {at:2500,peak:-13},{at:3000,peak:-22},{at:3500,peak:-27},{at:4000,peak:-32},
       {at:4500,peak:-15},{at:5000,peak:-28},{at:5500,peak:-20},{at:6000,peak:-18}],
-    events:[{at:2500,type:'overrun',peak:-13},{at:5500,type:'shift',peak:-20}]}, load: 0.48, intensity: 0.7, overrunLevel:2, shiftLevel:1, speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
+    events:[{at:2500,type:'overrun',peak:-13},{at:5500,type:'shift',peak:-20}]}, load: 0.48, intensity: 0.7, overrunTone:'heavy', overrunPattern:'single', speed: 86, redline: 6500, audio: {ok:true, text:'In der CarPlay-Musik · spielt'} };
 const data = { connected: true, ds: {version:'1.4.1',playing:true}, rpm:3050, speed:86, gear:4, enabled:true,
   volume:0.8, route:{label:'In der CarPlay-Musik', mixing:true, compStep:1, compDb:2, vol:15, points:2},
   marks:[{name:'app',text:'AUTOSTART',up:7}] };
@@ -56,7 +56,7 @@ for (const wide of [true,false]) {
     assert(menu.includes(name),name);
     assert.strictEqual(labels.includes(name),id===state.profile);
   }
-  for (const label of ['声浪音量','激进程度','切换声浪','48%','收油回火','升挡放炮']) assert(labels.includes(label),label);
+  for (const label of ['声浪音量','激进程度','切换声浪','48%','回火声音','回火节奏','清脆','厚重','单响','连响']) assert(labels.includes(label),label);
   assert(labels.includes('挡') && labels.includes('4'));
   for (const label of ['声浪输出','-18 dBFS','-15 s','0 s','回火','放炮']) assert.strictEqual(labels.includes(label),wide,label);
   assert(!labels.some(t => /M240i/.test(t)));

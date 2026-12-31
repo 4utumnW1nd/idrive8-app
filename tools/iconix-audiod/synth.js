@@ -320,7 +320,7 @@
     this.target.speed = clamp(finite(+p.speed, this.target.speed), 0, 400);
     this.target.overrun = !!p.overrun;
     if (!this.target.overrun && this.target.load > 0.12) this.lift = null;
-    if (p.effect === 'overrun' && (Number.isFinite(p.liftLoad) || this.target.overrun)) {
+    if (p.effect === 'overrun') {
       if (this.cfg.overrunLevel && this._canBurst()) {
         var energy = clamp((finite(p.liftLoad, this.load) - 0.16) * 1.7, 0, 1.25);
         if (energy > 0.085) this.lift = { at:this.now, energy:energy,
@@ -328,11 +328,17 @@
           until:this.now + Math.min(0.95, 0.3 + energy * 0.99),
           single:this.cfg.overrunPattern === 'single', heavy:this.cfg.overrunTone === 'heavy' };
       }
-    } else if (p.effect === 'shift' || p.effect === 'downshift' || p.effect === 'overrun') {
+    } else if (p.effect === 'shift' || p.effect === 'downshift') {
       this.lift = null;
       var key = p.effect === 'shift' ? 'shiftLevel' : 'overrunLevel';
       if (this.cfg[key] && this._canBurst()) {
-        this.burst = {key:key, shift:p.effect === 'shift', frame:0, noise:0, seed:1234567};
+        var up = p.effect === 'shift';
+        var center = up ? 820 : 1220;
+        this.burst = { key:key, shift:up, frame:0, seed:up ? 922033 : 552867,
+          center:center, filter:new Biquad().set('bp', center, 0.75, this.sr),
+          duration:up ? 0.102 : 0.13, hz:up ? 117 : 192, glide:up ? 390 : 520,
+          bodyTime:up ? 0.027 : 0.034, snapTime:up ? 0.011 : 0.025,
+          mix:up ? 0.27 : 0.56, gain:up ? 0.84 : 0.78 };
       }
     }
   };
@@ -412,26 +418,20 @@
       this.startT < 0 && this.target.rpm > c.carIdle + 250 && this.target.speed >= 10;
   };
 
-  // Separate noise stream keeps the underlying engine identical after the transient.
-  // One deep shift thump or three diminishing exhaust pulses, with a tapered tail.
+  // One pressure transient per shift, using the offline audition envelopes.
   Synth.prototype._burstSample = function () {
     var b = this.burst, t = b.frame++ / this.sr;
-    if (t >= (b.shift ? 0.16 : 0.35)) { this.burst = null; return 0; }
-    var pulse = b.shift ? 0 : t >= 0.23 ? 2 : t >= 0.09 ? 1 : 0;
-    var age = t - (pulse === 2 ? 0.23 : pulse === 1 ? 0.09 : 0);
-    var width = b.shift ? 0.16 : pulse === 0 ? 0.09 : pulse === 1 ? 0.14 : 0.12;
-    var env = smooth(age / 0.002) * smooth((width - age) / 0.012) *
-      Math.exp(-age * (b.shift ? 26 : 39)) * (1 - pulse * 0.24);
-    var x = b.seed;
-    x ^= x << 13; x ^= x >>> 17; x ^= x << 5; b.seed = x;
-    b.noise += (x / 2147483648 - b.noise) * (8500 / this.sr);
-    var phase = TWO_PI * age * ((b.shift ? 115 : 152 - pulse * 16) - 210 * age);
-    var tone = Math.sin(phase) + 0.38 * Math.sin(phase * 2.34);
-    // Give the attack some midrange so it remains distinct from engine rumble.
-    var crack = smooth(age / 0.0015) * Math.exp(-age * 65) *
-      (0.48 * Math.sin(TWO_PI * age * (b.shift ? 510 : 690)) + 0.35 * b.noise);
-    return (env * (tone + b.noise * (b.shift ? 1 : 1.6)) + crack * (1 - pulse * 0.24)) *
-      this.cfg[b.key] * (b.shift ? 0.39 : 0.23) * this.gain * this.runG * Math.min(1, this.vol);
+    if (t >= b.duration) { this.burst = null; return 0; }
+    var seed = b.seed;
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    b.seed = seed;
+    var shell = smooth(t / 0.0018) * smooth((b.duration - t) / 0.009);
+    var phase = TWO_PI * (b.hz * t - 0.5 * b.glide * t * t);
+    var body = (Math.sin(phase) + 0.20 * Math.sin(2.06 * phase)) * Math.exp(-t / b.bodyTime);
+    var pressure = b.filter.run(seed / 2147483648 + 0.38 * Math.sin(TWO_PI * b.center * t));
+    var snap = pressure * Math.exp(-t / b.snapTime);
+    return shell * b.gain * ((1 - b.mix) * body + b.mix * snap) *
+      this.cfg[b.key] * this.gain * this.runG * Math.min(1, this.vol);
   };
 
   // Drehzahl jetzt: zwischen zwei Meldungen die Steigung fortschreiben (höchstens bis zur nächsten erwarteten), danach
