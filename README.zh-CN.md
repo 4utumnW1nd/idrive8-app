@@ -10,8 +10,8 @@
 
 车机上的 MGU Store 需要支持用 Python 从源码构建应用，并能自动提供宝马应用开发工具包（OAP SDK）。使用这种方式安装时，无需手动提取 SDK。
 
-1. 打开「设置 → 添加来源」（Settings → Add source），输入 `4utumnW1nd/sound-drive`。
-2. 选择 **`zh-cn`** 分支。已添加该分支的用户可直接进入下一步。
+1. 打开「设置 → 添加来源」（Settings → Add source），输入 4utumnW1nd/idrive8-app。
+2. 选择 **main** 分支。
 3. 在「设置」中选择「立即检查」（Check now），刷新应用列表。
 4. 找到「模拟声浪」，核对来源和版本，安装或更新应用。确认配套的 Sound Drive Audio 服务已安装。如果显示等待重启，请停车后在 MGU Store 的设置中重启车机，让新版服务生效。
 
