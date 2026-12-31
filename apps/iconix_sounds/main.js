@@ -28,7 +28,7 @@ const CarRoute = require('./car_route');
 const Diagnose = require('./diagnose');
 const Clock = require('./clock');
 
-const VERSION = '1.4.2'; // Audio service protocol and minimum daemon version
+const VERSION = '1.4.5'; // Audio service protocol and minimum daemon version
 // eigener Reiter "Sound" neben "Settings" im Kopf des Kits (führt aus den Einstellungen zurück)
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
 // Audiomanager-Verbindung: Sie braucht im Auto ~6 s, bis sie hörbar ist (CS_CONNECTED). Darum wird sie schon beim
@@ -38,7 +38,7 @@ const ROUTE_KEEP_MS = 120000;  // so lange nach dem letzten Lebenszeichen (Ton, 
 const BMW_SHOW_MS = 1800;      // so lange bleibt das Fenster für BMWs Lautstärkebalken nach dem letzten Dreh offen
 const WAKE_GAP_MS = 300000;    // so lange ohne Fahrzeugdaten = das Auto hat geschlafen
 const DEFAULTS = {
-  enabled: true, profile: Profiles.DEFAULT, volume: 80, intensity: 70, overrunLevel: 0, shiftLevel: 0, sport: false,
+  enabled: true, profile: Profiles.DEFAULT, volume: 80, intensity: 70, overrunLevel: 0, overrunTone: 'crisp', overrunPattern: 'series', shiftLevel: 0, sport: false,
   muteParked: false, duck: true, knobMusic: true, radio: true, knobComp: 1, followMode: true, narrow: false, speedVol: 4, startSound: true, bassDb: 0, bark: 100, loadSource: 'auto', route: 'auto', knobCal: 'off', bmwVolume: true, maxTorque: 400, carIdle: 800, carRedline: 4800
 };
 
@@ -83,6 +83,7 @@ function startCore(host) {
       volume: Math.min(100, volPreview != null ? volPreview : num(g('volume'), 80)) / 100,
       intensity: num(g('intensity'), 70) / 100,
       overrunLevel: num(g('overrunLevel'), 0), shiftLevel: num(g('shiftLevel'), 0),
+      overrunTone: String(g('overrunTone')), overrunPattern: String(g('overrunPattern')),
       sport: bool(g('sport')),
       carIdle: feedCfg.carIdle,
       carRedline: num(g('carRedline'), 4800),

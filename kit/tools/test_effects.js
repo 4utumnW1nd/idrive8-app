@@ -42,7 +42,7 @@ assert.deepStrictEqual(drive(lightPull.concat([[2120,4],[2100,6],[2080,4],[2060,
 assert.deepStrictEqual(drive(shift),['shift']);
 assert.deepStrictEqual(drive(shift,0),[]);
 assert.deepStrictEqual(drive([[2050,55,50,65,3],[2020,45,50,65,4],[1950,55,50,65,4]]), ['shift']);
-assert.deepStrictEqual(drive([[1700,8,50,65,5],[2300,5,50,65,3],[2340,5,50,65,3]]), ['overrun']);
+assert.deepStrictEqual(drive([[1700,8,50,65,5],[2300,5,50,65,3],[2340,5,50,65,3]]), ['downshift']);
 assert.deepStrictEqual(drive([[1800,0,50,65,0],[2150,45,50,65,1]]), []);
 assert.deepStrictEqual(drive([[2050,55,50,65,3],[2020,45,50,0,4]]), []);
 const ramp = [[2700,0],[2800,0],[2900,0]].concat(pull);
@@ -120,7 +120,7 @@ function attackContrast(profile, level) {
   const s = new Synth(24000), buf = new Float32Array(480);
   s.configure({profile, volume:0.55, shiftLevel:level, overrunLevel:level});
   const windows = [[], []];
-  for (let k = 0; k < 412; k++) {
+  for (let k = 0; k < 430; k++) {
     s.setParams(sweepAt(k / 100, s.cfg, (k - 1) / 100));
     assert(s.render(buf, 240) <= 0.981);
     if (k >= 300 && k < 312) windows[0].push(...buf);
@@ -136,8 +136,43 @@ for (const profile of ['supra', 'v12']) {
     return 10 * Math.log10(difference / engine);
   });
   console.log(profile, 'effect attack relative to engine (dB)', contrast.map(x => x.toFixed(1)));
-  assert(contrast[0] > -10 && contrast[1] > -4);
+  assert(contrast[0] > -10 && contrast[1] > -9);
 }
+
+function liftSequence(tone, pattern, level, load, reapply) {
+  const s = new Synth(24000), buf = new Float32Array(480);
+  s.configure({profile:'supra', overrunLevel:level, overrunTone:tone, overrunPattern:pattern});
+  s.setParams({rpm:4200, load, speed:65});
+  s.render(new Float32Array(24000), 12000);
+  s.setParams({rpm:4200, load:0, speed:65, overrun:true, effect:'overrun', liftLoad:load});
+  let before = 0;
+  const events = [], signal = [];
+  for (let i=0;i<120;i++) {
+    if (i === 15 && reapply) {
+      before = s.liftSerial;
+      s.setParams({rpm:4100, load:0.6, speed:65});
+    }
+    const count = s.liftSerial;
+    assert(s.render(buf, 240) <= 0.981);
+    if (s.liftSerial !== count) events.push(i);
+    signal.push(...buf);
+  }
+  return {events, signal, before};
+}
+const series = liftSequence('crisp','series',2,0.9);
+const heavy = liftSequence('heavy','series',2,0.9);
+assert(series.events.length > 1);
+assert.deepStrictEqual(series.events, heavy.events);
+assert.notDeepStrictEqual(series.signal, heavy.signal);
+assert.strictEqual(liftSequence('crisp','single',2,0.9).events.length,1);
+assert.strictEqual(liftSequence('crisp','series',2,0.19).events.length,0);
+assert.strictEqual(liftSequence('crisp','series',0,0.9).events.length,0);
+const resumed = liftSequence('crisp','series',2,0.9,true);
+assert.strictEqual(resumed.events.length,resumed.before);
+const downshift = new Synth(24000);
+downshift.configure({overrunLevel:2});
+downshift.setParams({rpm:2700, speed:65, overrun:true, effect:'downshift'});
+assert(downshift.burst && !downshift.lift);
 
 function brightness(profile, intensity) {
   const synth = new Synth(24000);

@@ -369,7 +369,7 @@ function sweepAt(t, cfg, previous) {
   if (t < 3.0) { const x = (t - 0.8) / 2.2; return { rpm: idle + (red - idle) * x, load: 1, speed: 90 * x, overrun: false }; }
   if (t < 4.0) return { rpm: red - (red - idle) * 0.25 * (4 - t), load: 0.8, speed: 90 + 30 * (t - 3),
     overrun: false, effect: previous < 3 ? 'shift' : undefined };
-  if (t < 5.5) { const x = (t - 4.0) / 1.5; return { rpm: red - (red - 1500) * x, load: 0, speed: 120 - 20 * x, overrun: true, effect: previous < 4 ? 'overrun' : undefined }; }
+  if (t < 5.5) { const x = (t - 4.0) / 1.5; return { rpm: red - (red - 1500) * x, load: 0, speed: 120 - 20 * x, overrun: true, effect: previous < 4 ? 'overrun' : undefined, liftLoad: previous < 4 ? 0.8 : undefined }; }
   if (t < 7.5) { const x = (t - 5.5) / 2; return { rpm: 1500 + 2000 * x, load: 0.5, speed: 100 + 20 * x, overrun: false }; }
   const x = Math.min(1, (t - 7.5) / 1.5);
   return { rpm: 3500 - (3500 - idle) * x, load: 0, speed: 120 * (1 - x), overrun: x < 0.9 };
@@ -455,6 +455,7 @@ Engine.prototype.params = function (p) {
 };
 Engine.prototype.test = function () {
   this.synth.burst = null;
+  this.synth.cancelLift();
   this.testElapsed = 0;
   this.testStart = clock.now(); this.testUntil = this.testStart + 9000;
   this.out.error = null;      // nach einem Fehler sofort erneut probieren
@@ -552,7 +553,7 @@ Engine.prototype._tick = function () {
   if (testing) {
     const elapsed = (now - this.testStart) / 1000;
     synth.stale = false;
-    if (this.steady) synth.burst = null;
+    if (this.steady) { synth.burst = null; synth.cancelLift(); }
     synth.setParams(this.steady ? { rpm: 2200, load: 0.5, speed: 0, overrun: false } :
       sweepAt(elapsed, synth.cfg, this.testElapsed));
     this.testElapsed = elapsed;
@@ -628,7 +629,7 @@ Engine.prototype._tick = function () {
   while (due >= step && !out.blocked && out.child) {
     let n = Math.min(due, MAX_CHUNK);
     n -= n % step;
-    const burst = this.synth.burst;
+    const burst = this.synth.burst, liftSerial = this.synth.liftSerial;
     const peak = this.synth.render(this.f32, n / step) * gain;
     if (out.opened !== false) {
       const sameOutput = this.meterOut === out && now - this.meterAt < 500;
@@ -636,7 +637,10 @@ Engine.prototype._tick = function () {
       this.meterAt = now;
       this.meterOut = out;
       if (!sameOutput) this.meterEffect = null;
-      if (burst && burst.frame > 0 && burst !== this.meterBurst) {
+      if (this.synth.liftSerial !== liftSerial) {
+        this.meterEffectAt = now;
+        this.meterEffect = 'overrun';
+      } else if (burst && burst.frame > 0 && burst !== this.meterBurst) {
         this.meterBurst = burst;
         this.meterEffectAt = now;
         this.meterEffect = burst.shift ? 'shift' : 'overrun';

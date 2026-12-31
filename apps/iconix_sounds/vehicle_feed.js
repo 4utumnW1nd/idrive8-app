@@ -240,7 +240,7 @@ class VehicleFeed extends EventEmitter {
     if (change && now - change.at <= 300) {
       this.pull = null;
       this.effectCooldown = now + 400;
-      return change.up ? 'shift' : 'overrun';
+      return change.up ? 'shift' : 'downshift';
     }
     if (this.gear <= 0) {
       this.pull = null;
@@ -250,11 +250,11 @@ class VehicleFeed extends EventEmitter {
     if (p && (now - p.at > 500 || speed < p.speed - 3)) this.pull = p = null;
     if (!p) {
       if (load >= 0.16 && !coast && rpm >= idle + 850)
-        this.pull = { at:now, start:now, rpm, speed };
+        this.pull = { at:now, start:now, rpm, speed, load };
       return;
     }
     if (load >= 0.16 && !coast && rpm >= p.rpm - 100) {
-      p.rpm = rpm; p.at = now; p.speed = speed; p.lift = 0;
+      p.rpm = rpm; p.at = now; p.speed = speed; p.load = load; p.lift = 0;
       return;
     }
     if (p.at - p.start < 50) return;
@@ -267,6 +267,7 @@ class VehicleFeed extends EventEmitter {
         drop >= (now - p.at) * 1.05 && load >= (inferred ? 0.18 : 0.10) && !coast) event = 'shift';
     else if (p.lift && now - p.lift >= 200 && drop >= -30 && drop < Math.max(260, p.rpm * 0.13)) event = 'overrun';
     if (event) {
+      if (event === 'overrun') this.liftLoad = p.load;
       this.pull = null;
       this.effectCooldown = now + 400;
     }
@@ -309,6 +310,7 @@ class VehicleFeed extends EventEmitter {
     // Some torque feeds report near-zero instead of negative torque on lift.
     const coasting = useRecent ? recent < -220 :
       overrun || (!inferred && load <= 0.025 && recent <= 100);
+    this.liftLoad = undefined;
     const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
       coasting, cfg.carIdle, inferred);
     // Runterschalten: Das Getriebe gibt Zwischengas, die Drehzahl springt hoch, das Moment bleibt aber klein oder
@@ -330,7 +332,7 @@ class VehicleFeed extends EventEmitter {
       rpm: Math.max(0, rpm + ahead),
       load: this.load,
       speed: this.speed(),
-      overrun: overrun, effect: effect,
+      overrun: overrun, effect: effect, liftLoad: this.liftLoad,
       src: src, gear: this.gear,
       at: now
     });

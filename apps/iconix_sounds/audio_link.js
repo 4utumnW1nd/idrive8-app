@@ -116,7 +116,7 @@ class AudioLink extends EventEmitter {
     const key = rpm + '|' + load + '|' + speed + '|' + (p.overrun ? 1 : 0);
     if (!effect && key === this.lastKey && now - this.lastSend < 500) return;
     this.lastKey = key; this.lastSend = now;
-    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun, effect: effect });
+    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun, effect: effect, liftLoad: effect === 'overrun' ? p.liftLoad : undefined });
   }
 
   /** Noch im Aufbau (App gerade gestartet)? */

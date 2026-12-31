@@ -3,14 +3,14 @@
   "title": "模拟声浪",
   "description": "根据转速和负载模拟八种发动机声浪，通过车载扬声器播放。需配合 Sound Drive Audio 使用。",
   "storeLanguage": "zh-CN",
-  "version": "1.4.6",
+  "version": "1.4.7",
   "vendor": "custom",
   "loggingId": "ICXS",
   "iconGlyph": "engine",
   "mguHmi": ["ID7", "ID8"],
   "autostart": true,
   "requires": {
-    "iconix-audiod": "1.4.2"
+    "iconix-audiod": "1.4.5"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
@@ -137,6 +137,20 @@
       "type": "choice",
       "default": 0,
       "options": [[0, "关闭"], [1, "弱"], [2, "中"], [3, "强"]]
+    },
+    {
+      "key": "overrunTone",
+      "label": "回火声音",
+      "type": "choice",
+      "default": "crisp",
+      "options": [["crisp", "清脆"], ["heavy", "厚重"]]
+    },
+    {
+      "key": "overrunPattern",
+      "label": "回火节奏",
+      "type": "choice",
+      "default": "series",
+      "options": [["single", "单响"], ["series", "连响"]]
     },
     {
       "key": "shiftLevel",

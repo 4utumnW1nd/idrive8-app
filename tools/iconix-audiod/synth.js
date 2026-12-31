@@ -159,7 +159,7 @@
     this.sr = sampleRate || 48000;
     this.cfg = {
       enabled: true, profile: Profiles.DEFAULT,
-      volume: 0.6, overrunLevel: 0, shiftLevel: 0, intensity: 0.7, sport: false, duck: false, mode: null, hold: false,
+      volume: 0.6, overrunLevel: 0, overrunTone: 'crisp', overrunPattern: 'series', shiftLevel: 0, intensity: 0.7, sport: false, duck: false, mode: null, hold: false,
       speedVol: 4, startSound: true, bassDb: 0, barkPct: 1,
       carIdle: 800, carRedline: 4800
     };
@@ -201,6 +201,9 @@
     this.fGuard.set('lp', 6500, 0.71, sr); // nach dem Innenraum-Tiefpass reicht 2. Ordnung
     this.fDc.set('hp', 24, 0.7, sr);
 
+    this.liftSeed = 0x3f0ca3;
+    this.liftVoices = Array.from({length:6}, function () { return {active:false}; });
+    this.liftSerial = 0;
     this._setProfile(this.cfg.profile);
     this._reset();
   }
@@ -240,7 +243,14 @@
     if (this.useBass) this.fBass.set('lowshelf', 110, 0.7, this.sr, this.cfg.bassDb);
   };
 
+  Synth.prototype.cancelLift = function () {
+    this.lift = null;
+    this.liftVoiceCount = 0;
+    for (var i = 0; i < this.liftVoices.length; i++) this.liftVoices[i].active = false;
+  };
+
   Synth.prototype._reset = function () {
+    this.cancelLift();
     this.burst = null;
     this.phase = 0; this.dist = this.prep && this.prep.ang ? this.prep.ang[0] + 1e-6 : 0; this.next = 0;
     this.pOn.fill(0); this.pHigh = 0;
@@ -309,12 +319,91 @@
     this.target.load = clamp(finite(+p.load, this.target.load), 0, 1);
     this.target.speed = clamp(finite(+p.speed, this.target.speed), 0, 400);
     this.target.overrun = !!p.overrun;
-    if (p.effect === 'shift' || p.effect === 'overrun') {
-      var key = p.effect + 'Level';
+    if (!this.target.overrun && this.target.load > 0.12) this.lift = null;
+    if (p.effect === 'overrun' && (Number.isFinite(p.liftLoad) || this.target.overrun)) {
+      if (this.cfg.overrunLevel && this._canBurst()) {
+        var energy = clamp((finite(p.liftLoad, this.load) - 0.16) * 1.7, 0, 1.25);
+        if (energy > 0.085) this.lift = { at:this.now, energy:energy,
+          next:this.now + 0.018 + this._liftRandom() * 0.078,
+          until:this.now + Math.min(0.95, 0.3 + energy * 0.99),
+          single:this.cfg.overrunPattern === 'single', heavy:this.cfg.overrunTone === 'heavy' };
+      }
+    } else if (p.effect === 'shift' || p.effect === 'downshift' || p.effect === 'overrun') {
+      this.lift = null;
+      var key = p.effect === 'shift' ? 'shiftLevel' : 'overrunLevel';
       if (this.cfg[key] && this._canBurst()) {
         this.burst = {key:key, shift:p.effect === 'shift', frame:0, noise:0, seed:1234567};
       }
     }
+  };
+
+  Synth.prototype._liftRandom = function () {
+    var x = this.liftSeed;
+    x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+    this.liftSeed = x;
+    return (x >>> 0) * INV32;
+  };
+
+  Synth.prototype._scheduleLift = function (cyl) {
+    var l = this.lift, now = this.now;
+    if (now > l.until || this.target.rpm < Math.max(1300, this.cfg.carIdle + 400)) {
+      this.lift = null;
+      return;
+    }
+    if (now < l.next) return;
+    var energy = l.energy * Math.exp(-(now - l.at) / 0.51) *
+      clamp((this.target.rpm - 1450) / 2750, 0.1, 1);
+    if (energy < 0.085 || this._liftRandom() > Math.min(0.68, energy * 0.79)) return;
+    for (var i = 0; i < this.liftVoices.length; i++) {
+      var v = this.liftVoices[i];
+      if (v.active) continue;
+      var gain = this._liftRandom(), gap = this._liftRandom(), tail = this._liftRandom();
+      v.active = true;
+      v.bank = this.prep.bank[cyl];
+      v.frame = 0;
+      v.width = Math.round(this.sr * (l.heavy ? 0.002 + 0.0025 * tail : 0.0018 + 0.002 * tail));
+      v.heavy = l.heavy;
+      v.gain = (0.4 + 0.74 * gain) * Math.sqrt(energy) * (l.heavy ? 0.68 : 0.56) *
+        (l.single ? 1.35 : 1);
+      v.seed = this.liftSeed ^ 0x19a23f;
+      v.noise = v.upper = v.lower = 0;
+      v.decay = Math.exp(-1 / (v.width * 0.63));
+      v.frontDecay = Math.exp(-1 / (this.sr * 0.0022));
+      v.env = v.front = 1;
+      this.liftVoiceCount++;
+      this.liftSerial++;
+      l.energy *= 0.79 + 0.09 * tail;
+      l.next = now + (gap < 0.6 ? 0.022 + 0.071 * gap : 0.11 + 0.27 * (gap - 0.6));
+      if (l.single) this.lift = null;
+      return;
+    }
+  };
+
+  Synth.prototype._liftPressure = function (bank) {
+    var sum = 0;
+    for (var i = 0; i < this.liftVoices.length; i++) {
+      var v = this.liftVoices[i];
+      if (!v.active || v.bank !== bank) continue;
+      var n = v.frame++, w = v.width;
+      if (n >= 5 * w) { v.active = false; this.liftVoiceCount--; continue; }
+      var pressure = n < w ? Math.sin(Math.PI * n / w) :
+        n < 3 * w ? -0.5 * Math.sin(Math.PI * (n - w) / (2 * w)) : 0;
+      var x = v.seed;
+      x ^= x << 13; x ^= x >>> 17; x ^= x << 5; v.seed = x;
+      var white = (x >>> 0) * INV32 * 2 - 1;
+      v.noise += 0.28 * (white - v.noise);
+      var crack = (white - 0.45 * v.noise) * (v.heavy ? 0.51 : 0.40) * Math.min(1, n / 9) * v.env;
+      v.env *= v.decay;
+      if (v.heavy) sum += v.gain * (pressure + crack);
+      else {
+        v.upper += 0.52 * (white - v.upper);
+        v.lower += 0.17 * (white - v.lower);
+        var front = (v.upper - v.lower) * Math.min(1, n / 6) * v.front;
+        v.front *= v.frontDecay;
+        sum += v.gain * (0.64 * pressure + 0.47 * crack + 2.5 * front);
+      }
+    }
+    return sum;
   };
 
   Synth.prototype._canBurst = function () {
@@ -378,6 +467,7 @@
     var p = this.profile;
     // hold: Tonweg gerade nicht hörbar (verbindet, weg, Lautstärkeknopf gedreht) -> weich aus, danach weich ein
     if (this.burst && (!this._canBurst() || !c[this.burst.key])) this.burst = null;
+    if ((this.lift || this.liftVoiceCount) && (!this._canBurst() || !c.overrunLevel)) this.cancelLift();
     var tgtGain = (c.enabled && !c.hold && !this.stale && !this.pending) ? 1 : 0;
     // Lautstärkekurve v^1,5 (vorher v²): 60 % klingen jetzt wie früher ~70 %; über 1 (Boost) geht es gedämpft (^0,75) in den Begrenzer.
     // Einen Pegel je Profil (gain) gibt es nicht mehr: Die Pegelkarte normiert jedes Profil, dazu levelDb.
@@ -551,6 +641,7 @@
         while (dist <= 0) {
           this.nz1 = nz1; this.seed = seed; this.bump = bump;
           this._fire(next);
+          if (this.lift) this._scheduleLift(next);
           seed = this.seed | 0; bump = this.bump;
           var nx = next + 1 < N ? next + 1 : 0;
           var gap = ang[nx] - ang[next]; if (gap <= 0) gap += 1;
@@ -575,6 +666,11 @@
 
       // Körperschall: die Zündimpulse selbst, stark tiefpassgefiltert (Motorlager, Karosserie)
       vib1 += (in0 + in1 - vib1) * kVib; vib2 += (vib1 - vib2) * kVib;
+      if (this.liftVoiceCount) {
+        var liftGain = this.cfg.overrunLevel * 0.5;
+        in0 += liftGain * this._liftPressure(0);
+        in1 += liftGain * this._liftPressure(1);
+      }
       // Krümmer (je Bank ein Rohr, invertierte Reflexion, Tiefpass in der Schleife)
       y = hdr0.read(dH0); hLp0 += (y - hLp0) * kH; hdr0.write(in0 - hdrFb * hLp0); in0 = y;
       y = hdr1.read(dH1); hLp1 += (y - hLp1) * kH; hdr1.write(in1 - hdrFb * hLp1); in1 = y;
