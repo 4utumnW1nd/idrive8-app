@@ -8,9 +8,16 @@ idrive8-app 是一个通过 MGU Store 分发的宝马 iDrive 车机应用合集�
 |---|---|---|
 | 模拟声浪（Sound Drive） | 根据车辆转速和负载实时生成发动机声浪，支持多种声浪、收油回火和升挡放炮。 | [模拟声浪 README](apps/iconix_sounds/README.md) |
 
-## 添加到 MGU Store
+## 安装与更新
 
-在 MGU Store 的「设置 → 添加来源」中输入 4utumnW1nd/idrive8-app，选择 **main** 分支。刷新后按对应应用的说明安装。
+车机上的 MGU Store 需支持从源码构建，并能在车机上提供 OAP SDK。
+
+1. 打开「设置 → 添加来源」，输入 4utumnW1nd/idrive8-app。
+2. 选择 **main** 分支，在「设置」中点「立即检查」刷新。
+3. 安装所需应用及其配套组件。模拟声浪 1.4.7 需要 Sound Drive Audio 1.4.5 或更新版本。
+4. 如果商店提示等待重启，请停车后在 MGU Store 中重启车机。
+
+如果已从其他来源安装过同一应用或服务，请先在「已安装」中核对版本和来源，再处理更新。
 
 ## 仓库结构
 
