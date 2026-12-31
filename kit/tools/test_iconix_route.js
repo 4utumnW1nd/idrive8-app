@@ -1144,6 +1144,26 @@ test('Tonweg: veraltete Verbindungsliste wirft eine neue Verbindung nicht weg; P
   assert.ok(r2.conn && !r2.audible());
 });
 
+test('Player preserves a split ALSA error delivered after exit', () => {
+  const cp = require('child_process'), spawn = cp.spawn;
+  const EventEmitter = require('events'), { PassThrough } = require('stream');
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    stdio: [null, null, null, new PassThrough()]
+  });
+  cp.spawn = () => child;
+  try {
+    const out = new E.Output(null, null, {device:'plug:smartx:Overlay_CF_24_MONO'});
+    assert(out.start());
+    child.stderr.write('alsa_play: open');
+    child.emit('exit', 1, null);
+    child.stderr.write(': -16 Device or resource busy\n');
+    child.emit('close', 1, null);
+    assert.strictEqual(out.child, null);
+    assert(out.error.includes('open: -16 Device or resource busy'));
+  } finally { cp.spawn = spawn; }
+});
+
 test('Dienst: nicht startbarer Player gilt nicht als laufend; Startsound übersteht den Player-Start', async () => {
   const o = new E.Output(() => {}, () => {}, { device: 'smartx:X' });
   const cp = require('child_process'), spawn = cp.spawn;

@@ -244,6 +244,7 @@ Output.prototype.start = function () {
   this.fmt = b.fmt;
   this.blocked = false;
   this.error = null;
+  this.lastErr = '';
   // gespielte Frames (Ausgaberate) laut Player; null = Player meldet nichts -> Takt nach Uhr
   this.played = 0;
   this.startedAt = startedAt; this.gotPos = false;
@@ -259,9 +260,16 @@ Output.prototype.start = function () {
     }
   });
   child.stderr.setEncoding('utf8');
+  let stderrRest = '';
   child.stderr.on('data', function (d) {
-    const line = String(d).trim().split('\n').pop();
-    if (!line) return;
+    if (self.child !== child) return;
+    const lines = (stderrRest + d).split('\n');
+    stderrRest = lines.pop().slice(0, 1024);
+    lines.forEach(noteStderr);
+  });
+  function noteStderr(raw) {
+    const line = raw.trim();
+    if (!line || self.child !== child) return;
     // Aussetzer zählen statt als Fehler werten
     if (/underrun|xrun/i.test(line)) {
       self.underruns++;
@@ -272,21 +280,26 @@ Output.prototype.start = function () {
     const mb = /Puffer (\d+) ms/.exec(line);
     if (mb) { if (self.child === child) self._open(); const mp = /Periode (\d+) ms/.exec(line); self.perMs = mp ? Number(mp[1]) : null; self.bufMs = Number(mb[1]); const mr = /Echtzeit (.*)$/.exec(line); self.rt = mr ? mr[1] : null; log(b.name + ': ' + line); return; }
     self.lastErr = line.slice(0, 120); log(b.name + ': ' + line);
-  });
+  }
   this.ctl = child.stdio[3]; this.ctlDb = 0;
   this.ctl.on('error', function () { /* egal */ });
   child.stdin.on('error', function () { /* EPIPE -> exit folgt */ });
   child.stdin.on('drain', function () { self.blocked = false; });
   // ließ sich das Programm gar nicht starten, kommt nur 'error' und kein 'exit' – sonst gälte es für immer als laufend
   child.on('error', function (e) { self.lastErr = e.message; if (!child.pid) gone('-', e.code || e.message); });
-  child.on('exit', gone);
+  // The process can exit before its final ALSA error reaches stderr.
+  child.on('close', function (code, sig) {
+    noteStderr(stderrRest);
+    gone(code, sig);
+  });
   function gone(code, sig) {
     log(b.name + ' beendet, code ' + code + ' signal ' + sig);
     if (self.child === child) {
       self.child = null;
       self.backend = null;
-      if (!self.stopping && clock.now() - startedAt < 3000) {
+      if (!self.stopping && (!self.opened || clock.now() - startedAt < 3000)) {
         self.error = b.name + ' fehlgeschlagen' + (self.lastErr ? ': ' + self.lastErr : '');
+        self.lastFailure = self.error;
       }
       self.stopping = false;
       self.onState();
@@ -299,6 +312,7 @@ Output.prototype.start = function () {
 /** Kanal ist offen: merken, wie lange es gedauert hat. */
 Output.prototype._open = function () {
   if (this.opened) return;
+  this.lastFailure = null;
   this.opened = true; this.openedAt = clock.now(); this.openMs = this.openedAt - this.startedAt;
   if (this.openMs > 3000) this.log(this.backend + ': Kanal öffnete erst nach ' + this.openMs + ' ms');
   this.onState();
@@ -456,6 +470,7 @@ Engine.prototype.status = function () {
   const effectAge = recent && this.meterEffect ? now - this.meterEffectAt : Infinity;
   return {
     ok: !out.error,
+    lastFailure: out.lastFailure || null,
     outputPeakDb: recent && this.meterPeak > 0 ?
       Math.max(-60, Math.round(20 * Math.log10(this.meterPeak))) : null,
     outputEffect: effectAge < 1000 ? {

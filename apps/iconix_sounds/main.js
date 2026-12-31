@@ -332,9 +332,15 @@ mgu.run({
     // Audio-Diagnose (an/aus): Übersicht in klaren Worten, auf Wunsch die technischen Zeilen (Audiomanager und Dienst, kommen
     // asynchron; sie stehen auch im QR-Log)
     let menu = false, diag = null, routeLines = [];
-    const diagText = () => wrapLines(['Start: ' + c.marks.map(x => x.text + ' ' + x.up + ' s').join(' · ') + ' (nach dem Hochfahren)'].concat(routeLines.length ? routeLines : ['(Audiomanager wird abgefragt …)'],
-      c.link.daemonDiag || ['(Dienst wird abgefragt …)']), c.ui().wide ? 100 : 64);
-    const refreshDiag = d => { if (diag === d) d.lines = diagText(); };
+    const diagText = () => {
+      const ds = c.link.connected && c.link.daemonStatus;
+      const failure = ds && (ds.error || ds.lastFailure);
+      const lines = failure ? ['Audio: ' + failure] : [];
+      return wrapLines(lines.concat(c.link.daemonDiag || ['(Dienst wird abgefragt …)'],
+        routeLines.length ? routeLines : ['(Audiomanager wird abgefragt …)'],
+        'Start: ' + c.marks.map(x => x.text + ' ' + x.up + ' s').join(' · ') + ' (nach dem Hochfahren)'), c.ui().wide ? 100 : 64);
+    };
+    const refreshDiag = d => { if (d && diag === d) d.lines = diagText(); };
     const openDiag = () => {
       menu = false;
       const d = diag = { model: c.diag(), at: Clock.now(), details: false, lines: [], page: 0 };
@@ -353,7 +359,7 @@ mgu.run({
       else if (h.act === 'intensity' || h.act === 'overrunLevel' || h.act === 'shiftLevel') set(h.act, h.arg);
       else if (h.act === 'vol') changeVolume(h.arg);
       else if (h.act === 'mute') set('enabled', !bool(get('enabled')));
-      else if (h.act === 'diagMode' && diag) { diag.details = !diag.details; diag.page = 0; }
+      else if (h.act === 'diagMode' && diag) { diag.details = !diag.details; diag.page = 0; refreshDiag(diag); }
       else if (h.act === 'diagNext' && diag) diag.page++;
       else if (h.act === 'diagClose') diag = null;
     };
