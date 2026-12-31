@@ -36,6 +36,12 @@ const pull=[[3000,260],[3100,260],[3200,260],[3300,260]];
 const lift=pull.concat([[3280,-20],[3240,-20],[3200,-20],[3170,-20],[3140,-20],[3100,-20],[3050,-20]]);
 const shift=pull.concat([[3100,-20],[2650,0],[2500,220],[2550,230],[2600,250]]);
 assert.deepStrictEqual(drive(lift),['overrun']);
+const quickLiftThenShift = lift.slice(0, 9).concat([[3000,70,50,65,4]]);
+quickLiftThenShift[0] = [3000,260,50,65,3];
+assert.deepStrictEqual(drive(quickLiftThenShift),['overrun','shift']);
+const steepLift = [[3200,260,50,65,3],[3400,260],[3500,260],[3600,260],
+  [3500,-20],[3380,-20],[3260,-20],[3110,-20],[2980,-20]];
+assert.deepStrictEqual(drive(steepLift),['overrun']);
 const lightPull = [[2050,75],[2070,75],[2100,75],[2130,75]];
 assert.deepStrictEqual(drive(lightPull.concat([[2070,0],[1840,10],[1850,48]])), ['shift']);
 assert.deepStrictEqual(drive(lightPull.concat([[2120,4],[2100,6],[2080,4],[2060,6],[2040,4]])), ['overrun']);
@@ -110,7 +116,18 @@ for(const sr of [24000,48000]) for(const effect of ['shift','downshift']) {
   for(const cfg of [{enabled:false},{hold:true},{volume:0},{duck:true}])
     assert.deepStrictEqual(render(effect,3,cfg,sr),render(effect,0,cfg,sr));
 }
-const {sweepAt} = require('../../tools/iconix-audiod/engine');
+const {Engine,sweepAt} = require('../../tools/iconix-audiod/engine');
+const engine = new Engine({log() {}});
+engine.wake = () => {};
+engine.configure({overrunLevel:2, overrunTone:'heavy', overrunPattern:'single'});
+engine.params({effect:'overrun', effectSource:'torque', gear:3, liftLoad:0.72,
+  rpm:4100, speed:65, load:0, overrun:true});
+assert.deepStrictEqual(engine.status().driveEffects[0], {type:'overrun', source:'torque',
+  gear:3, rpm:4100, load:0.72, accepted:true, pulses:0, level:2, tone:'heavy', pattern:'single'});
+engine.synth.configure({overrunLevel:0});
+engine.params({effect:'downshift', effectSource:'gear', gear:2, rpm:4400, speed:65, load:0});
+assert.strictEqual(engine.status().driveEffects[0].accepted,false);
+assert.strictEqual(engine.status().driveEffects[1].type,'overrun');
 let previous = 0;
 const previewEvents = [];
 for (let ms = 0; ms < 9000; ms += 17) {
@@ -155,7 +172,7 @@ function liftSequence(tone, pattern, level, load, reapply) {
   for (let i=0;i<120;i++) {
     if (i === 15 && reapply) {
       before = s.liftSerial;
-      s.setParams({rpm:4100, load:0.6, speed:65});
+      s.setParams({rpm:4100, load:0.04, overrun:false, liftResume:true, speed:65});
     }
     const count = s.liftSerial;
     assert(s.render(buf, 240) <= 0.981);

@@ -28,7 +28,7 @@ const CarRoute = require('./car_route');
 const Diagnose = require('./diagnose');
 const Clock = require('./clock');
 
-const VERSION = '1.4.6'; // Audio service protocol and minimum daemon version
+const VERSION = '1.4.7'; // Audio service protocol and minimum daemon version
 // eigener Reiter "Sound" neben "Settings" im Kopf des Kits (führt aus den Einstellungen zurück)
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
 // Audiomanager-Verbindung: Sie braucht im Auto ~6 s, bis sie hörbar ist (CS_CONNECTED). Darum wird sie schon beim
@@ -337,6 +337,13 @@ mgu.run({
       const ds = c.link.connected && c.link.daemonStatus;
       const failure = ds && (ds.error || ds.lastFailure);
       const lines = failure ? ['Audio: ' + failure] : [];
+      for (const fx of ds && ds.driveEffects || []) {
+        lines.push('Drive FX: ' + fx.type + ' / ' + (fx.source || '--') + ' / D' + (fx.gear || '--') +
+          ' / ' + Math.round(fx.rpm) + ' rpm / load ' + Math.round(fx.load * 100) + '%');
+        const preset = fx.type === 'overrun' ? fx.tone + ' / ' + fx.pattern + ' / ' : '';
+        lines.push('FX: ' + preset + 'level ' + fx.level + ' / ' +
+          (fx.accepted ? fx.pulses + ' pulses' : 'not triggered'));
+      }
       return wrapLines(lines.concat(c.link.daemonDiag || ['(Dienst wird abgefragt …)'],
         routeLines.length ? routeLines : ['(Audiomanager wird abgefragt …)'],
         'Start: ' + c.marks.map(x => x.text + ' ' + x.up + ' s').join(' · ') + ' (nach dem Hochfahren)'), c.ui().wide ? 100 : 64);

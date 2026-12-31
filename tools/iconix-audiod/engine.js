@@ -450,7 +450,21 @@ Engine.prototype.setDevice = function (d) {
 
 Engine.prototype.params = function (p) {
   this.lastParams = clock.now();
-  if (this.lastParams >= this.testUntil && !this.steady) this.synth.setParams(p);
+  if (this.lastParams >= this.testUntil && !this.steady) {
+    const s = this.synth, oldLift = s.lift, oldBurst = s.burst;
+    s.setParams(p);
+    if (p.effect === 'overrun' || p.effect === 'shift' || p.effect === 'downshift') {
+      const accepted = p.effect === 'overrun' ? !!s.lift && s.lift !== oldLift : !!s.burst && s.burst !== oldBurst;
+      this.lastDriveEffect = { type:p.effect, source:p.effectSource, gear:p.gear, rpm:s.target.rpm,
+        load:p.effect === 'overrun' && Number.isFinite(p.liftLoad) ? Math.min(1, Math.max(0, p.liftLoad)) : s.target.load,
+        accepted, pulses:0, level:p.effect === 'shift' ? s.cfg.shiftLevel : s.cfg.overrunLevel,
+        tone:s.cfg.overrunTone, pattern:s.cfg.overrunPattern };
+      if (!this.driveEffects) this.driveEffects = [];
+      this.driveEffects.unshift(this.lastDriveEffect);
+      if (this.driveEffects.length > 4) this.driveEffects.pop();
+      this.lastDriveBurst = accepted && p.effect !== 'overrun' ? s.burst : null;
+    }
+  }
   this.wake();
 };
 Engine.prototype.test = function () {
@@ -472,6 +486,7 @@ Engine.prototype.status = function () {
   return {
     ok: !out.error,
     lastFailure: out.lastFailure || null,
+    driveEffects: this.driveEffects || [],
     outputPeakDb: recent && this.meterPeak > 0 ?
       Math.max(-60, Math.round(20 * Math.log10(this.meterPeak))) : null,
     outputEffect: effectAge < 1000 ? {
@@ -631,6 +646,11 @@ Engine.prototype._tick = function () {
     n -= n % step;
     const burst = this.synth.burst, liftSerial = this.synth.liftSerial;
     const peak = this.synth.render(this.f32, n / step) * gain;
+    const driveEffect = !testing && this.lastDriveEffect;
+    if (driveEffect && driveEffect.accepted && out.opened !== false) {
+      if (driveEffect.type === 'overrun') driveEffect.pulses += this.synth.liftSerial - liftSerial;
+      else if (burst && burst === this.lastDriveBurst && burst.frame > 0) driveEffect.pulses = 1;
+    }
     if (out.opened !== false) {
       const sameOutput = this.meterOut === out && now - this.meterAt < 500;
       this.meterPeak = sameOutput ? Math.max(peak, this.meterPeak * Math.exp((this.meterAt - now) / 240)) : peak;

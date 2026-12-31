@@ -319,7 +319,8 @@
     this.target.load = clamp(finite(+p.load, this.target.load), 0, 1);
     this.target.speed = clamp(finite(+p.speed, this.target.speed), 0, 400);
     this.target.overrun = !!p.overrun;
-    if (!this.target.overrun && this.target.load > 0.12) this.lift = null;
+    var resumed = typeof p.liftResume === 'boolean' ? p.liftResume : !this.target.overrun && this.target.load > 0.12;
+    if (resumed) this.lift = null;
     if (p.effect === 'overrun') {
       if (this.cfg.overrunLevel && this._canBurst()) {
         var energy = clamp((finite(p.liftLoad, this.load) - 0.16) * 1.7, 0, 1.25);

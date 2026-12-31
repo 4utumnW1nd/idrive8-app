@@ -28,7 +28,7 @@ const cp = require('child_process');
 const path = require('path');
 const E = require('./engine');
 
-const VERSION = '1.4.6';
+const VERSION = '1.4.7';
 const SOCKETS = process.env.ICONIX_AUDIOD_SOCKET
   ? [process.env.ICONIX_AUDIOD_SOCKET]
   : ['/run/iconix-audiod/audiod.sock', '/tmp/iconix-audiod.sock'];
@@ -68,6 +68,7 @@ function runDaemon() {
       const st = status();
       delete st.outputPeakDb;
       delete st.outputEffect;
+      delete st.driveEffects;
       const cmp = JSON.stringify(Object.assign({}, st, { at: 0 })), now = E.clock.now();
       if (cmp === lastFile && now - lastFileAt < 5000) return;
       lastFile = cmp; lastFileAt = now;

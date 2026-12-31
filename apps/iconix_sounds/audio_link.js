@@ -113,10 +113,12 @@ class AudioLink extends EventEmitter {
     if (!p || (now - p.at > STALE_MS && !(p.rpm < 100 && now - p.at < OFF_KEEP_MS))) return;
     const rpm = Math.round(p.rpm), load = Math.round(p.load * 1000) / 1000, speed = Math.round(p.speed * 10) / 10;
     // gerundet senden und Unverändertes nur als Keepalive alle 500 ms
-    const key = rpm + '|' + load + '|' + speed + '|' + (p.overrun ? 1 : 0);
+    const key = rpm + '|' + load + '|' + speed + '|' + (p.overrun ? 1 : 0) + '|' + (p.liftResume ? 1 : 0);
     if (!effect && key === this.lastKey && now - this.lastSend < 500) return;
     this.lastKey = key; this.lastSend = now;
-    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun, effect: effect, liftLoad: effect === 'overrun' ? p.liftLoad : undefined });
+    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun,
+      liftResume: p.liftResume, effect: effect, liftLoad: effect === 'overrun' ? p.liftLoad : undefined,
+      effectSource: effect ? (p.effectFromGear ? 'gear' : p.src) : undefined, gear: effect ? p.gear : undefined });
   }
 
   /** Noch im Aufbau (App gerade gestartet)? */

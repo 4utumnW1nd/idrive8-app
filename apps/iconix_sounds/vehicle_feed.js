@@ -233,16 +233,17 @@ class VehicleFeed extends EventEmitter {
     this.gearChange = null;
     this.effectAt = now;
     if (!prev || now - prev > 300 || speed < 10 || now - this.v.speedAt > 3000 ||
-        rpm < idle + 400 || now < this.effectCooldown) {
+        rpm < idle + 400) {
       this.pull = null;
       return;
     }
     if (change && now - change.at <= 300) {
       this.pull = null;
       this.effectCooldown = now + 400;
+      this.effectFromGear = true;
       return change.up ? 'shift' : 'downshift';
     }
-    if (this.gear <= 0) {
+    if (this.gear <= 0 || now < this.effectCooldown) {
       this.pull = null;
       return;
     }
@@ -265,7 +266,8 @@ class VehicleFeed extends EventEmitter {
     let event;
     if (this.gear === undefined && drop >= Math.max(260, p.rpm * 0.09) && drop < p.rpm * 0.48 &&
         drop >= (now - p.at) * 1.05 && load >= (inferred ? 0.18 : 0.10) && !coast) event = 'shift';
-    else if (p.lift && now - p.lift >= 200 && drop >= -30 && drop < Math.max(260, p.rpm * 0.13)) event = 'overrun';
+    else if (p.lift && now - p.lift >= 200 && drop >= -30 &&
+        drop < Math.max(260, p.rpm * (this.gear > 0 ? 0.24 : 0.13))) event = 'overrun';
     if (event) {
       if (event === 'overrun') this.liftLoad = p.load;
       this.pull = null;
@@ -310,7 +312,10 @@ class VehicleFeed extends EventEmitter {
     // Some torque feeds report near-zero instead of negative torque on lift.
     const coasting = useRecent ? recent < -220 :
       overrun || (!inferred && load <= 0.025 && recent <= 100);
+    // Use driver demand, before blip compensation and smoothing, to end a lift.
+    const liftResume = inferred ? recent > 300 : !overrun && load > 0.08;
     this.liftLoad = undefined;
+    this.effectFromGear = false;
     const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
       coasting, cfg.carIdle, inferred);
     // Runterschalten: Das Getriebe gibt Zwischengas, die Drehzahl springt hoch, das Moment bleibt aber klein oder
@@ -333,6 +338,7 @@ class VehicleFeed extends EventEmitter {
       load: this.load,
       speed: this.speed(),
       overrun: overrun, effect: effect, liftLoad: this.liftLoad,
+      liftResume: liftResume, effectFromGear: this.effectFromGear,
       src: src, gear: this.gear,
       at: now
     });
