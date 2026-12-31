@@ -337,9 +337,12 @@ mgu.run({
       const ds = c.link.connected && c.link.daemonStatus;
       const failure = ds && (ds.error || ds.lastFailure);
       const lines = failure ? ['Audio: ' + failure] : [];
+      // These records are populated only by the live vehicle path, not by the test sweep.
       for (const fx of ds && ds.driveEffects || []) {
         lines.push('Drive FX: ' + fx.type + ' / ' + (fx.source || '--') + ' / D' + (fx.gear || '--') +
           ' / ' + Math.round(fx.rpm) + ' rpm / load ' + Math.round(fx.load * 100) + '%');
+        if (Number.isFinite(fx.shiftRpm) && Number.isFinite(fx.shiftDrop))
+          lines.push('Shift RPM: ' + fx.shiftRpm + ' / drop ' + fx.shiftDrop + ' rpm');
         const preset = fx.type === 'overrun' ? fx.tone + ' / ' + fx.pattern + ' / ' : '';
         lines.push('FX: ' + preset + 'level ' + fx.level + ' / ' +
           (fx.accepted ? fx.pulses + ' pulses' : 'not triggered'));

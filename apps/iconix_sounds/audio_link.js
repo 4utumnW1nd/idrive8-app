@@ -5,7 +5,7 @@
  * darf die Tonkanäle des Autos nicht öffnen.
  *
  * Protokoll: eine JSON-Nachricht pro Zeile.
- *   App -> Dienst: hello, config {cfg}, params {rpm, load, speed, overrun, effect}, test, diag
+ *   App -> Dienst: hello, config {cfg}, params {rpm, measuredRpm, load, speed, overrun, effect}, test, diag
  *   Dienst -> App: status {error, backend, playing, underruns, ...}, diag {lines}
  * Zusätzlich schreibt der Dienst /tmp/iconix-audiod.json – daran erkennt die App, ob er überhaupt läuft.
  */
@@ -112,12 +112,16 @@ class AudioLink extends EventEmitter {
     const p = this.latest, now = Clock.now();
     if (!p || (now - p.at > STALE_MS && !(p.rpm < 100 && now - p.at < OFF_KEEP_MS))) return;
     const rpm = Math.round(p.rpm), load = Math.round(p.load * 1000) / 1000, speed = Math.round(p.speed * 10) / 10;
+    // Audio RPM can be predicted ahead. Preserve the measured RPM for effect gain.
+    const measuredRpm = Number.isFinite(p.measuredRpm) ? Math.round(p.measuredRpm) : rpm;
     // gerundet senden und Unverändertes nur als Keepalive alle 500 ms
-    const key = rpm + '|' + load + '|' + speed + '|' + (p.overrun ? 1 : 0) + '|' + (p.liftResume ? 1 : 0);
+    const key = [rpm, measuredRpm, load, speed, !!p.overrun, !!p.liftResume].join('|');
     if (!effect && key === this.lastKey && now - this.lastSend < 500) return;
     this.lastKey = key; this.lastSend = now;
-    this.send({ op: 'params', rpm: rpm, load: load, speed: speed, overrun: p.overrun,
+    // Pre-shift RPM/drop describe this event only and must never be replayed by a keepalive.
+    this.send({ op: 'params', rpm: rpm, measuredRpm: measuredRpm, load: load, speed: speed, overrun: p.overrun,
       liftResume: p.liftResume, effect: effect, liftLoad: effect === 'overrun' ? p.liftLoad : undefined,
+      shiftRpm: effect === 'shift' ? p.shiftRpm : undefined, shiftDrop: effect === 'shift' ? p.shiftDrop : undefined,
       effectSource: effect ? (p.effectFromGear ? 'gear' : p.src) : undefined, gear: effect ? p.gear : undefined });
   }
 

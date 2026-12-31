@@ -76,6 +76,12 @@
   function softLimit(s) { var a = s < 0 ? -s : s, y = 0.85 + 0.13 * Math.tanh((a - 0.85) / 0.13); return s < 0 ? -y : y; }
   function val(v, d) { return v == null ? d : v; }
   function smooth(x) { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); }
+  // Effects reach the existing level at the top of the curve. Lower RPM and
+  // smaller RPM changes only attenuate that level, keeping the limiter margin.
+  function effectRpmGain(rpm) { return 0.30 + 0.70 * smooth((rpm - 1500) / 2700); }
+  function upshiftGain(rpmBefore, drop) {
+    return effectRpmGain(rpmBefore) * (0.25 + 0.75 * smooth((drop - 120) / 1100));
+  }
 
   // ---------------------------------------------------------------------------
   // Bausteine
@@ -317,10 +323,12 @@
       this.rpmRate = rate; this.rpmAt = this.now; this.target.rpm = nr;
     }
     this.target.load = clamp(finite(+p.load, this.target.load), 0, 1);
+    this.effectRpm = clamp(finite(p.measuredRpm, nr), 0, 12000);
     this.target.speed = clamp(finite(+p.speed, this.target.speed), 0, 400);
     this.target.overrun = !!p.overrun;
     var resumed = typeof p.liftResume === 'boolean' ? p.liftResume : !this.target.overrun && this.target.load > 0.12;
     if (resumed) this.lift = null;
+    // A lift can spawn several pulses. Real gearbox events are single bursts.
     if (p.effect === 'overrun') {
       if (this.cfg.overrunLevel && this._canBurst()) {
         var energy = clamp((finite(p.liftLoad, this.load) - 0.16) * 1.7, 0, 1.25);
@@ -335,11 +343,13 @@
       if (this.cfg[key] && this._canBurst()) {
         var up = p.effect === 'shift';
         var center = up ? 820 : 1220;
+        var gain = up ? upshiftGain(finite(p.shiftRpm, this.effectRpm), finite(p.shiftDrop, 400)) :
+          effectRpmGain(this.effectRpm);
         this.burst = { key:key, shift:up, frame:0, seed:up ? 922033 : 552867,
           center:center, filter:new Biquad().set('bp', center, 0.75, this.sr),
           duration:up ? 0.102 : 0.13, hz:up ? 117 : 192, glide:up ? 390 : 520,
           bodyTime:up ? 0.027 : 0.034, snapTime:up ? 0.011 : 0.025,
-          mix:up ? 0.27 : 0.56, gain:up ? 0.84 : 0.78 };
+          mix:up ? 0.27 : 0.56, gain:gain * (up ? 0.84 : 0.78) };
       }
     }
   };
@@ -353,14 +363,16 @@
 
   Synth.prototype._scheduleLift = function (cyl) {
     var l = this.lift, now = this.now;
-    if (now > l.until || this.target.rpm < Math.max(1300, this.cfg.carIdle + 400)) {
+    if (now > l.until || this.effectRpm < Math.max(1300, this.cfg.carIdle + 400)) {
       this.lift = null;
       return;
     }
     if (now < l.next) return;
-    var energy = l.energy * Math.exp(-(now - l.at) / 0.51) *
-      clamp((this.target.rpm - 1450) / 2750, 0.1, 1);
-    if (energy < 0.085 || this._liftRandom() > Math.min(0.68, energy * 0.79)) return;
+    // Recent load and decay control whether a pulse occurs. RPM also controls
+    // its gain at emission, so later pulses taper as the engine slows down.
+    var energy = l.energy * Math.exp(-(now - l.at) / 0.51);
+    var opportunity = energy * clamp((this.effectRpm - 1450) / 2750, 0.1, 1);
+    if (opportunity < 0.085 || this._liftRandom() > Math.min(0.68, opportunity * 0.79)) return;
     for (var i = 0; i < this.liftVoices.length; i++) {
       var v = this.liftVoices[i];
       if (v.active) continue;
@@ -370,7 +382,7 @@
       v.frame = 0;
       v.width = Math.round(this.sr * (l.heavy ? 0.002 + 0.0025 * tail : 0.0018 + 0.002 * tail));
       v.heavy = l.heavy;
-      v.gain = (0.4 + 0.74 * gain) * Math.sqrt(energy) * (l.heavy ? 0.68 : 0.56) *
+      v.gain = (0.4 + 0.74 * gain) * Math.sqrt(energy) * effectRpmGain(this.effectRpm) * (l.heavy ? 0.68 : 0.56) *
         (l.single ? 1.35 : 1);
       v.seed = this.liftSeed ^ 0x19a23f;
       v.noise = v.upper = v.lower = 0;
@@ -668,6 +680,8 @@
       // Körperschall: die Zündimpulse selbst, stark tiefpassgefiltert (Motorlager, Karosserie)
       vib1 += (in0 + in1 - vib1) * kVib; vib2 += (vib1 - vib2) * kVib;
       if (this.liftVoiceCount) {
+        // Lift pulses use the same bank delays, muffler and limiter as the
+        // combustion pulses. The chosen strength scales their excitation.
         var liftGain = this.cfg.overrunLevel * 0.5;
         in0 += liftGain * this._liftPressure(0);
         in1 += liftGain * this._liftPressure(1);

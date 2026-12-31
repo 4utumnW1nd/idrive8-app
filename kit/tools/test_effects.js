@@ -23,9 +23,10 @@ function drive(sequence, speed=65, loadSource="auto") {
   try {
     const feed=new Feed(null,console,()=>({loadSource,carIdle:800,maxTorque:400}));
     feed.on('sample',p=>{ if(p.effect) events.push(p.effect); });
-    for(const [rpm,torque,dt=50,v=speed,gear] of sequence) {
+    for(const [rpm,torque,dt=50,v=speed,gear,pedal] of sequence) {
       now+=dt;
       Object.assign(feed.v,{rpm,torque,torqueAt:now,speed:v,speedAt:now});
+      if (pedal !== undefined) Object.assign(feed.v,{pedal,pedalAt:now});
       if (gear !== undefined) feed._gear(gear);
       feed._sample();
     }
@@ -36,7 +37,7 @@ const pull=[[3000,260],[3100,260],[3200,260],[3300,260]];
 const lift=pull.concat([[3280,-20],[3240,-20],[3200,-20],[3170,-20],[3140,-20],[3100,-20],[3050,-20]]);
 const shift=pull.concat([[3100,-20],[2650,0],[2500,220],[2550,230],[2600,250]]);
 assert.deepStrictEqual(drive(lift),['overrun']);
-const quickLiftThenShift = lift.slice(0, 9).concat([[3000,70,50,65,4]]);
+const quickLiftThenShift = lift.slice(0, 9).concat([[3000,70,50,65,4],[2960,75],[2940,85]]);
 quickLiftThenShift[0] = [3000,260,50,65,3];
 assert.deepStrictEqual(drive(quickLiftThenShift),['overrun','shift']);
 const steepLift = [[3200,260,50,65,3],[3400,260],[3500,260],[3600,260],
@@ -47,8 +48,18 @@ assert.deepStrictEqual(drive(lightPull.concat([[2070,0],[1840,10],[1850,48]])), 
 assert.deepStrictEqual(drive(lightPull.concat([[2120,4],[2100,6],[2080,4],[2060,6],[2040,4]])), ['overrun']);
 assert.deepStrictEqual(drive(shift),['shift']);
 assert.deepStrictEqual(drive(shift,0),[]);
-assert.deepStrictEqual(drive([[2050,55,50,65,3],[2020,45,50,65,4],[1950,55,50,65,4]]), ['shift']);
-assert.deepStrictEqual(drive([[1700,8,50,65,5],[2300,5,50,65,3],[2340,5,50,65,3]]), ['downshift']);
+assert.deepStrictEqual(drive([[2500,55,50,65,3],[2460,45,50,65,4],[2330,55],[2210,55]]), ['shift']);
+assert.deepStrictEqual(drive([[2300,0,50,65,3],[2300,0,50,65,4],[2300,0],[2300,0],[2300,0,220]]), []);
+const coastDownshift = [[2300,-10,50,65,5,0],[2410,-4,50,65,4,0],[2680,26,50,65,4,0],
+  [2790,20,50,65,4,0],[2750,-10,50,65,4,0]];
+assert.deepStrictEqual(drive(coastDownshift), ['downshift']);
+assert.deepStrictEqual(drive(coastDownshift.map(([rpm,...rest])=>[rpm-700,...rest])), []);
+// Kickdown can be visible in the pedal sample before or after the gear event.
+for (const pedalIndex of [0,1,2,3]) {
+  const kickdown = coastDownshift.map((sample,i)=>i===pedalIndex ? sample.slice(0,5).concat(75) : sample);
+  assert.deepStrictEqual(drive(kickdown), []);
+}
+assert.deepStrictEqual(drive(coastDownshift.map(sample=>sample.slice(0,5)),65,'rpm'), []);
 assert.deepStrictEqual(drive([[1800,0,50,65,0],[2150,45,50,65,1]]), []);
 assert.deepStrictEqual(drive([[2050,55,50,65,3],[2020,45,50,0,4]]), []);
 const ramp = [[2700,0],[2800,0],[2900,0]].concat(pull);
@@ -65,6 +76,7 @@ const handlers = {};
 gearbox._watch = (iface, callbacks) => Object.assign(handlers, callbacks);
 gearbox.start();
 try {
+  gearbox.rpmHist.push([Clock.now(),3000]);
   handlers.DataPowerTrain2({statusGearSelectionDrive: 7});
   assert.strictEqual(gearbox.gear, 3);
   handlers.statusGearboxDrive({statusActualGearDrive:'G4'});
@@ -83,10 +95,14 @@ const link = new Link(console), packets = [];
 link.send = packet => packets.push(packet);
 const sample = {rpm:2600,load:0.6,speed:70,at:Clock.now()};
 link.params(sample);
-link.params(Object.assign({effect:'shift'},sample));
+link.params(Object.assign({effect:'shift', shiftRpm:3800, shiftDrop:620, measuredRpm:2530},sample));
 link.lastSend -= 501;
 link._tick();
 assert.deepStrictEqual(packets.map(p=>p.effect),[undefined,'shift',undefined]);
+assert.strictEqual(packets[1].shiftRpm,3800);
+assert.strictEqual(packets[1].shiftDrop,620);
+assert.strictEqual(packets[1].measuredRpm,2530);
+assert.strictEqual(packets[2].shiftRpm,undefined);
 link.params(Object.assign({}, sample, {effect:'overrun',overrun:true,liftLoad:0.72}));
 link.lastSend -= 501;
 link._tick();
@@ -136,7 +152,7 @@ for (let ms = 0; ms < 9000; ms += 17) {
   if (sample.effect) previewEvents.push(sample.effect);
   previous = elapsed;
 }
-assert.deepStrictEqual(previewEvents, ['shift', 'overrun']);
+assert.deepStrictEqual(previewEvents, ['shift', 'overrun', 'shift', 'overrun']);
 
 function attackContrast(profile, level) {
   const s = new Synth(24000), buf = new Float32Array(480);
@@ -201,6 +217,22 @@ upshift.configure({shiftLevel:2});
 upshift.setParams({rpm:3500, speed:65, effect:'shift'});
 assert.strictEqual(upshift.burst.duration,0.102);
 assert.strictEqual(upshift.burst.center,820);
+const shiftGainAt = (shiftRpm, shiftDrop) => {
+  upshift.setParams({rpm:shiftRpm-shiftDrop, speed:65, effect:'shift', shiftRpm, shiftDrop});
+  return upshift.burst.gain;
+};
+assert(shiftGainAt(4400,650) > shiftGainAt(2800,650));
+assert(shiftGainAt(4400,1000) > shiftGainAt(4400,350));
+const liftGainAt = rpm => {
+  const s = new Synth(24000);
+  s.configure({overrunLevel:2, overrunPattern:'single'});
+  s.setParams({rpm, speed:65, effect:'overrun', liftLoad:0.9});
+  s.lift.next = 0;
+  s._liftRandom = () => 0.1;
+  s._scheduleLift(0);
+  return s.liftVoices[0].gain;
+};
+assert(liftGainAt(4500) > liftGainAt(2600));
 const liftWithoutMetadata = new Synth(24000);
 liftWithoutMetadata.configure({overrunLevel:2});
 liftWithoutMetadata.setParams({rpm:3500, speed:65, effect:'overrun'});

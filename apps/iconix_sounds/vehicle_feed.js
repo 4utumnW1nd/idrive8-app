@@ -25,6 +25,12 @@ const IF = {
 const FRESH_MS = 1500;
 // Das Tempo kommt nur bei Änderung: länger gültig, sonst stünde bei gleichmäßiger Fahrt 0 km/h da
 const SPEED_FRESH_MS = 8000;
+// Gear and RPM arrive in different callbacks. Retain the candidate long enough
+// to see the RPM response, while using a short history to find the pre-shift RPM.
+const SHIFT_WINDOW_MS = 300, SHIFT_LOOKBACK_MS = 180, UPSHIFT_SETTLE_MS = 80;
+// Conservative starting points for the car test, expressed in measured RPM.
+const UPSHIFT_MIN_DROP = 120, DOWNSHIFT_MIN_RISE = 200;
+const DOWNSHIFT_MIN_BEFORE = 2100, DOWNSHIFT_MIN_AFTER = 2500, CLOSED_THROTTLE_MS = 150;
 // Beim Autostart (Head Unit fährt noch hoch) kann ein Fahrzeugdienst fehlen. Das Kit versucht ein Abo nur einmal – darum
 // hier wiederholen, sonst bliebe es still, bis die App neu startet. Abstände in ms, der letzte gilt danach weiter.
 const RETRY_MS = [3000, 5000, 10000, 20000, 60000];
@@ -131,9 +137,9 @@ class VehicleFeed extends EventEmitter {
     });
     this.startAt = Clock.now();
     this._watchSilent(0);
-    // Gaspedal nur bei Bedarf abonnieren (siehe _pedalNeeded): jedes Abo kostet beim Hochfahren des Head Units Zeit,
-    // und mit Motormoment (FES) wird das Pedal nicht gebraucht
-    if (this.getCfg().loadSource === 'pedal') this._watchPedal();
+    // Pedal position distinguishes a kickdown from a closed-throttle rev match,
+    // even when torque remains the preferred source for the engine sound.
+    this._watchPedal();
   }
 
   _watchPedal() {
@@ -148,6 +154,8 @@ class VehicleFeed extends EventEmitter {
         const pct = raw * 0.025;
         if (pct < -2 || pct > 102) return;
         this.v.pedal = clamp(pct, 0, 100); this.v.pedalAt = Clock.now();
+        // Keep short presses even when they fall between two RPM callbacks.
+        if (this.v.pedal > 3) this.demandAt = this.v.pedalAt;
       }
     });
   }
@@ -223,25 +231,54 @@ class VehicleFeed extends EventEmitter {
     const previous = this.gear;
     this.gear = gear;
     if (gear <= 0 || !(previous > 0)) this.gearChange = null;
-    else if (gear !== previous) this.gearChange = { at: Clock.now(), up: gear > previous };
+    else if (gear !== previous) {
+      const at = Clock.now(), up = gear > previous;
+      const recent = this.rpmHist.filter(point => at - point[0] <= SHIFT_LOOKBACK_MS);
+      if (!recent.length) { this.gearChange = null; return; }
+      const rpmBefore = recent.reduce((rpm, point) => up ? Math.max(rpm, point[1]) : Math.min(rpm, point[1]), recent[0][1]);
+      this.gearChange = { at, up, rpmBefore };
+    }
+  }
+
+  _confirmGearEffect(now, rpm, idle, throttleClosed) {
+    const change = this.gearChange;
+    const age = now - change.at;
+    if (age > SHIFT_WINDOW_MS || (!change.up && !throttleClosed)) {
+      this.gearChange = null;
+      return;
+    }
+    // Collect the initial RPM change for an upshift. For a downshift, wait
+    // longer to catch throttle demand that arrives just after the gear event.
+    if (age < (change.up ? UPSHIFT_SETTLE_MS : CLOSED_THROTTLE_MS)) return;
+    const drop = change.rpmBefore - rpm;
+    if (change.up) {
+      if (change.rpmBefore < idle + 700 || drop < UPSHIFT_MIN_DROP) return;
+    } else if (change.rpmBefore < DOWNSHIFT_MIN_BEFORE || rpm < DOWNSHIFT_MIN_AFTER ||
+        drop > -DOWNSHIFT_MIN_RISE) return;
+    this.gearChange = null;
+    this.effectFromGear = true;
+    if (change.up) {
+      this.shiftRpm = change.rpmBefore;
+      this.shiftDrop = drop;
+    }
+    return change.up ? 'shift' : 'downshift';
   }
 
   // Use measured RPM and unsmoothed load, before the synthetic downshift blip.
-  _effect(now, rpm, load, coast, idle, inferred) {
+  _effect(now, rpm, load, coast, idle, inferred, throttleClosed) {
     const speed = this.speed(), prev = this.effectAt;
-    const change = this.gearChange;
-    this.gearChange = null;
     this.effectAt = now;
     if (!prev || now - prev > 300 || speed < 10 || now - this.v.speedAt > 3000 ||
         rpm < idle + 400) {
+      this.gearChange = null;
       this.pull = null;
       return;
     }
-    if (change && now - change.at <= 300) {
+    if (this.gearChange) {
       this.pull = null;
-      this.effectCooldown = now + 400;
-      this.effectFromGear = true;
-      return change.up ? 'shift' : 'downshift';
+      // Suppress RPM-based effects while classifying a real gear change.
+      this.effectCooldown = Math.max(this.effectCooldown || 0, this.gearChange.at + 400);
+      return this._confirmGearEffect(now, rpm, idle, throttleClosed);
     }
     if (this.gear <= 0 || now < this.effectCooldown) {
       this.pull = null;
@@ -270,6 +307,11 @@ class VehicleFeed extends EventEmitter {
         drop < Math.max(260, p.rpm * (this.gear > 0 ? 0.24 : 0.13))) event = 'overrun';
     if (event) {
       if (event === 'overrun') this.liftLoad = p.load;
+      else {
+        // The fallback captures the same before-RPM and drop as a real gear event.
+        this.shiftRpm = p.rpm;
+        this.shiftDrop = drop;
+      }
       this.pull = null;
       this.effectCooldown = now + 400;
     }
@@ -281,9 +323,6 @@ class VehicleFeed extends EventEmitter {
     const now = Clock.now();
     const rpm = this.v.rpm;
     let load = 0, overrun = false, inferred = false, src = cfg.loadSource;
-    // Pedal erst abonnieren, wenn es gebraucht wird: Motor läuft, aber kein Motormoment kommt (Auto ohne FES-Moment)
-    if (!this.pedalOn && (src === 'pedal' || (src === 'auto' && rpm > 300 && !this.fresh('torque') && now - (this.startAt || now) > 5000))) this._watchPedal();
-
     if (src === 'auto') src = this.fresh('torque') ? 'torque' : (this.fresh('pedal') ? 'pedal' : 'rpm');
     // Drehzahlanstieg der letzten ~250 ms (U/min pro s) – für alle Lastquellen
     this.rpmHist.push([now, rpm]);
@@ -313,11 +352,20 @@ class VehicleFeed extends EventEmitter {
     const coasting = useRecent ? recent < -220 :
       overrun || (!inferred && load <= 0.025 && recent <= 100);
     // Use driver demand, before blip compensation and smoothing, to end a lift.
-    const liftResume = inferred ? recent > 300 : !overrun && load > 0.08;
+    // Prefer actual pedal demand. Torque is a conservative fallback because
+    // an automatic rev match can raise torque without the driver pressing.
+    const pedalKnown = this.fresh('pedal');
+    const liftResume = pedalKnown ? this.v.pedal > 3 : inferred ? recent > 300 : !overrun && load > 0.08;
+    const demandKnown = pedalKnown || !inferred;
+    const pedalOpen = pedalKnown ? this.v.pedal > 3 : !inferred && load > 0.06;
+    if (pedalOpen) this.demandAt = now;
+    const throttleClosed = demandKnown && !pedalOpen &&
+      (this.demandAt === undefined || now - this.demandAt >= CLOSED_THROTTLE_MS);
     this.liftLoad = undefined;
+    this.shiftRpm = this.shiftDrop = undefined;
     this.effectFromGear = false;
     const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
-      coasting, cfg.carIdle, inferred);
+      coasting, cfg.carIdle, inferred, throttleClosed);
     // Runterschalten: Das Getriebe gibt Zwischengas, die Drehzahl springt hoch, das Moment bleibt aber klein oder
     // negativ (Schub). Ohne Ausgleich klang das wie Schub. Schneller Drehzahlanstieg = Gasstoß -> Last und kein Schub.
     if (slope > 900 && rpm > cfg.carIdle + 200) {
@@ -335,10 +383,12 @@ class VehicleFeed extends EventEmitter {
       (rpm - prev[1]) * slope > 0 ? clamp(slope * PREDICT_S, -PREDICT_MAX, PREDICT_MAX) : 0;
     this.emit('sample', {
       rpm: Math.max(0, rpm + ahead),
+      measuredRpm: rpm,
       load: this.load,
       speed: this.speed(),
       overrun: overrun, effect: effect, liftLoad: this.liftLoad,
       liftResume: liftResume, effectFromGear: this.effectFromGear,
+      shiftRpm: this.shiftRpm, shiftDrop: this.shiftDrop,
       src: src, gear: this.gear,
       at: now
     });

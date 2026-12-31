@@ -362,17 +362,24 @@ function toPcm(f32, frames, ch, gain) {
   return buf;
 }
 
-// Test-Sweep: Leerlauf -> Vollgas bis Abregeldrehzahl -> Schub -> Teillast
+// The preview supplies known RPMs/drops to the same gain rules used on the car.
+// One high-load pair at 3/4 s and one lower-RPM pair at 6.4/7.5 s.
 function sweepAt(t, cfg, previous) {
   const idle = cfg.carIdle || 800, red = cfg.carRedline || 4800;
+  const highDrop = (red - idle) * 0.25;
+  const lowRpm = Math.max(idle + 1000, Math.min(2800, red * 0.6));
+  const lowDrop = 250;
   if (t < 0.8) return { rpm: idle, load: 0.05, speed: 0, overrun: false };
   if (t < 3.0) { const x = (t - 0.8) / 2.2; return { rpm: idle + (red - idle) * x, load: 1, speed: 90 * x, overrun: false }; }
-  if (t < 4.0) return { rpm: red - (red - idle) * 0.25 * (4 - t), load: 0.8, speed: 90 + 30 * (t - 3),
-    overrun: false, effect: previous < 3 ? 'shift' : undefined };
+  if (t < 4.0) return { rpm: red - highDrop * (4 - t), load: 0.8, speed: 90 + 30 * (t - 3),
+    overrun: false, effect: previous < 3 ? 'shift' : undefined, shiftRpm:red, shiftDrop:highDrop };
   if (t < 5.5) { const x = (t - 4.0) / 1.5; return { rpm: red - (red - 1500) * x, load: 0, speed: 120 - 20 * x, overrun: true, effect: previous < 4 ? 'overrun' : undefined, liftLoad: previous < 4 ? 0.8 : undefined }; }
-  if (t < 7.5) { const x = (t - 5.5) / 2; return { rpm: 1500 + 2000 * x, load: 0.5, speed: 100 + 20 * x, overrun: false }; }
+  if (t < 6.4) { const x = (t - 5.5) / 0.9; return { rpm: 1500 + (lowRpm - 1500) * x, load: 0.5, speed: 100 + 5 * x, overrun: false }; }
+  if (t < 7.5) { const x = (t - 6.4) / 1.1; return { rpm: lowRpm - lowDrop * (1 - x), load: 0.5,
+    speed: 105 + 5 * x, overrun: false, effect: previous < 6.4 ? 'shift' : undefined, shiftRpm:lowRpm, shiftDrop:lowDrop }; }
   const x = Math.min(1, (t - 7.5) / 1.5);
-  return { rpm: 3500 - (3500 - idle) * x, load: 0, speed: 120 * (1 - x), overrun: x < 0.9 };
+  return { rpm: lowRpm - (lowRpm - idle) * x, load: 0, speed: 110 * (1 - x), overrun: x < 0.9,
+    effect: previous < 7.5 ? 'overrun' : undefined, liftLoad: previous < 7.5 ? 0.5 : undefined };
 }
 
 // ---------------------------------------------------------------------------
@@ -454,11 +461,17 @@ Engine.prototype.params = function (p) {
     const s = this.synth, oldLift = s.lift, oldBurst = s.burst;
     s.setParams(p);
     if (p.effect === 'overrun' || p.effect === 'shift' || p.effect === 'downshift') {
+      // Keep input recognition and actual synthesis counts separate: an
+      // accepted lift may still generate zero pulses if it decays quickly.
       const accepted = p.effect === 'overrun' ? !!s.lift && s.lift !== oldLift : !!s.burst && s.burst !== oldBurst;
-      this.lastDriveEffect = { type:p.effect, source:p.effectSource, gear:p.gear, rpm:s.target.rpm,
+      this.lastDriveEffect = { type:p.effect, source:p.effectSource, gear:p.gear, rpm:s.effectRpm,
         load:p.effect === 'overrun' && Number.isFinite(p.liftLoad) ? Math.min(1, Math.max(0, p.liftLoad)) : s.target.load,
         accepted, pulses:0, level:p.effect === 'shift' ? s.cfg.shiftLevel : s.cfg.overrunLevel,
         tone:s.cfg.overrunTone, pattern:s.cfg.overrunPattern };
+      if (p.effect === 'shift') {
+        this.lastDriveEffect.shiftRpm = p.shiftRpm;
+        this.lastDriveEffect.shiftDrop = p.shiftDrop;
+      }
       if (!this.driveEffects) this.driveEffects = [];
       this.driveEffects.unshift(this.lastDriveEffect);
       if (this.driveEffects.length > 4) this.driveEffects.pop();
@@ -648,6 +661,8 @@ Engine.prototype._tick = function () {
     const peak = this.synth.render(this.f32, n / step) * gain;
     const driveEffect = !testing && this.lastDriveEffect;
     if (driveEffect && driveEffect.accepted && out.opened !== false) {
+      // Meter the pulses that reached the player's PCM path, not merely the
+      // event candidates. This does not measure sound at the speakers.
       if (driveEffect.type === 'overrun') driveEffect.pulses += this.synth.liftSerial - liftSerial;
       else if (burst && burst === this.lastDriveBurst && burst.frame > 0) driveEffect.pulses = 1;
     }
@@ -678,6 +693,7 @@ Engine.prototype._rebuildSynth = function (rate) {
   // ein angefordertes, noch nicht übernommenes Profil (pending) gilt – sonst spielte nach dem Start das alte weiter
   s._setProfile(old.pending || old.cfg.profile); s._reset();
   s.target = Object.assign({}, old.target); s.stale = old.stale;
+  s.effectRpm = old.effectRpm;
   // Motorstart gerade erkannt, während der Player startet: Startsound nicht verlieren
   s.offTime = old.offTime; s.startT = old.startT;
   this.synth = s;
