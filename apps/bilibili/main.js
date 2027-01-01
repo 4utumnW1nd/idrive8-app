@@ -19,6 +19,8 @@ const Bili = require('./bili');
 const Player = require('./player_client');
 const OverlayRoute = require('./audio_route');
 const CdnProxy = require('./cdn_proxy');
+const Cover = require('./cover');
+const Record = require('./kit/record');
 
 const TABS = ['popular', 'ranking', 'search', 'mine'];
 const TTL = { popular: 5 * 60 * 1000, ranking: 10 * 60 * 1000, search: 2 * 60 * 1000, hot: 10 * 60 * 1000 };
@@ -73,8 +75,15 @@ mgu.run({
       videoSupported: false,
       speedGateOn: true,
       audioRouteReady: false,
+      covers: {},
       dirty: true
     };
+    // 封面：当前页面 5 个可见视频各占一个图像槽；下载/解码失败时界面用渐变占位图。
+    const coverCache = new Cover.CoverCache({
+      dataDir: dataDir, log: log, covers: st.covers,
+      setImage: function (id, w, h, data) { Record.setImage(id, w, h, data); },
+      onChange: function () { st.dirty = true; }
+    });
     let qrTimer = null;
     let lastDraw = 0;
     let lastPoll = 0, pollBusy = false, playSeq = 0;
@@ -641,6 +650,7 @@ mgu.run({
       const gate = speedGateOn();
       if (gate !== st.speedGateOn) { st.speedGateOn = gate; st.dirty = true; }
       if (st.playback) { pollPlayer(false); motionCheck(); }
+      coverCache.sync(UI.visibleCovers(st));
       const interval = st.playback ? 450 : 900;
       if (!st.dirty && now - lastDraw < interval) return undefined;
       const cv = ctx.canvas(UI.W, UI.H);

@@ -18,6 +18,8 @@ const repoRoot = path.resolve(__dirname, '../..');
 const app = (name) => require(path.join(root, name));
 const { Canvas } = app('kit/canvas');
 const { Recorder } = app('kit/record');
+const setImage = app('kit/record').setImage;
+const decodeJpeg = app('jpeg.js');
 const fonts = app('kit/fonts');
 const ui = app('ui');
 const { _internal } = app('bili.js');
@@ -76,6 +78,7 @@ function stateWith(changes) {
 const detailState = stateWith({ detail: { video: fixtures.detail, full: fixtures.detail, loading: false, error: null } });
 
 const missing = new Map();
+const coverCache = new Map();
 let maxCjkLogical = 0;
 function checkGlyphs(s, size, opts) {
   s = String(s);
@@ -98,12 +101,29 @@ function render(name, st) {
   // 软件 Canvas 没有车机视频协议；预览时用渐变块模拟视频画面区域，便于检查叠加控件。
   cv.video = (id, x, y, w, h, r) => { cv.card(x, y, w, h, r || 0, [[0, '#1d3a5c'], [0.5, '#2a5b83'], [1, '#0d1b2e']]); };
   const labels = [];
+  let imagesDrawn = 0;
+  const image = cv.image.bind(cv);
+  cv.image = (id, x, y, w, h, r) => { imagesDrawn++; return image(id, x, y, w, h, r); };
   const text = cv.text.bind(cv);
   cv.text = (s, x, y, size, color, opts) => {
     labels.push(String(s));
     checkGlyphs(s, size, opts);
     return text(s, x, y, size, color, opts);
   };
+  // 预览用真实的 B 站封面（kit/tools/covers，480×270 JPEG），与车机一样经 setImage 注册到图像槽。
+  st.covers = st.covers || {};
+  ui.visibleCovers(st).forEach((item, i) => {
+    let img = coverCache.get(item.bvid);
+    if (img === undefined) {
+      img = null;
+      try { img = decodeJpeg(fs.readFileSync(path.join(__dirname, 'covers', item.bvid + '.jpg')), { useTArray: true, formatAsRGBA: true }); }
+      catch (e) { img = null; }
+      coverCache.set(item.bvid, img);
+    }
+    if (!img) return;
+    setImage(201 + i, img.width, img.height, img.data);
+    st.covers[item.bvid] = { ready: true, id: 201 + i };
+  });
   ui.draw(cv, st, NOW);
   const hits = ui.hits(st, NOW);
   hits.forEach((h) => {
@@ -113,22 +133,23 @@ function render(name, st) {
   if (process.argv.includes('--preview')) {
     fs.writeFileSync(path.join(root, '..', '..', 'preview-' + name + '.png'), cv.png());
   }
-  return { labels: labels, hits: hits };
+  return { labels: labels, hits: hits, images: imagesDrawn };
 }
 function hasLabel(r, text) { return r.labels.some((x) => x.indexOf(text) >= 0); }
 
 /* ---------- 热门 ---------- */
 let r = render('hot', stateWith({}));
-assert(r.labels.includes('热门 · TOP 1'), '热门页缺少头图标签');
-assert(r.labels.includes(fixtures.popular[0].title), '热门页缺少第一条标题');
+assert(r.hits.some((h) => h.key === 'hero-popular'), '热门页缺少第一张封面卡片');
+assert(r.labels.join('').indexOf(fixtures.popular[0].title) >= 0, '热门页缺少第一条标题');
+assert.strictEqual(r.images, 5, '热门页应绘制 5 张真实封面');
 assert(hasLabel(r, '第 1 / 4 组'));
-assert(r.hits.some((h) => h.act === 'open' && h.index === 0), '头图没有打开目标');
+assert(r.hits.some((h) => h.act === 'open' && h.index === 0), '第一张卡片没有打开目标');
 assert(r.hits.some((h) => h.act === 'tab' && h.tab === 'ranking'), '缺少排行标签目标');
 assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 5);
 
 /* ---------- 排行 ---------- */
 r = render('ranking', stateWith({ tab: 'ranking' }));
-assert(r.labels.includes('排行 · TOP 1'));
+assert(r.hits.some((h) => h.key === 'hero-ranking'), '排行页缺少第一张封面卡片');
 
 /* ---------- 热搜 ---------- */
 r = render('search-hot', stateWith({ tab: 'search', searchView: 'hot' }));
@@ -140,7 +161,8 @@ assert.strictEqual(r.hits.filter((h) => h.act === 'search').length, 10);
 const searchState = stateWith({ tab: 'search', searchView: 'results' });
 searchState.lists.search = { items: fixtures.search.items, keyword: fixtures.search.keyword, loading: false, error: null, page: 0, apiPage: 1, at: NOW, done: false };
 r = render('search-results', searchState);
-assert(hasLabel(r, '搜索「' + fixtures.search.keyword + '」 · TOP 1'));
+assert(hasLabel(r, '搜索「' + fixtures.search.keyword + '」'));
+assert(r.hits.some((h) => h.key === 'hero-search'));
 assert(r.hits.some((h) => h.act === 'open'));
 
 /* ---------- 详情：未播放 ---------- */
@@ -148,6 +170,7 @@ r = render('detail', detailState);
 assert(r.labels.includes('点击播放'));
 assert(r.labels.includes('视频仅在停车时播放'));
 assert(r.labels.includes('返回列表'));
+assert.strictEqual(r.images, 1, '详情页应绘制视频封面');
 assert(r.hits.some((h) => h.act === 'primary' && h.key === 'primary'));
 assert(r.hits.some((h) => h.act === 'back'));
 assert(r.hits.some((h) => h.act === 'primary' && h.key === 'play-box'));
@@ -163,6 +186,7 @@ r = render('detail-playing', stateWith({ detail: detailState.detail, playback: p
 assert(r.labels.includes('暂停'), '播放中主按钮应为暂停');
 assert(hasLabel(r, '1:23 / 6:45'), '播放进度时间缺失');
 assert(r.hits.some((h) => h.key === 'seek-15') && r.hits.some((h) => h.key === 'seek+15'), '缺少 ±15 秒目标');
+assert.strictEqual(r.images, 0, '播放中封面不应盖在视频上');
 // 视频区域目标必须最后注册，避免盖住 ±15 秒按钮。
 assert.strictEqual(r.hits[r.hits.length - 1].key, 'play-box');
 
@@ -242,6 +266,102 @@ assert(vrec.videos.has(3));
 const vrec2 = new Recorder(200, 100); vrec2.append(vrec);
 assert(vrec2.videos.has(3), 'append 应带上视频标识');
 vrec.reset(); assert.strictEqual(vrec.videos.size, 0, 'reset 应清空视频标识');
+
+/* ---------- 封面：下载地址、解码、槽位发布与失败回退 ---------- */
+function testCovers() {
+  const Covers = app('cover.js');
+  const file = path.join(__dirname, 'covers', fixtures.popular[0].bvid + '.jpg');
+  const img = Covers.decodeCover(fs.readFileSync(file));
+  assert.strictEqual(img.width, 480);
+  assert.strictEqual(img.height, 270);
+  assert.strictEqual(img.data.length, 480 * 270 * 4);
+  assert(/^https:\/\//.test(Covers.coverUrl('https://i0.hdslb.com/bfs/archive/x.jpg')));
+  assert(/@480w_270h_1c\.jpg$/.test(Covers.coverUrl('https://i0.hdslb.com/bfs/archive/x.jpg')));
+  assert.strictEqual(Covers.coverUrl('javascript:alert(1)'), '');
+  // 已经是带参数的地址不再重复追加。
+  assert.strictEqual(Covers.coverUrl('https://i0.hdslb.com/x.jpg@100w_100h_1c.webp'), 'https://i0.hdslb.com/x.jpg@100w_100h_1c.webp');
+
+  const covers = {}, calls = [], fetched = [];
+  let changed = 0;
+  const cc = new Covers.CoverCache({
+    dataDir: os.tmpdir(), log: { warn: () => {} }, covers: covers,
+    setImage: (id, w, h, data) => { calls.push({ id: id, w: w, h: h, n: data.length }); },
+    onChange: () => { changed++; },
+    fetch: (url) => {
+      fetched.push(url);
+      if (url.indexOf('fail') >= 0) return Promise.reject(new Error('boom'));
+      return Promise.resolve(Buffer.from([1, 2, 3]));
+    },
+    decode: () => img
+  });
+  const list = [
+    { bvid: fixtures.popular[0].bvid, pic: fixtures.popular[0].pic },
+    { bvid: 'BVfailcover', pic: 'https://i0.hdslb.com/fail.jpg' }
+  ];
+  cc.sync(list);
+  return new Promise((resolve, reject) => {
+    setTimeout(() => {
+      try {
+        assert(fetched.length === 2, '应抓取两张封面: ' + JSON.stringify(fetched));
+        assert(/@480w_270h_1c\.jpg$/.test(fetched[0]), '封面应使用 480×270 缩放地址: ' + fetched[0]);
+        assert(calls.length === 1 && calls[0].id === 201 && calls[0].w === 480 && calls[0].h === 270 && calls[0].n === 480 * 270 * 4,
+          '封面应注册到 201 号图像槽: ' + JSON.stringify(calls));
+        assert(covers[fixtures.popular[0].bvid] && covers[fixtures.popular[0].bvid].ready === true && covers[fixtures.popular[0].bvid].id === 201);
+        assert(covers.BVfailcover && covers.BVfailcover.ready === false, '失败的封面应保留占位状态');
+        const before = calls.length;
+        cc.sync(list);
+        assert.strictEqual(calls.length, before, '已就绪的封面不应重复上传');
+        assert(changed >= 1, '封面就绪应通知界面重绘');
+        resolve();
+      } catch (e) { reject(e); }
+    }, 60);
+  });
+}
+
+/* ---------- Kit mgu-render/1 原生像素图像：上传（预乘 RGBA）与 op 18 布局 ---------- */
+function testNativeImages() {
+  const rec = app('kit/record');
+  const { RenderClient, nativeImageOps } = app('kit/renderd');
+  const px = new Uint8Array(4 * 4 * 4);
+  for (let i = 0; i < px.length; i += 4) { px[i] = 200; px[i + 1] = 100; px[i + 2] = 50; px[i + 3] = (i === 0 ? 128 : 255); }
+  rec.setImage(77, 4, 4, px);
+  const r = new rec.Recorder(1600, 520);
+  r.clear('#000000'); r.image(77, 10, 20, 100, 60, 12);
+  const src = r.words();
+  assert.strictEqual(src[2], 18);
+  assert.strictEqual(src[3], 77);
+  assert.strictEqual(src[4] >>> 16, 12, '圆角半径应记录在版本号高 16 位');
+  const sf = new Float32Array(src.buffer, src.byteOffset, src.length);
+  assert.strictEqual(sf[5], 10);   // 记录器内部仍是上游布局：id, ver, x, y, w, h。
+  assert.strictEqual(sf[8], 60);
+  const out = nativeImageOps(src);
+  const f = new Float32Array(out.buffer, out.byteOffset, out.length);
+  assert.strictEqual(out[2], 18, '缺少 IMAGE op');
+  assert.strictEqual(f[3], 10); assert.strictEqual(f[4], 20);
+  assert.strictEqual(f[5], 100); assert.strictEqual(f[6], 60);
+  assert.strictEqual(f[7], 12, 'op 18 的圆角半径应在第 6 个字');
+  assert.strictEqual(out[8], 77, 'op 18 的图像 id 应在最后');
+  assert.strictEqual(src[2], 18, '改写不应破坏记录器原数据');
+
+  // 用真实 RenderClient 的 _ensureImage 生成 IMAGE(10) 消息（不连接渲染器）。
+  const cl = Object.create(RenderClient.prototype);
+  let sent = null;
+  cl.native = true;
+  cl.sent = { image: new Map() };
+  cl.log = { warn: () => {} };
+  cl._imageBuf = (n) => Buffer.allocUnsafe(n);
+  cl._write = (b) => { sent = b; return true; };
+  cl._ensureImage(77);
+  assert(sent, '原生模式应生成 IMAGE 消息');
+  assert.strictEqual(sent.readUInt32LE(0), 10, '原生 IMAGE 消息类型应为 10');
+  assert.strictEqual(sent.readUInt32LE(4), 12 + 64);
+  assert.strictEqual(sent.readUInt32LE(8), 77);
+  assert.strictEqual(sent.readUInt32LE(12), 4);
+  assert.strictEqual(sent.readUInt32LE(16), 4);
+  assert.strictEqual(sent[20], 100, '原生图像应按 alpha 预乘: ' + sent[20]);
+  assert.strictEqual(sent[23], 128);
+  return Promise.resolve();
+}
 
 /* ---------- 本地媒体代理：HTTP 反向代理、Range 透传、主地址失败后回退备用地址 ---------- */
 function httpGet(url, headers) {
@@ -378,6 +498,7 @@ async function testStateMachine() {
     if (from === appFile && request === './player_client') return { PlayerClient: function () { return fakePlayer; }, UNREACHABLE: '播放器组件未运行' };
     if (from === appFile && request === './audio_route') return FakeRoute;
     if (from === appFile && request === './cdn_proxy') return { start: (dir, log, routes) => { proxyRoutes = routes; return Promise.resolve({ url: (id) => 'http://127.0.0.1:45999/media/' + id, close: () => Promise.resolve() }); } };
+    if (from === appFile && request === './cover') return { CoverCache: function () { this.sync = () => {}; } };
     return origLoad.apply(this, arguments);
   };
   const realSetTimeout = global.setTimeout, realClearTimeout = global.clearTimeout;
@@ -755,7 +876,7 @@ if (process.argv.includes('--daemon-only')) {
     process.exitCode = missing.size ? 1 : 0;
   }).catch((e) => { console.error(e && e.stack || e); process.exitCode = 1; });
 } else {
-  testCdnProxy().then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
+  testCdnProxy().then(() => testCovers()).then(() => testNativeImages()).then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
     if (missing.size) {
       console.log('MISSING GLYPHS: ' + Array.from(missing.entries()).map((x) => x[0] + 'x' + x[1]).join(' '));
       process.exitCode = 1;

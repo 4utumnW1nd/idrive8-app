@@ -58,21 +58,49 @@ class Canvas {
         return this;
     }
 
-    /** 将不透明的 sw × sh RGBA 图像按最近邻缩放到指定矩形。 */
-    drawImage(src, sw, sh, x, y, w, h) {
+    /**
+     * 将 sw × sh RGBA 图像按最近邻缩放到指定矩形。可选圆角半径 r；
+     * 按源 alpha 混合（预览中用于圆角封面，车机原生渲染器用 op 18 的 r）。
+     */
+    drawImage(src, sw, sh, x, y, w, h, r) {
         const x0 = Math.max(0, Math.round(x)), y0 = Math.max(0, Math.round(y));
         const x1 = Math.min(this.w, Math.round(x + w)), y1 = Math.min(this.h, Math.round(y + h));
         if (x1 <= x0 || y1 <= y0) return this;
         const d = this.d, fx = sw / w, fy = sh / h;
+        const rad = Math.max(0, Number(r) || 0), hw = w / 2, hh = h / 2;
+        const corner = rad > 0 && rad <= Math.min(hw, hh);
         for (let py = y0; py < y1; py++) {
             const sy = Math.min(sh - 1, ((py - y + 0.5) * fy) | 0) * sw;
+            const ly = py + 0.5 - y, cy = ly < rad ? rad : (ly > h - rad ? h - rad : ly);
             let di = (py * this.w + x0) * 4;
             for (let px = x0; px < x1; px++, di += 4) {
                 const si = (sy + Math.min(sw - 1, ((px - x + 0.5) * fx) | 0)) * 4;
-                d[di] = src[si]; d[di + 1] = src[si + 1]; d[di + 2] = src[si + 2]; d[di + 3] = 255;
+                let sa = src[si + 3];
+                if (corner && sa) {
+                    const lx = px + 0.5 - x, cx = lx < rad ? rad : (lx > w - rad ? w - rad : lx);
+                    const dx = lx - cx, dy = ly - cy;
+                    if (dx * dx + dy * dy > rad * rad) sa = 0;
+                }
+                if (!sa) continue;
+                if (sa === 255) { d[di] = src[si]; d[di + 1] = src[si + 1]; d[di + 2] = src[si + 2]; d[di + 3] = 255; continue; }
+                const a = sa / 255, da = d[di + 3] / 255, oa = a + da * (1 - a);
+                if (oa <= 0) continue;
+                const k = da * (1 - a);
+                d[di] = (src[si] * a + d[di] * k) / oa;
+                d[di + 1] = (src[si + 1] * a + d[di + 1] * k) / oa;
+                d[di + 2] = (src[si + 2] * a + d[di + 2] * k) / oa;
+                d[di + 3] = oa * 255;
             }
         }
         return this;
+    }
+
+    /** 绘制 record.setImage() 注册的像素图像（软件路径与预览）；r 为圆角半径。 */
+    image(id, x, y, w, h, r) {
+        const rec = require('./record');
+        const im = rec.imageById.get(id);
+        if (!im || !im.data) return this;
+        return this.drawImage(im.data, im.w, im.h, x, y, w, h, r);
     }
 
     /**

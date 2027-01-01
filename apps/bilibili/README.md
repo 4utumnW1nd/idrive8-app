@@ -1,9 +1,11 @@
 # 哔哩哔哩（Bilibili）车机应用
 
 在宝马 iDrive 8（MGU）车机上浏览并播放 B 站内容：热门、全区排行、热搜搜索、视频详情、扫码登录，
-以及在停车时播放视频（声音可混入 CarPlay / Android Auto 音乐流，或走叠加通道）。界面使用本仓库的 Kit 运行时绘制。
+以及在停车时播放视频（声音可混入 CarPlay / Android Auto 音乐流，或走叠加通道）。界面使用本仓库的 Kit 运行时绘制，
+0.3 起参考第三方大屏客户端 [blbl](https://github.com/cat3399/blbl) 重做：深炭灰底、左侧竖排图标导航、
+顶部居中标签、圆角封面卡片网格与真实 B 站封面。
 
-> **阶段状态：0.2.6。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
+> **阶段状态：0.3.0。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
 > 0.2.1 新增「车速限制」设置，可在车辆未启动（无车速信号）或行驶中时关闭车速检测播放视频；
 > 0.2.2 修复中文发虚：字库改为 40px，界面中文逻辑字号限制在 30 以内；
 > 0.2.3 修复“视频解码中断（ffmpeg 退出码 8）”：B 站 playurl 会优先返回非 443 端口的 PCDN 主机
@@ -19,6 +21,10 @@
 > 守护进程用 `alsa_play.py rings` 探测正在播放的 CarPlay / Android Auto 音乐流，命中时音频 ffmpeg 输出 24 kHz 双声道
 > S16LE，由 `alsa_play.py mix` 升到 48 kHz 并混入该 SmartX 音乐环形缓冲；不建立音频管理器连接、不压低音乐；
 > 探测不到活动音乐流时回退叠加通道。**Bilibili Player 工具需升到 0.1.2**（`app.json` 的 `requires` 已同步）。
+> 0.3.0 重做界面并加入真实封面：左侧图标导航 + 顶部居中标签 + 5 张圆角封面卡片（播放量/弹幕/时长角标、
+> 两行标题、UP 主与日期）；封面由 App 用 Node https（租约 DNS）取 B 站 `@480w_270h_1c.jpg` 缩放图，
+> 经 `jpeg.js`（纯 JS JPEG 解码）解码后通过 Kit 图像槽绘制，失败时回退到自绘渐变封面。为支持原生渲染器的
+> 圆角图片，Kit 的 `mgu-render/1` 客户端补上了 `IMAGE(10)` 上传（预乘 RGBA）与 op 18 布局转换。
 > **尚未在车机或模拟器上运行。** 已在电脑上通过：离线界面预览、完整入口状态机（假客户端/假播放器/假音频路由）、
 > 以及真实 `biliplay.py` 守护进程的集成测试（TCP 控制、假 ffmpeg、临时帧文件）。
 > 实车解码性能、音频是否可听、Store 对工具组件的安装都还需要上车验证。
@@ -26,26 +32,40 @@
 ## 预览（电脑离屏渲染，非车机实拍）
 
 ![热门](../../docs/screens/bilibili-hot.png)
+![排行](../../docs/screens/bilibili-ranking.png)
+![视频详情](../../docs/screens/bilibili-detail.png)
 ![热搜](../../docs/screens/bilibili-search-hot.png)
 ![播放中](../../docs/screens/bilibili-detail-playing.png)
 ![行驶中暂停](../../docs/screens/bilibili-detail-paused.png)
-![关闭车速限制](../../docs/screens/bilibili-detail-no-gate.png)
 ![扫码登录](../../docs/screens/bilibili-mine-qr.png)
 
 ## 功能
 
 | 页面/功能 | 内容 |
 |---|---|
-| 热门 | 热门视频第一组（1 条头图 + 4 条列表）；「下一组」翻页并自动取下一批接口数据 |
+| 热门 | 热门视频每页 5 张封面卡片；「下一组」翻页并自动取下一批接口数据 |
 | 排行 | 全区排行榜 100 条，每页 5 条，循环翻页 |
 | 搜索 | 热搜词（10 条）→ 点按查看搜索结果；结果页「返回」回到热搜。还没有屏幕键盘 |
 | 我的 | B 站客户端扫码登录、显示用户名/大会员、二次确认退出；Cookie 存在应用数据目录 |
-| 视频详情/播放 | 16:9 视频区；播放/暂停、±15 秒跳转、进度条与时间；点视频区域切换暂停；顶部「重播/重试/继续」按钮 |
+| 视频详情/播放 | 左侧 16:9 大视频区（未播放时显示封面），右侧标题/UP 主/播放·弹幕·点赞/简介；播放/暂停、±15 秒跳转、进度条与时间；点视频区域切换暂停；右上「暂停/重播/重试/继续」按钮 |
 | 安全门 | 默认开启：视频只在**新鲜车速信号且 ≤ 0.5 km/h** 时允许开始或继续；行驶中自动暂停；信号丢失按不允许处理 |
 | 设置 | **车速限制**（默认开启；关闭后跳过车速检测，未启动无信号或行驶中也能播放）、视频清晰度（480P/720P/1080P）、播放帧率（15/24/30）、音频输出（混入音乐流/叠加通道/关闭）、配色、布局、渲染方式 |
 
 底栏按钮：**下一组**、**刷新**、**返回**、**切换栏目**、**设置**（由 `app.json` 生成）。
 触摸与 iDrive 旋钮焦点由 Kit 的 `cv.target` 处理。
+
+## 界面与封面
+
+- 布局：左侧 96px 图标导航（热门/排行/搜索/我的）、顶部居中标签与细紫色下划线、内容区 1440px；
+  列表页为一行 5 张 272×153（16:9）圆角封面卡片，底部有页码圆点；热搜为两列圆角条目；「我的」与详情页同风格卡片。
+- 封面：`cover.js` 把 B 站的 `pic` 变成 `…@480w_270h_1c.jpg` 缩放图（约 15–40 KB），用租约 DNS 的 https 下载，
+  由 `jpeg.js` 解码为 480×270 RGBA，经 `setImage(201..205, …)` 注册到 5 个图像槽；当前页每张卡片按顺序占用一个槽。
+  解码结果最多缓存 12 张（约 6 MB），离开页面后槽位释放，回到页面时直接复用缓存。
+- 圆角与裁剪：Kit 的 `Recorder.image(id, x, y, w, h, r)` 新增圆角参数；软件路径在 `canvas.js` 里按 alpha/圆角绘制，
+  车机 `mgu-render/1` 使用原生 op 18（`x y w h r id`）与 `IMAGE(10)`（预乘 RGBA）实现 GPU 圆角缩放。
+  上游协议（仅当渲染器不支持 `mgu-render/1` 时）没有圆角和这种上传路径，封面会退化；该环境下视频同样不可用。
+- 封面下载或解码失败（断网、接口变更、图片不是 JPEG 等）不会报错弹窗，卡片继续显示按视频生成的渐变占位封面。
+  标题仍会清洗掉字库没有的表情符号。
 
 ## 播放器架构
 
@@ -115,7 +135,7 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 1. 车机上已有 MGU Store 及基础组件：`mgu-render` **≥ 0.4.0**（视频协议，`X_READY` caps 含 16）、
    `mgu-uplink`（联网）、`mgu-python`（随更新器安装）。
 2. Store → 设置 → 添加来源 `4utumnW1nd/idrive8-app`，分支 `main`，检查更新。
-3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.1.1`，Store 会同时安装/更新工具源里的
+3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.1.2`，Store 会同时安装/更新工具源里的
    **Bilibili Player**（`tools/bilibili-player`）。工具也可在 Store 的 Tools 页单独看到。
 4. 按提示重启车机（iDrive 8 下次启动生效）。
 5. 打开应用，进设置选择清晰度/帧率/音频输出；详情页点击播放（车速限制开启时需停车）。
@@ -136,7 +156,8 @@ node kit/tools/test_bilibili.js --preview
 
 测试覆盖：
 
-- 14 个界面状态离屏绘制（含关闭车速限制与“音频连接中…”提示）、字形覆盖、可点击区域边界与注册顺序（播放按钮不被视频区域盖住）；
+- 14 个界面状态离屏绘制（真实封面夹具渲染含播放量/弹幕/时长角标，另含关闭车速限制与“音频连接中…”提示）、
+  字形覆盖、可点击区域边界与注册顺序（播放按钮不被视频区域盖住）；
 - 字体清晰度回归：所有中文逻辑字号必须 ≤ 30（iDrive 8 全屏放大 1.319 倍后仍小于 40px 图集），
   字库基础字号必须 ≥ 40；
 - `Recorder.video()` 的 op 19 编码、视频标识集合在 reset/append 中的行为；
@@ -149,6 +170,10 @@ node kit/tools/test_bilibili.js --preview
   `-http_proxy` 参数传给 ffmpeg、`audio_probe` 返回活动音乐流列表、mix 模式调度（测试环境无 /dev/shm 时音频报错但不影响视频）、
   停止后回到 idle；
 - 本地媒体代理：主地址返回 503 时自动回退到备用地址，Range 与 Referer 原样送到上游并透传 206/Content-Range，未知 token 返回 404。
+- 封面：480×270 地址生成（不重复追加参数）、真实夹具 JPEG 解码为 RGBA、槽位 201 发布、失败保留占位状态、
+  已就绪封面不重复上传；
+- Kit 原生像素图像：`IMAGE(10)` 类型、4 字节头部、RGBA 预乘；op 18 从上游布局改写成
+  `x y w h r id`（圆角半径在第 6 个字、id 在最后），且不改动记录器原数据。
 
 可安装车机构建：
 
@@ -168,20 +193,27 @@ node kit/tools/test_bilibili.js --preview
   CarPlay 混入）。SOME/IP 车速信号、叠加回退的 24 kHz 单声道是否可听仍待验证；若仍无声音，查看应用日志里的
   `bilibili: audio route …` / `bilibili: AM …` 与 `/tmp/bilibili-player.json` 的 `source`、`audio` 字段；
 - mgu-render 是否报告 `video` 能力、视频帧是否被接受（root 拥有）、叠加控件的触摸/旋钮命中；
+- mgu-render/1 原生图像：`IMAGE(10)` 预乘图片是否按 op 18 的圆角半径显示、5 张封面是否出现在卡片与详情页、
+  翻页/返回列表时图像槽切换是否正常、在 Atom 上解码 5 张 480×270 JPEG（约 0.5–1.5 秒）是否可接受；
+  若封面不显示但视频正常，可查 `journalctl -u mgu-render` 里是否有 IMAGE 相关错误；
 - 480P@24 在 Atom 上的 CPU、内存与音画同步（当前没有做显式的音画时钟对齐，视频按墙钟节奏、音频由 ALSA 自行推进）；
 - 登录后 720P/1080P 的清晰度、DASH 流 URL 过期与重新获取。
 
 ## 已知限制与风险
 
 - **非官方接口**：B 站网页端接口没有开放平台承诺，可能变更或触发风控（-412/-352）；第三方客户端的使用需自行遵守
-  B 站用户协议，账号风险由使用者承担。未实现番剧/直播/动态/弹幕/字幕、离线下载、封面图（JPEG 解码）。
+  B 站用户协议，账号风险由使用者承担。未实现番剧/直播/动态/弹幕/字幕、离线下载、视频内弹幕渲染。
+- 封面只有当前页 5 张 + 最多 12 张解码缓存；首次进入页面时先显示渐变占位图，0.5–1.5 秒左右后替换为真实封面
+  （网络慢时更久）。封面依赖 B 站图片缩放参数 `@480w_270h_1c.jpg`，若该服务变更会回退占位图；
+  `jpeg.js` 只解码 JPEG（非 JPEG 的 `pic` 也会回退）。封面图占用 `mgu-render` 图像共享内存（每张 480×270×4 ≈ 0.5 MB），
+  mgu-render 的原生图像上限是每个应用 64 张、全局共享 96 MiB。
 - 音频默认混入正在播放的 CarPlay / Android Auto 音乐流：需要该音乐流持续活跃，音乐停止时 B 站声音也会听不到（音乐恢复后恢复），
   音量跟随音乐、没有独立音量调节；若音乐流缓冲重建，mix 进程会退出并报音频错误，需要重新播放。无活动音乐流时回退的叠加通道是
   24 kHz 单声道，且部分车机上可能无声。没有音轨选择；暂停后恢复可能有欠载杂音，尚未实车调校。
 - 暂停时不允许跳转；播放结束停止音频解码；`stop` 后位置归零。跳转时视频与音频分别以 `-ss` 重启，不保证毫秒级对齐。
 - 守护进程每帧写入前按 `k/fps` 墙钟节拍；解码落后会直接写最新帧（渲染器丢中间帧），长时间落后时音画会偏移。
 - 应用文字清洗会丢弃字库没有的字符（表情符号等），不在常用字表/预览数据中的生僻字同样会被丢弃。
-  字库为 **40px、2982 个字形**（《现代汉语常用字表》常用字 2500 + 界面/预览额外字符 + ASCII/标点/日文假名/西里尔字母），
+  字库为 **40px、2984 个字形**（《现代汉语常用字表》常用字 2500 + 界面/预览额外字符 + ASCII/标点/日文假名/西里尔字母），
   图集 1024×4568、约 1.3 MiB，会被 `fonts.js` 按行切成约 9 块占用 mgu-render 全局共享字形图集（约多占每列 300px），
   需上车用 `journalctl -u mgu-render` 确认与其他应用的字图集共存。
   字体清晰的原理：原厂 cjk 图集是 44px；初版 32px 在 iDrive 8 全屏（逻辑页放大 1.319 倍）时 24 逻辑像素以上
@@ -198,18 +230,20 @@ node kit/tools/test_bilibili.js --preview
 | `main.js` | 入口与状态机：列表/详情/登录/播放流程、安全门、轮询、绘制循环 |
 | `bili.js` | Node 内置模块实现的 B 站客户端：Cookie、WBI 签名、接口、playurl、错误归类 |
 | `ui.js` | 全部画面绘制与可点击区域（含播放器叠加控件） |
+| `cover.js` | 封面下载（租约 DNS、备用地址/重定向）、解码、5 个图像槽与 LRU 缓存 |
+| `jpeg.js` | 纯 JavaScript JPEG 解码器（摘自 jpeg-js，Apache-2.0/MIT，见「致谢」） |
 | `player_client.js` | 播放器控制 Socket 客户端（一行一个 JSON；支持测试用 TCP） |
 | `audio_route.js` | 音频管理器叠加通道（1048→1024）的连接/校验/断开/清理 |
 | `cdn_proxy.js` | 127.0.0.1 上的本地 HTTP 媒体代理（Node https 取上游 + 备用地址回退 + Range 透传 + 租约 DNS） |
 | `uplink.js` | 读取 mgu-uplink 租约，提供 `dns.LookupFunction` |
-| `bilibili-cjk.json` | 应用专用中文字库（脚本生成，40px、2982 字形，约 1.3 MiB） |
+| `bilibili-cjk.json` | 应用专用中文字库（脚本生成，40px、2984 字形，约 1.3 MiB） |
 | `common2500.txt` | 《现代汉语常用字表》常用字（2500 字），字库烘焙输入 |
 | `icon.png` | 应用图标 |
 | `../../tools/bilibili-player/biliplay.py` | 播放器守护进程（ffmpeg、I420 帧文件、ALSA、控制 Socket） |
 | `../../tools/bilibili-player/alsa_play.py` | ALSA 播放助手（来自 iconix-audiod，MIT） |
 | `../../tools/bilibili-player/ffmpeg` | FFmpeg 7.1.5 静态 x86-64 二进制（LGPL-2.1+，OpenSSL 1.1.1） |
 | `../../tools/bilibili-player/test_fake_ffmpeg.py` | 测试用假 ffmpeg（不安装到车机） |
-| `../../kit/runtime/record.js` / `display.js` / `renderd.js` / `mgu.js` | Kit 视频渲染支持：op 19、VIDEO 消息、`ctx.video`、能力检测 |
+| `../../kit/runtime/record.js` / `display.js` / `renderd.js` / `mgu.js` / `canvas.js` | Kit 视频渲染（op 19、VIDEO、能力检测）与原生像素图像（IMAGE(10)、op 18 圆角、预乘）支持 |
 | `../../kit/runtime/themes.js` / `fonts.js` | `bilibili` 主题；无 cyrillic 字库时回退 cjk |
 | `../../kit/tools/build.py` | 写入 `mguInternet`；应用自带字库替换 |
 | `../../kit/tools/bake_bilibili_fonts.py` | 字库烘焙 |
@@ -226,4 +260,10 @@ node kit/tools/test_bilibili.js --preview
   sha256 `84cfdce824a07dc575697d1462a7fe64433d4ba0f791e87837366e6de6a24655`，FFmpeg 7.1.5，LGPL-2.1-or-later，
   链接 OpenSSL 1.1.1）。许可证说明见 `tools/bilibili-player/LICENSES.txt`；分发时请自行评估 LGPL 合规（提供源码/可替换方式）。
 - `alsa_play.py` 复制自本仓库 `tools/iconix-audiod`（MIT）。
+- 界面结构参考 [cat3399/blbl](https://github.com/cat3399/blbl)（已在 2026 年停止维护并删除源码；界面与导航布局参考其
+  README/截图与保留的 fork [jadylc/blbl](https://github.com/jadylc/blbl)）；本项目只借鉴了深色底、左侧图标导航、
+  顶部标签和圆角封面卡片这些视觉/交互结构，没有复用其代码。
+- 封面解码器 `jpeg.js` 摘自 [jpeg-js](https://github.com/eugeneware/jpeg-js) 的 `lib/decoder.js`（解码器源自 notmasteryet，
+  Apache-2.0；jpeg-js 项目为 BSD-3-Clause），仅改名为 `jpeg.js` 并把对象展开改为 `Object.assign` 以兼容 Node 8。
+- 预览/测试用封面来自 `kit/tools/covers/`（B 站公开视频封面，仅作离线夹具，运行时从不使用这些文件）。
 - 中文字形来自 Noto Sans SC（SIL OFL 1.1，许可证见 `kit/runtime/fonts/OFL-NotoSansSC.txt`）。

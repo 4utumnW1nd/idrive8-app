@@ -2,12 +2,15 @@
 /**
  * 应用与 mgu-renderd GPU 渲染器的连接。
  * RenderClient 在 ready 时设置位置，tick 时提交 Recorder 帧，以 show(true) 请求显示。帧用到的字体、色阶和图层每条连接只上传一次，遇重连或变更尺寸时重传。使用 file 时写入回放文件，可用 mgu-renderd --replay 播放。
- * opts.native 请求商店版 mgu-render/1，同一连接可声明触摸和抢占旋钮，X_STATE 表明页面是否显示。只回 READY 时继续使用上游协议。像素图像命令 18 仅上游协议支持，绘制此类图像的应用应关闭 opts.native。
+ * opts.native 请求商店版 mgu-render/1，同一连接可声明触摸和抢占旋钮，X_STATE 表明页面是否显示。只回 READY 时继续使用上游协议。
+ * 两种协议都支持像素图像（op 18），但布局不同：上游是 IMAGE(id, ver, x, y, w, h)，原生是 IMAGE(x, y, w, h, r, id)，
+ * 上传消息编号也不同（上游 9、原生 10，数据为预乘 RGBA）。记录仍按上游格式生成，原生发送时在这里改写。
  */
 const net = require('net');
 const fs = require('fs');
 const EventEmitter = require('events');
 const rec = require('./record');
+const OP = rec.OP;
 
 // 优先连接商店的 mgu-render，其次试社区版 Socket，避免共存的旧渲染器先接管应用。
 const SOCKETS = process.env.MGU_RENDERD_SOCKET ? [process.env.MGU_RENDERD_SOCKET] : ['/run/mgu-renderd/renderd.sock', '/run/mgu-render/render.sock'];
@@ -15,6 +18,7 @@ const SOCKET = SOCKETS[0];
 const isSocket = (p) => { try { return fs.statSync(p).isSocket(); } catch (e) { return false; } };
 const M = { HELLO: 1, PLACE: 2, SHOW: 3, ATLAS: 4, RAMP: 5, LAYER: 6, FRAME: 7, DROP_LAYER: 8, IMAGE: 9, GRAB: 10,
     VIDEO: 13, DROP_VIDEO: 14 };
+const NATIVE_IMAGE = 10;   // mgu-render/1 的 IMAGE 消息（mgu-render 协议文档）
 const E = { READY: 101, TICK: 102, ERROR: 103, STATS: 104, CCU: 105 };
 // mgu-render 和 IterioDev mgu-renderd 的触摸协议，9 为 CLAIM，105 为 TOUCH，106 为 CLOSED。
 const CLAIM = 9, TOUCH = 105, CLOSED = 106;
@@ -31,6 +35,51 @@ function msg(type, payload) {
     return b;
 }
 function words(u32) { return Buffer.from(u32.buffer, u32.byteOffset, u32.byteLength); }
+
+/**
+ * 把 Recorder 记录里的上游 IMAGE 操作改写成 mgu-render/1 原生布局。
+ * 上游：op 18, id, ver, x, y, w, h；原生：op 18, x, y, w, h, r, id（r 从 ver 高 16 位取出）。
+ * 返回新数组（不改动记录器内部的数据，图层和帧可复用同一份记录）。
+ */
+function nativeImageOps(src) {
+    const out = new Uint32Array(src.length);
+    out.set(src);
+    const fo = new Float32Array(out.buffer), fi = new Float32Array(src.buffer, src.byteOffset, src.length);
+    let i = 0;
+    while (i < src.length) {
+        const op = src[i];
+        let len;
+        switch (op) {
+        case OP.CLEAR: len = 2; break;
+        case OP.RECT: len = 6; break;
+        case OP.GRAD: len = 6 + src[i + 5] * 2; break;
+        case OP.RRECT: len = 7; break;
+        case OP.RSTROKE: len = 8; break;
+        case OP.CARD: len = 7 + src[i + 6] * 2; break;
+        case OP.RAMPRECT: len = 9; break;
+        case OP.ARC: len = 12; break;
+        case OP.LINE: len = 7; break;
+        case OP.QUAD: len = 10; break;
+        case OP.TRIS: len = 2 + src[i + 1] * 9; break;
+        case OP.GLYPHS: len = 4 + src[i + 3] * 8; break;
+        case OP.LAYER: len = 4; break;
+        case OP.CLIP: len = 5; break;
+        case OP.NOCLIP: len = 1; break;
+        case OP.ALPHA: len = 2; break;
+        case OP.XF: len = 4; break;
+        case OP.IMAGE: {
+            const id = src[i + 1], x = fi[i + 3], y = fi[i + 4], w = fi[i + 5], h = fi[i + 6], r = src[i + 2] >>> 16;
+            out[i] = OP.IMAGE;
+            fo[i + 1] = x; fo[i + 2] = y; fo[i + 3] = w; fo[i + 4] = h; fo[i + 5] = r; out[i + 6] = id;
+            len = 7; break;
+        }
+        case OP.VIDEO: len = 7; break;
+        default: return out;
+        }
+        i += len;
+    }
+    return out;
+}
 
 class RenderClient extends EventEmitter {
     constructor(appId, log, opts) {
@@ -321,14 +370,30 @@ class RenderClient extends EventEmitter {
     }
     /** 当前连接缺少图像的最新版本时上传。 */
     _ensureImage(id) {
-        if (this.native) { if (!this.imgWarned) { this.imgWarned = true; this.log.warn('renderd: pixel images need the upstream dialect'); } return; }
         const im = rec.imageById.get(id);
         if (!im || !im.data) return;
         if (this.sent.image.get(id) === im.ver) return;
         const n = im.w * im.h * 4, b = this._imageBuf(8 + 12 + n);
-        b.writeUInt32LE(M.IMAGE, 0); b.writeUInt32LE(12 + n, 4);
-        b.writeUInt32LE(id, 8); b.writeUInt32LE(im.w, 12); b.writeUInt32LE(im.h, 16);
-        Buffer.from(im.data.buffer, im.data.byteOffset, n).copy(b, 20);
+        if (this.native) {
+            if (im.w > 1024 || im.h > 1024 || im.w < 1 || im.h < 1) {
+                if (!this.imgWarned) { this.imgWarned = true; this.log.warn('renderd: native images are limited to 1024 px (' + im.w + 'x' + im.h + ')'); }
+                return;
+            }
+            b.writeUInt32LE(NATIVE_IMAGE, 0); b.writeUInt32LE(12 + n, 4);
+            b.writeUInt32LE(id, 8); b.writeUInt32LE(im.w, 12); b.writeUInt32LE(im.h, 16);
+            const s = im.data;
+            for (let i = 0, j = 20; i < n; i += 4, j += 4) {
+                const a = s[i + 3];
+                if (a === 255) { b[j] = s[i]; b[j + 1] = s[i + 1]; b[j + 2] = s[i + 2]; }
+                else if (!a) { b[j] = b[j + 1] = b[j + 2] = 0; }
+                else { b[j] = (s[i] * a + 127) / 255 | 0; b[j + 1] = (s[i + 1] * a + 127) / 255 | 0; b[j + 2] = (s[i + 2] * a + 127) / 255 | 0; }
+                b[j + 3] = a;
+            }
+        } else {
+            b.writeUInt32LE(M.IMAGE, 0); b.writeUInt32LE(12 + n, 4);
+            b.writeUInt32LE(id, 8); b.writeUInt32LE(im.w, 12); b.writeUInt32LE(im.h, 16);
+            Buffer.from(im.data.buffer, im.data.byteOffset, n).copy(b, 20);
+        }
         this._write(b);
         this.sent.image.set(id, im.ver);
     }
@@ -339,7 +404,7 @@ class RenderClient extends EventEmitter {
         this._ensureRes(L);
         const head = Buffer.alloc(12);
         head.writeUInt32LE(id, 0); head.writeFloatLE(L.w, 4); head.writeFloatLE(L.h, 8);
-        this._write(msg(M.LAYER, Buffer.concat([head, words(L.words)])));
+        this._write(msg(M.LAYER, Buffer.concat([head, words(this.native ? nativeImageOps(L.words) : L.words)])));
         this.sent.layer.add(id);
     }
     dropLayer(id) {
@@ -351,8 +416,8 @@ class RenderClient extends EventEmitter {
         if (!this.ready || !this.placement) return false;
         this._ensureRes(r);
         this.waiting = true;
-        return this._write(msg(M.FRAME, words(r.words())));
+        return this._write(msg(M.FRAME, words(this.native && r.images && r.images.size ? nativeImageOps(r.words()) : r.words())));
     }
 }
 
-module.exports = { RenderClient, SOCKET, SOCKETS };
+module.exports = { RenderClient, SOCKET, SOCKETS, nativeImageOps };

@@ -51,6 +51,8 @@ def collect():
     with open(CHARSET, encoding='utf-8') as f:
         add(f.read())
     for name in sorted(os.listdir(APPDIR)):
+        if name in ('jpeg.js', 'bilibili-cjk.json'):
+            continue      # 第三方解码器与生成的字库本身不是界面文案。
         if name.endswith(('.js', '.json')):
             with open(os.path.join(APPDIR, name), encoding='utf-8') as f:
                 add(f.read())

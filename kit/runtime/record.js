@@ -106,12 +106,19 @@ class Recorder {
     target(x, y, w, h, run, key, r) { this.targets.push({ x, y, w, h, run, key: String(key), r }); return this; }
 
     /* 与 canvas.js 对应的绘图接口。 */
-    /** 将 setImage 注册的 id 图像按最近邻缩放到指定矩形。 */
-    image(id, x, y, w, h) {
+    /**
+     * 将 setImage 注册的 id 图像按最近邻缩放到指定矩形。
+     * r 为圆角半径：mgu-render 原生协议 op 18 自带圆角（x y w h r id）；
+     * 上游协议的 op 18 没有圆角字段，这里把 r 放在版本号的高 16 位里，
+     * 软件路径/预览据此绘制圆角，车机原生路径由 renderd.js 转成原生布局。
+     */
+    image(id, x, y, w, h, r) {
         const im = imageById.get(id);
         if (!im || !(w > 0 && h > 0)) return this;
+        const rad = Math.max(0, Math.min(0x7fff, Math.round(Number(r) || 0)));
         this._grow(7); const f = this.f, i = this.n;
-        this.u[i] = OP.IMAGE; this.u[i + 1] = id; this.u[i + 2] = im.ver; f[i + 3] = x; f[i + 4] = y; f[i + 5] = w; f[i + 6] = h;
+        this.u[i] = OP.IMAGE; this.u[i + 1] = id; this.u[i + 2] = ((im.ver & 0xffff) | (rad << 16)) >>> 0;
+        f[i + 3] = x; f[i + 4] = y; f[i + 5] = w; f[i + 6] = h;
         this.images.add(id);
         this.n += 7; return this;
     }
@@ -298,7 +305,7 @@ class Recorder {
 function makeLayer(w, h, draw, textScale) {
     const r = new Recorder(Math.ceil(w), Math.ceil(h), { textScale });
     draw(r);
-    const L = { layerId: ++layerSeq, w: r.w, h: r.h, words: r.words().slice(), soft: null, sublayers: r.layersUsed, atlases: r.atlases, ramps: r.ramps };
+    const L = { layerId: ++layerSeq, w: r.w, h: r.h, words: r.words().slice(), soft: null, sublayers: r.layersUsed, atlases: r.atlases, ramps: r.ramps, images: r.images };
     layerById.set(L.layerId, L);
     return L;
 }
@@ -424,7 +431,11 @@ function play(words, real) {
             i += k * 8; break;
         }
         case OP.LAYER: { const L = layerById.get(u[i]); if (L) cv.blit(softLayer(L), f[i + 1], f[i + 2]); i += 3; break; }
-        case OP.IMAGE: { const im = imageById.get(u[i]); if (im && cv.drawImage) cv.drawImage(im.data, im.w, im.h, f[i + 2], f[i + 3], f[i + 4], f[i + 5]); i += 6; break; }
+        case OP.IMAGE: {
+            const im = imageById.get(u[i]);
+            if (im && cv.drawImage) cv.drawImage(im.data, im.w, im.h, f[i + 2], f[i + 3], f[i + 4], f[i + 5], u[i + 1] >>> 16);
+            i += 6; break;
+        }
         case OP.VIDEO: i += 6; break;     // 软件路径不显示视频（mgu-render 独占的视频帧）。
         case OP.CLIP: clip = [f[i], f[i + 1], f[i + 2], f[i + 3]]; i += 4; break;     // 软件路径忽略该命令。
         case OP.NOCLIP: clip = null; break;
