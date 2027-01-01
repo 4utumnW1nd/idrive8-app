@@ -4,14 +4,14 @@
  *
  * 0.1：热门、排行、热搜搜索、视频详情、扫码登录。
  * 0.2：播放。详情页获取 playurl（DASH 的 AVC 视频流 + 音频流）后：
- *   1. 应用内启动只监听 127.0.0.1 的 HTTPS CONNECT 代理，用 mgu-uplink 租约 DNS 解析 B 站 CDN 域名；
+ *   1. 应用内启动只监听 127.0.0.1 的 HTTP 媒体代理：App 用 Node https（mgu-uplink 租约 DNS）取 B 站 CDN 流
+ *      （支持 PCDN 非 443 端口与备用地址回退），ffmpeg 只读本机 http://127.0.0.1:<port>/media/video|audio；
  *   2. 「音频输出」为叠加通道时，通过音频管理器把 1048 叠加音源接到 1024 前排输出；
  *   3. 通过 /run/bilibili-player/ctl.sock 让 root 服务 bilibili-player 用 ffmpeg 解码：
  *      视频帧写入 /dev/shm/mgu-video-bili，由 mgu-render 的视频协议显示；音频经 alsa_play.py 输出到叠加通道。
  * 安全：只有拿到新鲜车速信号且车速 ≤ 0.5 km/h 时才允许开始/恢复视频；行驶中自动暂停，信号丢失按不允许处理。
  */
 const path = require('path');
-const { URL } = require('url');
 const qr = require('./kit/qr');
 const mgu = require('./kit/mgu');
 const UI = require('./ui');
@@ -216,9 +216,9 @@ mgu.run({
       await closeProxy();
     }
 
-    async function ensureProxy(allow) {
+    async function ensureProxy(routes) {
       await closeProxy();
-      const p = await CdnProxy.start(dataDir, log, allow);
+      const p = await CdnProxy.start(dataDir, log, routes);
       proxy = p;
       return p;
     }
@@ -271,29 +271,23 @@ mgu.run({
           if (!ok) markNotice('音频通道未就绪，先只播放画面');
         }
         if (!parked()) throw new Error(speedFresh() ? '车辆开始移动，已取消播放' : '车速信号不可用，已取消播放');
-        // B 站常返回非 443 端口的 PCDN 主机（如 *.mountaintoys.cn:4483、*.mcdn.bilivideo.cn:8082），
-        // 把本次 playurl 的视频/音频主地址和备用地址的主机+端口都告诉本机代理。
-        const urls = [pu.video.url].concat(pu.video.backup || []);
-        if (useAudio && pu.audio) urls.push(pu.audio.url, ...(pu.audio.backup || []));
-        const allow = [];
-        urls.forEach((u) => {
-          try {
-            const x = new URL(u);
-            if (x.hostname) allow.push((x.hostname + ':' + (x.port || (x.protocol === 'https:' ? '443' : '80'))).toLowerCase());
-          } catch (e) { /* 忽略无法解析的备用地址 */ }
-        });
+        // 本机媒体代理：App 用 Node https（租约 DNS，可访问 PCDN 非 443 端口）取上游流，再以普通 HTTP 给 ffmpeg。
+        // 随包 ffmpeg 构建没有 httpproxy 协议，不能通过 -http_proxy 直接访问 HTTPS。
+        const vh = { 'Referer': 'https://www.bilibili.com/video/' + v.bvid, 'User-Agent': Bili.UA };
+        const routes = { video: { urls: [pu.video.url].concat(pu.video.backup || []), headers: vh } };
+        if (useAudio && pu.audio) routes.audio = { urls: [pu.audio.url].concat(pu.audio.backup || []), headers: vh };
         let px;
-        try { px = await ensureProxy(allow); } catch (e) { throw new Error('无法启动本地 CDN 代理: ' + (e && e.message || e)); }
+        try { px = await ensureProxy(routes); } catch (e) { throw new Error('无法启动本地媒体代理: ' + (e && e.message || e)); }
         if (!st.playback || st.playback.token !== token) return;
         st.playback.phase = 'starting'; st.playback.message = '正在启动播放器…'; st.playback.audio = audioOn; st.playback.at = Date.now(); st.dirty = true;
         const req = {
           op: 'play', id: token, title: full.title || v.title || '',
-          videoUrl: pu.video.url, audioUrl: audioOn && pu.audio ? pu.audio.url : '',
-          headers: { 'Referer': 'https://www.bilibili.com/video/' + v.bvid, 'User-Agent': Bili.UA },
+          videoUrl: px.url('video'), audioUrl: audioOn ? px.url('audio') : '',
+          headers: vh,
           audioDevice: audioOn ? AUDIO_DEVICE : 'off',
           decodeWidth: dw, decodeHeight: dh, fps: Number(setting('fps', '24')) || 24,
           duration: Number(pu.timelength ? pu.timelength / 1000 : 0) || Number(full.duration) || 0,
-          startAt: 0, proxy: px.url
+          startAt: 0
         };
         const res = await player.send(req);
         if (!st.playback || st.playback.token !== token) return;

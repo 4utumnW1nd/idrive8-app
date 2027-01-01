@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const net = require('net');
+const http = require('http');
 const cp = require('child_process');
 const root = path.resolve(__dirname, '../../dist/bilibili/source/javascript');
 const repoRoot = path.resolve(__dirname, '../..');
@@ -237,52 +238,60 @@ const vrec2 = new Recorder(200, 100); vrec2.append(vrec);
 assert(vrec2.videos.has(3), 'append 应带上视频标识');
 vrec.reset(); assert.strictEqual(vrec.videos.size, 0, 'reset 应清空视频标识');
 
-/* ---------- CDN 代理：按 playurl 返回的主机+端口动态放行（支持 PCDN 非 443 端口） ---------- */
+/* ---------- 本地媒体代理：HTTP 反向代理、Range 透传、主地址失败后回退备用地址 ---------- */
+function httpGet(url, headers) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { headers: headers || {} }, (res) => {
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+  });
+}
 function testCdnProxy() {
   return new Promise((resolve, reject) => {
-    const echo = net.createServer((sock) => { sock.on('data', (d) => { try { sock.write(d); } catch (e) { /* ignore */ } }); sock.on('error', () => {}); });
-    echo.on('error', reject);
-    echo.listen(0, '127.0.0.1', () => {
-      const echoPort = echo.address().port;
-      CdnProxy.start(os.tmpdir(), { warn: () => {} }, ['127.0.0.1:' + echoPort]).then((proxy) => {
-        const target = '127.0.0.1:' + echoPort;
-        // 未放行的主机:端口必须被拒绝
-        const denied = net.connect(proxy.port, '127.0.0.1', () => {
-          denied.write('CONNECT 127.0.0.1:' + (echoPort + 1) + ' HTTP/1.1\r\nHost: x\r\n\r\n');
-        });
-        let dbuf = '';
-        denied.on('data', (d) => {
-          dbuf += d;
-          if (dbuf.indexOf('\r\n\r\n') < 0) return;
-          denied.destroy();
-          try { assert(/^HTTP\/1\.1 403/.test(dbuf), '代理应拒绝未放行主机: ' + dbuf.slice(0, 80)); }
-          catch (e) { echo.close(); proxy.close(); reject(e); return; }
-          // 放行的非 443 端口（模拟 PCDN）应建立隧道并透传数据
-          const tunnel = net.connect(proxy.port, '127.0.0.1', () => {
-            tunnel.write('CONNECT ' + target + ' HTTP/1.1\r\nHost: ' + target + '\r\n\r\n');
-          });
-          let tbuf = '', established = false, done = false;
-          const finish = (err) => {
-            if (done) return; done = true;
-            tunnel.destroy();
-            Promise.resolve(proxy.close()).then(() => echo.close(() => err ? reject(err) : resolve()), () => echo.close(() => err ? reject(err) : resolve()));
-          };
-          tunnel.on('error', (e) => finish(e));
-          tunnel.on('data', (d) => {
-            tbuf += d.toString('latin1');
-            if (!established) {
-              const i = tbuf.indexOf('\r\n\r\n');
-              if (i < 0) return;
-              if (!/^HTTP\/1\.1 200/.test(tbuf)) { finish(new Error('代理未建立隧道: ' + tbuf.slice(0, 80))); return; }
-              established = true;
-              tbuf = tbuf.slice(i + 4);
-              tunnel.write('hello-through-proxy');
-            }
-            if (tbuf.indexOf('hello-through-proxy') >= 0) finish(null);
-          });
-        });
-        denied.on('error', (e) => { try { echo.close(); } catch (e2) { /* ignore */ } try { proxy.close(); } catch (e2) { /* ignore */ } reject(e); });
-      }, (e) => { try { echo.close(); } catch (e2) { /* ignore */ } reject(e); });
+    const hits = [];
+    let seenReferer = '', seenRange = '';
+    const upstream = http.createServer((req, res) => {
+      hits.push(req.url);
+      seenReferer = String(req.headers.referer || '');
+      seenRange = String(req.headers.range || '');
+      if (req.url === '/bad') { res.writeHead(503, { 'Content-Type': 'text/plain' }); res.end('unavailable'); return; }
+      const body = 'hello-media';
+      if (req.headers.range) {
+        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Length': '5', 'Content-Range': 'bytes 0-4/11', 'Accept-Ranges': 'bytes' });
+        res.end(body.slice(0, 5));
+      } else {
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(body.length) });
+        res.end(body);
+      }
+    });
+    upstream.on('error', reject);
+    upstream.listen(0, '127.0.0.1', () => {
+      const up = 'http://127.0.0.1:' + upstream.address().port;
+      CdnProxy.start(os.tmpdir(), { warn: () => {} }, {
+        video: { urls: [up + '/bad', up + '/ok'], headers: { 'Referer': 'https://www.bilibili.com/video/BVtest', 'User-Agent': 'TestUA' } }
+      }).then(async (proxy) => {
+        try {
+          // 主地址 503 → 自动换备用地址；Range 与 Referer 原样送到上游；返回 206 与片段数据。
+          const r = await httpGet(proxy.url('video'), { Range: 'bytes=0-4' });
+          assert.strictEqual(r.status, 206, '媒体代理应透传 206: ' + r.status);
+          assert.strictEqual(r.body, 'hello', '媒体代理响应体不对: ' + r.body);
+          assert.strictEqual(r.headers['content-range'], 'bytes 0-4/11');
+          assert.deepStrictEqual(hits, ['/bad', '/ok'], '应先试主地址再回退到备用地址: ' + JSON.stringify(hits));
+          assert.strictEqual(seenReferer, 'https://www.bilibili.com/video/BVtest');
+          assert.strictEqual(seenRange, 'bytes=0-4');
+          // 未知 token → 404
+          const nf = await httpGet('http://127.0.0.1:' + proxy.port + '/media/nope');
+          assert.strictEqual(nf.status, 404);
+          await proxy.close();
+          upstream.close(() => resolve());
+        } catch (e) {
+          try { await proxy.close(); } catch (e2) { /* ignore */ }
+          upstream.close(() => reject(e));
+        }
+      }, (e) => { try { upstream.close(); } catch (e2) { /* ignore */ } reject(e); });
     });
   });
 }
@@ -320,7 +329,7 @@ async function testStateMachine() {
     }
   };
   const routeState = { connects: 0, disconnects: 0 };
-  let proxyAllow = null;
+  let proxyRoutes = null;
   function FakeRoute() {
     this.connect = () => { routeState.connects++; return Promise.resolve(true); };
     this.disconnect = () => { routeState.disconnects++; return Promise.resolve(); };
@@ -356,7 +365,7 @@ async function testStateMachine() {
     if (from === appFile && request === './bili') return { BiliClient: function () { return fake; }, UA: 'TestUA' };
     if (from === appFile && request === './player_client') return { PlayerClient: function () { return fakePlayer; }, UNREACHABLE: '播放器组件未运行' };
     if (from === appFile && request === './audio_route') return FakeRoute;
-    if (from === appFile && request === './cdn_proxy') return { start: (dir, log, allow) => { proxyAllow = allow; return Promise.resolve({ url: 'http://127.0.0.1:45999', close: () => Promise.resolve() }); } };
+    if (from === appFile && request === './cdn_proxy') return { start: (dir, log, routes) => { proxyRoutes = routes; return Promise.resolve({ url: (id) => 'http://127.0.0.1:45999/media/' + id, close: () => Promise.resolve() }); } };
     return origLoad.apply(this, arguments);
   };
   const realSetTimeout = global.setTimeout, realClearTimeout = global.clearTimeout;
@@ -428,14 +437,16 @@ async function testStateMachine() {
     await flush(12); await frame();
     assert.strictEqual(reqCount('play'), 1, '没有向播放器发送 play');
     const p1 = playerState.lastPlay;
-    assert.strictEqual(p1.videoUrl, 'https://v.example.invalid/video.m4s');
-    assert.strictEqual(p1.audioUrl, 'https://a.example.invalid/audio.m4s');
+    assert.strictEqual(p1.videoUrl, 'http://127.0.0.1:45999/media/video');
+    assert.strictEqual(p1.audioUrl, 'http://127.0.0.1:45999/media/audio');
     assert.strictEqual(p1.audioDevice, 'smartx:Media_Overlay_Converter_Source_CF_24_MONO');
     assert.strictEqual(p1.headers.Referer, 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid);
     assert(p1.decodeWidth % 2 === 0 && p1.decodeHeight % 2 === 0 && p1.decodeHeight <= 480, '解码尺寸应取偶数且不超过设置高度: ' + p1.decodeWidth + 'x' + p1.decodeHeight);
-    assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(p1.proxy), '播放请求缺少本机 CDN 代理: ' + p1.proxy);
-    assert(Array.isArray(proxyAllow) && proxyAllow.indexOf('v.example.invalid:443') >= 0 && proxyAllow.indexOf('a.example.invalid:443') >= 0,
-      'CDN 代理未收到本次 playurl 的主机+端口白名单: ' + JSON.stringify(proxyAllow));
+    assert(!p1.proxy, '媒体代理改走本机 HTTP，播放请求不应再传 proxy 字段');
+    const vh = 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid;
+    assert(proxyRoutes && proxyRoutes.video && proxyRoutes.video.urls[0] === 'https://v.example.invalid/video.m4s' &&
+      proxyRoutes.video.headers.Referer === vh, '媒体代理未收到视频上游路由/请求头: ' + JSON.stringify(proxyRoutes && proxyRoutes.video));
+    assert(proxyRoutes.audio && proxyRoutes.audio.urls[0] === 'https://a.example.invalid/audio.m4s', '媒体代理未收到音频上游路由');
     assert.strictEqual(p1.fps, 24);
     assert(routeState.connects >= 1, '没有连接音频通道');
     assert.strictEqual(playurls[0].qn, 32, '默认 480P 应请求 qn=32');

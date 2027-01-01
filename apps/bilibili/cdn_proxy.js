@@ -1,69 +1,132 @@
 'use strict';
 /**
- * 应用内的本地 HTTPS CONNECT 代理，只监听 127.0.0.1 的随机端口。
+ * 应用内的本地媒体 HTTP 代理（仅监听 127.0.0.1）。
  *
- * 车机自己的 resolver 不能解析公网域名，而 mgu-uplink 按 uid 放行并给出 DNS 服务器。
- * 应用进程用 uplink.js 的租约 DNS 解析域名，替同机上的 ffmpeg 连接 B 站 CDN：
- * 只允许 CONNECT 到 443 端口的 B 站 CDN 域名（bilivideo / hdslb / akamaized 等），TLS 由 ffmpeg 与 CDN 端到端完成，
- * 代理不接触内容。播放停止时由主进程关闭。
+ * 为什么不用 HTTP CONNECT / -http_proxy：随包的 FFmpeg 7.1.5 构建启用的协议是
+ * file,pipe,tcp,tls,http,https,crypto，没有 httpproxy；而 FFmpeg 的 TLS 协议在走代理时
+ * 会打开 "httpproxy" 协议，于是直接报 "Protocol not found"。
+ * 所以由 App 自己用 Node 的 https（带 mgu-uplink 租约 DNS）读取上游流，再以普通 HTTP 提供给 ffmpeg：
+ *   http://127.0.0.1:<port>/media/<token>
+ *
+ * token 映射到一组上游 URL（主地址 + 备用地址），按顺序重试：PCDN 节点可能返回 403/404、
+ * 端口不可达或超时，此时自动改用 B 站给的备用镜像；Range 请求原样转发，支持 ffmpeg 跳转。
  */
 const http = require('http');
-const net = require('net');
+const https = require('https');
+const { URL } = require('url');
 const uplink = require('./uplink');
 
-const ALLOW_HOST = /(^|\.)(bilivideo\.com|bilivideo\.cn|hdslb\.com|biliapi\.net|biliapi\.com|bilibili\.com|akamaized\.net|szbdyd\.com)$/i;
+const PASS_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag', 'cache-control'];
+const UPSTREAM_IDLE_MS = 20000;
 
 /**
- * allow：本次 playurl 返回的 URL 主机+端口列表（如 'cbf929o.edge.mountaintoys.cn:4483'），
- * 用于放行 B 站 PCDN 使用的非 443 端口和第三方域名；固定的 B 站域名则允许任意端口。
+ * routes: { video: { urls: [...], headers: { Referer, 'User-Agent' } }, audio: {...} }
+ * 返回 { port, url(id) -> 本机 http 地址, close() }
  */
-function start(dataDir, log, allow) {
-  const allowed = new Set((allow || []).map((s) => String(s).toLowerCase()));
+function start(dataDir, log, routes) {
   return new Promise((resolve, reject) => {
+    const tokens = {};
+    Object.keys(routes || {}).forEach((id) => {
+      const r = routes[id];
+      if (r && Array.isArray(r.urls) && r.urls.length) tokens[id] = r;
+    });
     const sockets = new Set();
+    let port = 0;
+    const urlFor = (id) => (tokens[id] ? 'http://127.0.0.1:' + port + '/media/' + id : '');
+
     const server = http.createServer((req, res) => {
-      res.writeHead(405, { 'Connection': 'close' }); res.end();
-    });
-    server.on('connect', (req, clientSock, head) => {
-      sockets.add(clientSock);
-      clientSock.on('close', () => sockets.delete(clientSock));
-      const target = String(req.url || '');
-      const i = target.lastIndexOf(':');
-      const host = i > 0 ? target.slice(0, i) : target;
-      const port = Number(i > 0 ? target.slice(i + 1) : 443) || 443;
-      const key = (host + ':' + port).toLowerCase();
-      if (!ALLOW_HOST.test(host) && !allowed.has(key)) {
-        if (log && log.warn) log.warn('bilibili: CDN proxy denied CONNECT ' + key);
-        try { clientSock.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); } catch (e) { /* ignore */ }
-        clientSock.destroy();
-        return;
+      const m = /^\/media\/([A-Za-z0-9_-]+)(?:\?.*)?$/.exec(req.url || '');
+      const route = m && tokens[m[1]];
+      if (!route || (req.method !== 'GET' && req.method !== 'HEAD')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found'); return;
       }
-      let up;
-      const lookup = uplink.lookupFor(dataDir);
-      try { up = net.connect({ host: host, port: port, lookup: lookup }); }
-      catch (e) { clientSock.destroy(); return; }
-      sockets.add(up);
-      up.on('close', () => sockets.delete(up));
-      let established = false;
-      up.on('connect', () => {
-        established = true;
-        try { clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n'); } catch (e) { up.destroy(); return; }
-        if (head && head.length) up.write(head);
-        up.pipe(clientSock);
-        clientSock.pipe(up);
-      });
-      up.on('error', (e) => {
-        if (log && log.warn) log.warn('bilibili: CDN proxy ' + host + ': ' + (e && e.message));
-        if (!established) { try { clientSock.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); } catch (e2) { /* ignore */ } }
-        clientSock.destroy();
-      });
-      clientSock.on('error', () => up.destroy());
+      const range = req.headers.range ? String(req.headers.range) : '';
+      let aborted = false, finished = false, current = null, trial = 0, started = false;
+
+      res.on('finish', () => { finished = true; });
+      req.on('aborted', () => { aborted = true; if (current) current.destroy(); });
+      res.on('close', () => { if (!finished) { aborted = true; if (current) current.destroy(); } });
+
+      function failAll(err) {
+        if (aborted) return;
+        if (!started) {
+          res.writeHead(502, { 'Content-Type': 'text/plain' }); res.end('upstream failed: ' + (err && err.message || 'error'));
+        } else {
+          try { res.destroy(); } catch (e) { /* ignore */ }
+        }
+        if (log && log.warn) log.warn('bilibili: media proxy ' + m[1] + ': ' + (err && err.message || 'failed'));
+      }
+
+      function next(err) {
+        if (aborted) return;
+        if (trial >= route.urls.length) { failAll(err); return; }
+        open(route.urls[trial++], 4, err);
+      }
+
+      function open(target, redirectsLeft, lastErr) {
+        if (aborted) return;
+        let u;
+        try { u = new URL(target); } catch (e) { next(e); return; }
+        const isHttps = u.protocol === 'https:';
+        if (!isHttps && u.protocol !== 'http:') { next(new Error('unsupported protocol ' + u.protocol)); return; }
+        const headers = {};
+        const extra = route.headers || {};
+        Object.keys(extra).forEach((k) => { if (extra[k]) headers[k] = extra[k]; });
+        headers['Accept'] = '*/*';
+        if (range) headers['Range'] = range;
+        const options = {
+          hostname: u.hostname,
+          port: Number(u.port) || (isHttps ? 443 : 80),
+          path: (u.pathname || '/') + (u.search || ''),
+          method: req.method,
+          headers: headers
+        };
+        if (isHttps) {
+          const lookup = uplink.lookupFor(dataDir);
+          if (lookup) options.lookup = lookup;           // 系统 resolver 到不了公网：用 mgu-uplink 租约 DNS。
+        }
+        const up = (isHttps ? https : http).request(options, (ures) => {
+          const status = ures.statusCode || 0;
+          const loc = ures.headers.location;
+          if (status >= 300 && status < 400 && loc && redirectsLeft > 0) {
+            ures.resume();
+            let nl;
+            try { nl = new URL(loc, u).toString(); } catch (e) { nl = loc; }
+            open(nl, redirectsLeft - 1, lastErr);
+            return;
+          }
+          if (status >= 400 && status !== 416) {
+            ures.resume();
+            next(new Error('HTTP ' + status + ' from ' + u.hostname));
+            return;
+          }
+          started = true;
+          const out = {};
+          PASS_HEADERS.forEach((k) => { if (ures.headers[k] !== undefined) out[k] = ures.headers[k]; });
+          try { res.writeHead(status, out); } catch (e) { ures.resume(); failAll(e); return; }
+          if (req.method === 'HEAD') { ures.resume(); res.end(); return; }
+          ures.on('error', (e) => { try { res.destroy(); } catch (e2) { /* ignore */ } failAll(e); });
+          ures.pipe(res);
+        });
+        current = up;
+        up.setTimeout(UPSTREAM_IDLE_MS, () => { try { up.destroy(new Error('upstream timeout')); } catch (e) { /* ignore */ } });
+        up.on('error', (e) => {
+          if (aborted) return;
+          if (!started) next(e);
+          else { try { res.destroy(); } catch (e2) { /* ignore */ } failAll(e); }
+        });
+        up.end();
+      }
+
+      next(null);
     });
+    server.on('connection', (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); });
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port;
+      port = server.address().port;
       resolve({
-        port: port, url: 'http://127.0.0.1:' + port,
+        port: port,
+        url: urlFor,
         close: () => new Promise((done) => {
           sockets.forEach((s) => { try { s.destroy(); } catch (e) { /* ignore */ } });
           sockets.clear();
@@ -74,4 +137,4 @@ function start(dataDir, log, allow) {
   });
 }
 
-module.exports = { start: start, ALLOW_HOST: ALLOW_HOST };
+module.exports = { start: start };

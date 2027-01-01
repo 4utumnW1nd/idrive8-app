@@ -3,7 +3,7 @@
   "title": "哔哩哔哩",
   "description": "浏览 B 站热门、排行榜和热搜，扫码登录账号，停车时播放视频。需安装 Bilibili Player 组件。",
   "storeLanguage": "zh-CN",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "vendor": "custom",
   "loggingId": "BILI",
   "mguHmi": ["ID8"],
