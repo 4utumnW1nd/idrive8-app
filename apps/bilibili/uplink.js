@@ -33,7 +33,12 @@ function lookupFor(dataDir) {
   return function lookup(hostname, options, cb) {
     if (typeof options === 'function') { cb = options; options = {}; }
     resolver.resolve4(hostname, (err, addrs) => {
-      if (!err && addrs && addrs.length) { cb(null, addrs[0], 4); return; }
+      if (!err && addrs && addrs.length) {
+        // B 站域名常返回多个 A 记录；固定取第一个时，个别不可达节点会让整个请求直接 EHOSTUNREACH。
+        // 随机分散到全部地址，配合 bili.js 对网络错误的短暂重试。
+        cb(null, addrs[Math.floor(Math.random() * addrs.length)], 4);
+        return;
+      }
       resolver.resolve6(hostname, (err6, addrs6) => {
         if (!err6 && addrs6 && addrs6.length) { cb(null, addrs6[0], 6); return; }
         cb(err || err6 || new Error('no address for ' + hostname));

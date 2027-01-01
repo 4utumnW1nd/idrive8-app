@@ -3,13 +3,13 @@
   "title": "哔哩哔哩",
   "description": "浏览 B 站热门、排行榜和热搜（带真实封面），扫码登录账号，停车时播放视频。需安装 Bilibili Player 组件。",
   "storeLanguage": "zh-CN",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "vendor": "custom",
   "loggingId": "BILI",
   "mguHmi": ["ID8"],
   "internet": true,
   "requires": {
-    "bilibili-player": "0.1.2"
+    "bilibili-player": "0.1.3"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.Vehicle2": {
@@ -79,6 +79,7 @@
       "label": "音频输出",
       "type": "choice",
       "default": "mix",
+      "reset": "0.3.1",
       "options": [
         ["mix", "混入音乐流（CarPlay / Android Auto）"],
         ["overlay", "叠加通道（24 kHz 单声道）"],

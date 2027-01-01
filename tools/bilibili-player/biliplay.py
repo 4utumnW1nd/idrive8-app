@@ -32,12 +32,13 @@ import struct
 import sys
 import time
 
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 MAGIC = 0x4656474D          # 'MGVF'
 NSLOT = 3
 HDR = 64
 MAX_FRAME_BYTES = 12 * 1024 * 1024
 MIX_CHANNELS = ('CarPlayMain_CF_48_STEREO', 'AndroidAutoMedia_CF_48_STEREO')
+MAX_AUDIO_RESTARTS = int(os.environ.get('BILIPLAY_AUDIO_RETRIES', '6'))
 
 
 def log(msg):
@@ -155,6 +156,10 @@ class Player:
         self.video_err = []
         self.audio_err = []
         self.audio_source = 'off'
+        self.audio_dev = 'off'
+        self.audio_t0 = 0.0
+        self.audio_epoch = 0
+        self.audio_restarts = 0
 
     # ---------- 时间与状态 ----------
     def _elapsed(self):
@@ -179,7 +184,7 @@ class Player:
             'position': round(self.position(), 3), 'duration': self.duration,
             'width': self.w, 'height': self.h, 'fps': self.fps, 'frames': self.frames,
             'audio': self.audio, 'error': self.error, 'at': int(time.time() * 1000),
-            'source': self.audio_source
+            'source': self.audio_source, 'audio_restarts': self.audio_restarts
         }
         self._write_status(st)
         return st
@@ -207,19 +212,26 @@ class Player:
             out, _ = await asyncio.wait_for(proc.communicate(), 4.0)
             j = json.loads(out.decode('utf-8', 'replace') or '{}')
             rings = j.get('rings') or []
-            active = []
+            active, present = [], []
             for r in rings:
-                if (r.get('bar') == 'smartx' and r.get('alive') and r.get('name') in MIX_CHANNELS
+                if (r.get('bar') == 'smartx' and r.get('name') in MIX_CHANNELS
                         and int(r.get('ch') or 0) == 2 and r.get('fmt') in ('h', 'i')):
-                    active.append(r.get('name'))
+                    if r.get('name') not in present:
+                        present.append(r.get('name'))
+                    if r.get('alive'):
+                        active.append(r.get('name'))
             active = [n for n in MIX_CHANNELS if n in active]
+            present = [n for n in MIX_CHANNELS if n in present]
+            # 正在播放的流优先；都暂停时只要环形缓冲存在就选它——mix 助手会等到音乐恢复后继续混入，
+            # 这样用户先开视频、后播音乐也能有声音，而不是直接判定“没有音频”。
+            preferred = (active + present)[0] if (active or present) else None
             return {
-                'ok': True, 'active': active, 'preferred': active[0] if active else None,
+                'ok': True, 'active': active, 'present': present, 'preferred': preferred,
                 'rings': [{'name': r.get('name'), 'alive': bool(r.get('alive')), 'ch': r.get('ch'), 'fmt': r.get('fmt')}
                           for r in rings if r.get('bar') == 'smartx'][:12]
             }
         except Exception as e:
-            return {'ok': False, 'error': str(e), 'active': [], 'preferred': None}
+            return {'ok': False, 'error': str(e), 'active': [], 'present': [], 'preferred': None}
 
     # ---------- ffmpeg 参数 ----------
     def _header_arg(self):
@@ -256,14 +268,15 @@ class Player:
                  '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1']
         return args
 
-    def _audio_args(self, rate, channels):
+    def _audio_args(self, rate, channels, start=None):
         r = self.req
         args = self._ffmpeg_base() + ['-headers', self._header_arg()]
         proxy = (r or {}).get('proxy') or ''
         if proxy:
             args += ['-http_proxy', proxy]
-        if self.start_media > 0.05:
-            args += ['-ss', '%.3f' % self.start_media]
+        at = self.start_media if start is None else start
+        if at > 0.05:
+            args += ['-ss', '%.3f' % at]
         args += ['-i', r['audioUrl'], '-vn', '-sn', '-dn',
                  '-ac', str(channels), '-ar', str(rate), '-f', 's16le', 'pipe:1']
         return args
@@ -314,9 +327,14 @@ class Player:
             self.error = None
             self.state = 'loading'
             self.audio = 'off'
+            self.audio_restarts = 0
             self.fw = FrameWriter(self.frame_path, w, h)
             self._touch()
-            await self._start_run()
+            self.gen += 1
+            gen = self.gen
+            await self._kill_procs()
+            if gen == self.gen:
+                await self._start_run(gen)
             return {'ok': True, 'id': self.id}
         except Exception as e:
             self.state = 'error'
@@ -329,10 +347,9 @@ class Player:
             log('play failed: %s' % e)
             raise
 
-    async def _start_run(self):
-        self.gen += 1
-        gen = self.gen
-        await self._kill_procs()
+    async def _start_run(self, gen):
+        if gen != self.gen:
+            return
         self.video_err = []
         self.audio_err = []
         # 视频
@@ -343,12 +360,10 @@ class Player:
         self._drain('video', proc.stderr)
         # 音频（可选）
         dev = self.req.get('audioDevice') or 'off'
+        self.audio_dev = dev
         if dev != 'off' and self.req.get('audioUrl'):
             try:
-                if dev.startswith('mix:'):
-                    await self._start_mix(gen, dev[4:])
-                else:
-                    await self._start_audio(gen, dev)
+                await self._start_audio_mode(gen, dev, self.start_media)
             except Exception as e:
                 self.audio = 'error'
                 self.audio_source = dev
@@ -379,11 +394,32 @@ class Player:
         t = asyncio.ensure_future(run())
         self.stderr_tasks.append(t)
 
-    async def _start_audio(self, gen, dev):
+    async def _start_audio_mode(self, gen, dev, start=None):
+        if dev.startswith('mix:'):
+            await self._start_mix(gen, dev[4:], start)
+        else:
+            await self._start_audio(gen, dev, start)
+
+    def _audio_generation(self):
+        self.audio_epoch += 1
+        self.audio_t0 = time.monotonic()
+        return self.audio_epoch
+
+    def _hold_if_paused(self, *procs):
+        if not self.paused:
+            return
+        for p in procs:
+            try:
+                os.kill(p.pid, signal.SIGSTOP)
+            except (ProcessLookupError, OSError, AttributeError):
+                pass
+
+    async def _start_audio(self, gen, dev, start=None):
         resolved = resolve_device(dev)
         rate, channels = audio_format(dev)
+        epoch = self._audio_generation()
         ffa = await asyncio.create_subprocess_exec(
-            *self._audio_args(rate, channels), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+            *self._audio_args(rate, channels, start), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
         self.audio_procs.append(ffa)
         self._drain('audio-ffmpeg', ffa.stderr)
         alsa = await asyncio.create_subprocess_exec(
@@ -391,17 +427,23 @@ class Player:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         self.audio_procs.append(alsa)
         self._drain('alsa', alsa.stderr)
+        if gen != self.gen or epoch != self.audio_epoch:
+            await self._stop_proc(ffa)
+            await self._stop_proc(alsa)
+            return
+        self._hold_if_paused(ffa, alsa)
         self.audio = 'on'
         self.audio_source = 'alsa:' + str(dev)
-        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa))
-        log('audio -> %s (%d Hz, %d ch)' % (resolved, rate, channels))
+        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, dev, epoch))
+        log('audio -> %s (%d Hz, %d ch, from %.2fs)' % (resolved, rate, channels, start or 0.0))
 
-    async def _start_mix(self, gen, channel):
+    async def _start_mix(self, gen, channel, start=None):
         """把 24 kHz 双声道 S16LE 混入正在播放的 CarPlay / Android Auto 音乐环形缓冲（48 kHz 立体声）。"""
         if channel not in MIX_CHANNELS:
             raise ValueError('unsupported music channel: ' + channel)
+        epoch = self._audio_generation()
         ffa = await asyncio.create_subprocess_exec(
-            *self._audio_args(24000, 2), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+            *self._audio_args(24000, 2, start), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
         self.audio_procs.append(ffa)
         self._drain('audio-ffmpeg', ffa.stderr)
         alsa = await asyncio.create_subprocess_exec(
@@ -409,51 +451,126 @@ class Player:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         self.audio_procs.append(alsa)
         self._drain('alsa-mix', alsa.stderr)
+        if gen != self.gen or epoch != self.audio_epoch:
+            await self._stop_proc(ffa)
+            await self._stop_proc(alsa)
+            return
+        self._hold_if_paused(ffa, alsa)
         self.audio = 'on'
         self.audio_source = 'mix:' + channel
-        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa))
-        log('audio mix -> %s (24 kHz stereo input)' % channel)
+        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, 'mix:' + channel, epoch))
+        log('audio mix -> %s (24 kHz stereo input, from %.2fs)' % (channel, start or 0.0))
 
-    async def _audio_loop(self, gen, ffa, alsa):
+    async def _audio_backoff(self, gen, epoch, delay):
+        """等待重启；期间若暂停、换视频或停止则不占用额外资源。"""
+        wait = max(0.0, float(delay))
+        while True:
+            if gen != self.gen or epoch != self.audio_epoch or self.state in ('idle', 'ended', 'error'):
+                return False
+            if self.paused:
+                await asyncio.sleep(0.1)
+                continue
+            if wait <= 0:
+                return True
+            step = min(0.1, wait)
+            await asyncio.sleep(step)
+            wait -= step
+
+    async def _audio_loop(self, gen, ffa, alsa, dev, epoch):
         try:
-            while True:
-                data = await ffa.stdout.read(32768)
-                if not data:
-                    break
-                if gen != self.gen:
-                    break
-                alsa.stdin.write(data)
-                await alsa.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as e:
-            if gen == self.gen:
-                self.audio = 'error'
-                log('audio pipe: %s' % e)
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            if gen == self.gen:
-                self.audio = 'error'
-                log('audio loop: %s' % e)
-        finally:
             try:
-                alsa.stdin.close()
-            except Exception:
+                while True:
+                    data = await ffa.stdout.read(32768)
+                    if not data:
+                        break
+                    if gen != self.gen or epoch != self.audio_epoch:
+                        return
+                    alsa.stdin.write(data)
+                    await alsa.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
                 pass
-        # 音频 ffmpeg 非零退出（例如 CDN 403）时提示，视频继续。
-        try:
-            arc = await ffa.wait()
-        except Exception:
-            arc = 0
-        if gen == self.gen and self.state not in ('idle', 'ended', 'error') and arc not in (0, None) and self.audio != 'error':
-            self.audio = 'error'
-            log('audio ffmpeg exit code %s%s' % (arc, (': ' + self.audio_err[-1]) if self.audio_err else ''))
-        try:
-            arc2 = await alsa.wait()
-        except Exception:
-            arc2 = 0
-        if gen == self.gen and self.state not in ('idle', 'ended', 'error') and arc2 not in (0, None) and self.audio != 'error':
-            self.audio = 'error'
-            log('alsa helper exit code %s%s' % (arc2, (': ' + self.audio_err[-1]) if self.audio_err else ''))
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                if gen == self.gen and epoch == self.audio_epoch:
+                    log('audio loop: %s' % e)
+            finally:
+                try:
+                    alsa.stdin.close()
+                except Exception:
+                    pass
+            # 等两个进程退出，但绝不让卡死的子进程无限阻塞后面的重启或 seek。
+            try:
+                arc = await asyncio.wait_for(ffa.wait(), 2.0)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                try:
+                    ffa.kill()
+                except Exception:
+                    pass
+                arc = -1
+            try:
+                arc2 = await asyncio.wait_for(alsa.wait(), 2.0)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                try:
+                    alsa.kill()
+                except Exception:
+                    pass
+                arc2 = -1
+            if gen != self.gen or epoch != self.audio_epoch:
+                return
+            if self.state in ('idle', 'ended', 'error'):
+                return
+            if self.duration and self.position() >= self.duration - 1.0:
+                return
+            # 视频还在播放，但音频输出意外结束（网络截断、CarPlay 音乐流重建、ALSA 异常等）：
+            # 自动从当前位置重新连接并续播，而不是让后面整段都没有声音。
+            self.audio_procs = [p for p in self.audio_procs if p is not ffa and p is not alsa and p.returncode is None]
+            now = time.monotonic()
+            if self.audio_t0 and now - self.audio_t0 > 15.0:
+                self.audio_restarts = 0
+            self.audio_restarts += 1
+            tail = (' ' + self.audio_err[-1]) if self.audio_err else ''
+            if self.audio_restarts > MAX_AUDIO_RESTARTS:
+                self.audio = 'error'
+                log('audio stopped after %d restarts (ffmpeg %s, alsa %s)%s' % (self.audio_restarts, arc, arc2, tail))
+                self._touch()
+                return
+            delay = min(2.0, 0.4 * self.audio_restarts)
+            log('audio ended early (ffmpeg %s, alsa %s); restart %d/%d in %.1fs%s' % (
+                arc, arc2, self.audio_restarts, MAX_AUDIO_RESTARTS, delay, tail))
+            self.audio = 'on'
+            if not await self._audio_backoff(gen, epoch, delay):
+                return
+            if gen != self.gen or epoch != self.audio_epoch:
+                return
+            pos = self.position()
+            newdev = dev
+            if dev.startswith('mix:'):
+                try:
+                    probe = await asyncio.wait_for(self.probe_mix(), 5.0)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    probe = None
+                if gen != self.gen or epoch != self.audio_epoch:
+                    return
+                if probe and probe.get('preferred'):
+                    newdev = 'mix:' + str(probe['preferred'])
+            try:
+                await self._start_audio_mode(gen, newdev, pos)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                self.audio = 'error'
+                self.audio_source = newdev
+                log('audio restart failed: %s' % e)
+                self._touch()
+        except asyncio.CancelledError:
+            return
 
     async def _video_loop(self, gen, proc):
         fsize = self.w * self.h * 3 // 2
@@ -549,16 +666,30 @@ class Player:
             to = min(max(0.0, to), self.duration)
         else:
             to = max(0.0, to)
+        log('seek -> %.2fs' % to)
         # 先停掉旧的 ffmpeg（终止进程可能耗时），再开始新一段的计时；否则 kill 的时间会被算成播放进度。
         self.gen += 1
-        await self._kill_procs()
+        gen = self.gen
+        self.audio_epoch += 1
         self.start_media = to
         self.run_elapsed = 0.0
         self.run_clock = time.monotonic()
         self.paused = False
         self.state = 'loading'
+        self.audio_restarts = 0
         self._touch()
-        await self._start_run()
+        await self._kill_procs()
+        if gen != self.gen:
+            return {'ok': True}
+        try:
+            await self._start_run(gen)
+        except Exception as e:
+            if gen == self.gen:
+                self.state = 'error'
+                self.error = str(e)
+                self._touch()
+            log('seek failed: %s' % e)
+            return {'ok': False, 'error': str(e)}
         return {'ok': True}
 
     async def stop(self):
@@ -584,6 +715,7 @@ class Player:
         return {'ok': True}
 
     async def _kill_audio(self):
+        self.audio_epoch += 1
         procs = list(self.audio_procs)
         for p in procs:
             await self._stop_proc(p)
@@ -591,8 +723,10 @@ class Player:
         if self.audio_task is not None and not self.audio_task.done():
             self.audio_task.cancel()
         self.audio_task = None
+        self.audio = 'off'
 
     async def _kill_procs(self):
+        self.audio_epoch += 1
         procs = list(self.audio_procs)
         self.audio_procs = []
         if self.video_proc is not None:
@@ -617,14 +751,16 @@ class Player:
         except (ProcessLookupError, OSError):
             pass
         try:
-            await asyncio.wait_for(p.wait(), 2.0)
+            await asyncio.wait_for(p.wait(), 0.6)
         except asyncio.TimeoutError:
             try:
                 p.kill()
             except Exception:
                 pass
             try:
-                await p.wait()
+                await asyncio.wait_for(p.wait(), 0.6)
+            except asyncio.TimeoutError:
+                log('child pid %s did not exit after SIGKILL; continuing' % p.pid)
             except Exception:
                 pass
 

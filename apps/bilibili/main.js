@@ -12,6 +12,7 @@
  * 安全：只有拿到新鲜车速信号且车速 ≤ 0.5 km/h 时才允许开始/恢复视频；行驶中自动暂停，信号丢失按不允许处理。
  */
 const path = require('path');
+const fs = require('fs');
 const qr = require('./kit/qr');
 const mgu = require('./kit/mgu');
 const UI = require('./ui');
@@ -36,7 +37,7 @@ const PLAYER_START_GRACE_MS = 2500;
 const QUALITY = { '480': { qn: 32, height: 480 }, '720': { qn: 64, height: 720 }, '1080': { qn: 80, height: 1080 } };
 
 function emptyList() { return { items: [], loading: false, error: null, page: 0, apiPage: 0, at: 0, keyword: '', done: false }; }
-function emptyLogin() { return { status: 'idle', qrUrl: '', qrKey: '', matrix: null, user: null, error: null, busy: false }; }
+function emptyLogin() { return { status: 'idle', qrUrl: '', qrKey: '', matrix: null, user: null, error: null, busy: false, offline: false, lastTry: 0 }; }
 function even(n) { n = Math.round(n); return n - (n % 2); }
 function pickNum(v, member) {
   if (typeof v === 'number') return v;
@@ -56,7 +57,40 @@ mgu.run({
   async start(ctx) {
     const log = ctx.log || console;
     const dataDir = ctx.dataDir || process.cwd();
-    const client = new Bili.BiliClient({ log: log, dataDir: dataDir, cookieFile: path.join(dataDir, 'cookies.json') });
+    // 登录信息写到 ctx.dataDir；车机上再镜像一份到 OAP 应用主目录的 data/（更新应用包时也不容易被替换）。
+    const stateDirs = [];
+    function addStateDir(d) { if (d && stateDirs.indexOf(d) < 0) stateDirs.push(d); }
+    addStateDir(dataDir);
+    try {
+      const alt = path.resolve(__dirname, '..', '..', 'data');
+      if (alt !== dataDir && fs.existsSync(alt)) {
+        try { fs.accessSync(alt, fs.constants.W_OK); addStateDir(alt); } catch (e) { /* 只读或不存在时忽略。 */ }
+      }
+    } catch (e) { /* 忽略。 */ }
+    const cookieFiles = stateDirs.map((d) => path.join(d, 'cookies.json'));
+    function saveProfile(user) {
+      const data = JSON.stringify({ savedAt: Date.now(), user: user || null });
+      stateDirs.forEach((d) => {
+        try {
+          const f = path.join(d, 'bilibili_user.json'), tmp = f + '.tmp';
+          fs.writeFileSync(tmp, data, { encoding: 'utf8', mode: 0o600 });
+          fs.renameSync(tmp, f);
+        } catch (e) { /* 忽略：下次可重新登录。 */ }
+      });
+    }
+    function readProfile() {
+      for (let i = 0; i < stateDirs.length; i++) {
+        try {
+          const j = JSON.parse(fs.readFileSync(path.join(stateDirs[i], 'bilibili_user.json'), 'utf8'));
+          if (j && j.user && j.user.uname) return j.user;
+        } catch (e) { /* 尝试下一处。 */ }
+      }
+      return null;
+    }
+    function removeProfile() {
+      stateDirs.forEach((d) => { try { fs.unlinkSync(path.join(d, 'bilibili_user.json')); } catch (e) { /* 忽略。 */ } });
+    }
+    const client = new Bili.BiliClient({ log: log, dataDir: dataDir, cookieFile: cookieFiles[0], cookieFiles: cookieFiles });
     client.load();
     const player = new Player.PlayerClient({ log: log });
     const route = new OverlayRoute(ctx.signals, log, dataDir);
@@ -78,6 +112,13 @@ mgu.run({
       covers: {},
       dirty: true
     };
+    // 上次登录的 Cookie + 用户名：重启后先按“已保存登录”显示，网络恢复后确认；
+    // 即使确认请求暂时失败，也不会把用户赶回扫码页。
+    const savedUser = readProfile();
+    const hadCookies = !!(client.jar && client.jar.loggedIn && client.jar.loggedIn());
+    if (hadCookies) { st.login.status = 'checking'; if (savedUser) st.login.user = savedUser; }
+    log.info('bilibili: dataDir=' + dataDir + (stateDirs.length > 1 ? ' (+' + stateDirs.slice(1).join(',') + ')' : '') +
+      ' cookies=' + (hadCookies ? 'loaded' : 'none') + ' profile=' + (savedUser ? 'loaded' : 'none'));
     // 封面：当前页面 5 个可见视频各占一个图像槽；下载/解码失败时界面用渐变占位图。
     const coverCache = new Cover.CoverCache({
       dataDir: dataDir, log: log, covers: st.covers,
@@ -289,14 +330,23 @@ mgu.run({
       if (st.playback) await stopPlayback();
       const token = v.bvid + '-' + (++playSeq);
       st.playback = { bvid: v.bvid, token: token, phase: 'preparing', position: 0, duration: Number(v.duration) || 0,
-        message: '正在获取播放地址…', pausedBy: null, audio: false, at: Date.now() };
+        message: '正在获取播放地址…', pausedBy: null, audio: false, audioError: false, at: Date.now() };
       st.audioRouteReady = false;
       st.dirty = true;
+      const t0 = Date.now();
       try {
         if (!d.full) await reloadDetail();
         const full = d.full || v;
         if (!full.cid) throw new Error('缺少视频 cid，无法获取播放地址');
         const q = QUALITY[String(setting('quality', '480'))] || QUALITY['480'];
+        const audioPref = String(setting('audio', 'mix'));
+        // 音乐流探测与 playurl 并行，省掉启动时约 0.6 秒的串行等待。
+        let probePromise = null;
+        if (audioPref === 'mix') {
+          probePromise = player.send({ op: 'audio_probe' }).catch((e) => {
+            log.warn('bilibili: audio probe: ' + (e && e.message || e)); return null;
+          });
+        }
         const pu = await client.playurl(v.bvid, full.cid, q.qn);
         if (!st.playback || st.playback.token !== token) return;
         if (!pu.video || !pu.video.url) throw new Error('该视频没有可用的视频流');
@@ -306,16 +356,18 @@ mgu.run({
         if (dh > 2048) dh = 2048;
         if (dw > 2048) dw = 2048;
         // 音频模式：默认 mix（混入正在播放的 CarPlay / Android Auto 音乐流，48 kHz 立体声效果，不压低音乐）。
-        // 探测不到活动音乐流时回退叠加通道（24 kHz 单声道，走音频管理器 1048→1024）；overlay 设置则直接走叠加通道。
-        const audioPref = String(setting('audio', 'mix'));
+        // 探测不到活动音乐流时不再自动回退叠加通道：本车（以及模拟声浪）的叠加通道无法出声，
+        // 以前那 20 秒一次的 AM connect 只会制造“是不是在等音频通道”的假象。要叠加请在设置里明确选择 overlay。
         let useAudio = false, mixChannel = null;
         if (audioPref !== 'off' && pu.audio && pu.audio.url) {
-          useAudio = true;
           if (audioPref === 'mix') {
-            let probe = null;
-            try { probe = await player.send({ op: 'audio_probe' }); } catch (e) { log.warn('bilibili: audio probe: ' + (e && e.message || e)); }
+            let probe = probePromise ? await probePromise : null;
             if (!st.playback || st.playback.token !== token) return;
             if (probe && probe.ok && probe.preferred && /^[A-Za-z0-9_]+$/.test(String(probe.preferred))) mixChannel = String(probe.preferred);
+            if (probe && probe.ok === false) log.warn('bilibili: audio probe failed: ' + (probe.error || 'unknown'));
+            useAudio = !!mixChannel;
+          } else {
+            useAudio = true;
           }
         }
         const audioOn = !!useAudio;
@@ -327,16 +379,20 @@ mgu.run({
             markNotice('音频将混入当前 ' + (mixChannel.indexOf('CarPlay') >= 0 ? 'CarPlay' : 'Android Auto') + ' 音乐流');
           } else {
             st.playback.message = '正在连接音频通道（约需数秒）…'; st.dirty = true;
-            markNotice(audioPref === 'mix' ? '未检测到正在播放的音乐流，改用叠加通道' : '正在连接音频通道（约需数秒）…');
+            markNotice('正在连接音频通道（约需数秒）…');
             beginAudioRoute(token);
           }
+        } else if (audioPref === 'mix' && pu.audio && pu.audio.url) {
+          st.playback.audio = false;
+          st.playback.message = '未检测到 CarPlay / Android Auto 音乐流';
+          markNotice('未检测到正在播放的音乐流；本次仅播放画面（先播放 CarPlay 音乐后再重试，或改选叠加通道）');
         }
         if (!parked()) throw new Error(speedFresh() ? '车辆开始移动，已取消播放' : '车速信号不可用，已取消播放');
         // 本机媒体代理：App 用 Node https（租约 DNS，可访问 PCDN 非 443 端口）取上游流，再以普通 HTTP 给 ffmpeg。
         // 随包 ffmpeg 构建没有 httpproxy 协议，不能通过 -http_proxy 直接访问 HTTPS。
         const vh = { 'Referer': 'https://www.bilibili.com/video/' + v.bvid, 'User-Agent': Bili.UA };
-        const routes = { video: { urls: [pu.video.url].concat(pu.video.backup || []), headers: vh } };
-        if (useAudio && pu.audio) routes.audio = { urls: [pu.audio.url].concat(pu.audio.backup || []), headers: vh };
+        const routes = { video: { urls: [pu.video.url].concat(pu.video.backup || []), headers: vh, connectMs: 8000, stallMs: 9000 } };
+        if (useAudio && pu.audio) routes.audio = { urls: [pu.audio.url].concat(pu.audio.backup || []), headers: vh, connectMs: 8000, stallMs: 6000 };
         let px;
         try { px = await ensureProxy(routes); } catch (e) { throw new Error('无法启动本地媒体代理: ' + (e && e.message || e)); }
         if (!st.playback || st.playback.token !== token) return;
@@ -354,6 +410,8 @@ mgu.run({
         if (!st.playback || st.playback.token !== token) return;
         if (!res || !res.ok) throw new Error((res && res.error) || '播放器没有响应');
         st.playback.width = dw; st.playback.height = dh; st.playback.at = Date.now();
+        log.info('bilibili: play ' + v.bvid + ' in ' + (Date.now() - t0) + ' ms; audio=' +
+          (useAudio ? (mixChannel ? 'mix:' + mixChannel : 'overlay') : 'off'));
       } catch (e) {
         const cur = st.playback;
         if (cur && cur.token === token) {
@@ -408,10 +466,21 @@ mgu.run({
       if (pb.phase !== 'playing' && pb.phase !== 'starting') return;
       const dur = pb.duration || 0;
       const to = Math.max(0, Math.min(dur > 0 ? dur : 1e9, (pb.position || 0) + delta));
+      const prevPhase = pb.phase;
+      // 先切到“正在跳转/缓冲”状态：daemon 重启音频/视频的两个 ffmpeg 需要一点时间，
+      // 旧版本会在这段时间继续显示上一帧，看起来就像画面卡死。
+      pb.phase = 'starting'; pb.position = to; pb.message = '正在跳转…'; st.dirty = true;
       const res = await player.send({ op: 'seek', to: to });
       if (currentPlayback() !== pb) return;
-      if (res && res.ok) { pb.position = to; pb.phase = 'starting'; pb.message = '正在跳转…'; }
-      else markNotice((res && res.error) || '跳转失败');
+      if (res && res.ok) {
+        pb.message = '正在跳转…';
+      } else if (res && res.unreachable) {
+        pb.phase = 'error'; pb.message = res.error || '跳转超时';
+        markNotice(res.error || '跳转失败');
+      } else {
+        pb.phase = prevPhase; pb.message = '';
+        markNotice((res && res.error) || '跳转失败');
+      }
       st.dirty = true;
     }
 
@@ -445,10 +514,22 @@ mgu.run({
         }
       }
       if (s.audio === 'error' && pb.audio) {
-        pb.audio = false; pb.message = '音频输出失败，仅播放画面';
+        pb.audio = false; pb.audioError = true; pb.message = '音频输出失败，仅播放画面';
         stopAudioRouteRetry();
         st.audioRouteReady = false;
         route.disconnect().catch(() => {});
+      }
+      // 之后若跳转/重试让守护进程重新把音频拉起来（status.audio 回到 on），同步恢复应用侧状态。
+      if (s.audio === 'on' && (!pb.audio || pb.audioError)) {
+        pb.audio = true; pb.audioError = false; pb.message = '';
+        const src = String(s.source || '');
+        if (src.indexOf('mix:') === 0) {
+          st.audioRouteReady = true;
+        } else if (src.indexOf('alsa:') === 0) {
+          st.audioRouteReady = false;
+          beginAudioRoute(pb.token);
+        }
+        st.dirty = true;
       }
     }
 
@@ -541,7 +622,12 @@ mgu.run({
         if (r.state === 'ok') {
           L.status = 'ok'; L.matrix = null; L.qrUrl = ''; L.qrKey = ''; st.dirty = true;
           const nav = await client.nav();
-          if (nav.isLogin) { L.user = nav; L.status = 'ok'; markNotice('登录成功：' + nav.uname); }
+          if (nav.isLogin) {
+            L.user = nav; L.status = 'ok'; L.offline = false; L.error = null;
+            saveProfile(nav);
+            if (client.save) { try { client.save(); } catch (e) { /* 忽略。 */ } }
+            markNotice('登录成功：' + nav.uname);
+          }
           else { L.status = 'error'; L.error = '登录状态确认失败，请点击二维码重试'; }
           st.dirty = true; return;
         }
@@ -550,7 +636,9 @@ mgu.run({
         if (r.state === 'error') { L.status = 'error'; L.error = r.message || '登录失败'; st.dirty = true; return; }
         scheduleQr();
       } catch (e) {
-        L.status = 'error'; L.error = friendly(e);
+        L.error = friendly(e);
+        if (client.jar && client.jar.loggedIn && client.jar.loggedIn()) { L.status = 'offline'; L.offline = true; }
+        else L.status = 'error';
         log.warn('bilibili: qr poll: ' + (e && e.stack || e));
         st.dirty = true;
       }
@@ -559,24 +647,41 @@ mgu.run({
     async function ensureLogin(forceQr) {
       const L = st.login;
       if (L.busy) return;
-      L.busy = true; st.dirty = true;
+      L.busy = true; L.lastTry = Date.now(); st.dirty = true;
+      const had = !!(client.jar && client.jar.loggedIn && client.jar.loggedIn());
       try {
         const nav = await client.nav();
-        if (nav.isLogin) { L.user = nav; L.status = 'ok'; L.matrix = null; L.qrUrl = ''; L.qrKey = ''; stopQr(); }
-        else {
-          L.user = null;
-          const needQr = forceQr || L.status === 'idle' || L.status === 'ok' || L.status === 'expired' || L.status === 'error';
-          if (needQr) await startQr();
+        if (nav.isLogin) {
+          L.user = nav; L.status = 'ok'; L.offline = false; L.error = null;
+          L.matrix = null; L.qrUrl = ''; L.qrKey = ''; stopQr();
+          saveProfile(nav);
+          if (client.save) { try { client.save(); } catch (e) { /* 忽略。 */ } }
         }
-      } catch (e) { L.status = 'error'; L.error = friendly(e); log.warn('bilibili: login check: ' + (e && e.stack || e)); }
+        else {
+          L.user = null; L.offline = false; L.status = 'idle';
+          if (had && client.logout) { try { client.logout(); } catch (e) { /* 忽略。 */ } }
+          removeProfile();
+          await startQr();
+        }
+      } catch (e) {
+        L.error = friendly(e);
+        if (had || L.user) {
+          // 网络暂时不可用时保留已保存的登录状态，界面显示资料并自动重试；不要退回扫码页。
+          L.status = 'offline'; L.offline = true;
+          log.warn('bilibili: login check offline: ' + (e && e.stack || e));
+        } else {
+          L.status = 'error';
+          log.warn('bilibili: login check: ' + (e && e.stack || e));
+        }
+      }
       L.busy = false; st.dirty = true;
     }
 
     function enterMine() {
       const L = st.login;
       st.dirty = true;
-      if (L.user) return;
       if (L.status === 'wait' || L.status === 'scan') { scheduleQr(100); return; }
+      if (L.user && L.status === 'ok') return;
       if (L.status === 'loading' || L.busy) return;
       ensureLogin();
     }
@@ -584,6 +689,7 @@ mgu.run({
     function logout(now) {
       if (st.logoutArmedUntil && st.logoutArmedUntil > now) {
         client.logout();
+        removeProfile();
         st.logoutArmedUntil = 0;
         st.login = emptyLogin();
         markNotice('已退出登录');
@@ -603,7 +709,7 @@ mgu.run({
         if (st.searchView === 'results') loadList('search', true); else ensureHot(true);
       } else if (st.tab === 'mine') {
         const L = st.login;
-        if (L.user) { L.user = null; L.status = 'idle'; }
+        if (L.user) L.status = 'checking'; else L.status = 'idle';
         ensureLogin(true);
       }
     }
@@ -651,6 +757,9 @@ mgu.run({
       if (gate !== st.speedGateOn) { st.speedGateOn = gate; st.dirty = true; }
       if (st.playback) { pollPlayer(false); motionCheck(); }
       coverCache.sync(UI.visibleCovers(st));
+      const LG = st.login;
+      if (st.tab === 'mine' && !st.detail && (LG.status === 'checking' || LG.status === 'offline') &&
+        !LG.busy && now - (LG.lastTry || 0) > 5000) ensureLogin();
       const interval = st.playback ? 450 : 900;
       if (!st.dirty && now - lastDraw < interval) return undefined;
       const cv = ctx.canvas(UI.W, UI.H);

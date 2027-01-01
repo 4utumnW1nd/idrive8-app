@@ -95,10 +95,12 @@ function decodeCover(buf) {
 }
 
 function defaultFetch(url, dataDir) {
-  return rawGet(url, {
+  const opts = {
     'Referer': 'https://www.bilibili.com/', 'User-Agent': Bili.UA || 'Mozilla/5.0',
     'Accept': 'image/jpeg,image/*;q=0.8'
-  }, uplink.lookupFor(dataDir), 3);
+  };
+  const once = () => rawGet(url, opts, uplink.lookupFor(dataDir), 3);
+  return once().catch(() => new Promise((resolve) => setTimeout(resolve, 350)).then(once));
 }
 
 class CoverCache {

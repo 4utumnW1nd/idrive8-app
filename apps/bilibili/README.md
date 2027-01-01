@@ -5,7 +5,7 @@
 0.3 起参考第三方大屏客户端 [blbl](https://github.com/cat3399/blbl) 重做：深炭灰底、左侧竖排图标导航、
 顶部居中标签、圆角封面卡片网格与真实 B 站封面。
 
-> **阶段状态：0.3.0。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
+> **阶段状态：0.3.1。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
 > 0.2.1 新增「车速限制」设置，可在车辆未启动（无车速信号）或行驶中时关闭车速检测播放视频；
 > 0.2.2 修复中文发虚：字库改为 40px，界面中文逻辑字号限制在 30 以内；
 > 0.2.3 修复“视频解码中断（ffmpeg 退出码 8）”：B 站 playurl 会优先返回非 443 端口的 PCDN 主机
@@ -20,14 +20,20 @@
 > 0.2.6 新增默认「混入音乐流」音频模式（叠加通道在部分车机上无法出声，模拟声浪也只能与 CarPlay 一起放）：
 > 守护进程用 `alsa_play.py rings` 探测正在播放的 CarPlay / Android Auto 音乐流，命中时音频 ffmpeg 输出 24 kHz 双声道
 > S16LE，由 `alsa_play.py mix` 升到 48 kHz 并混入该 SmartX 音乐环形缓冲；不建立音频管理器连接、不压低音乐；
-> 探测不到活动音乐流时回退叠加通道。**Bilibili Player 工具需升到 0.1.2**（`app.json` 的 `requires` 已同步）。
+> 探测不到活动音乐流时回退叠加通道（0.3.1 起已取消自动回退）。**Bilibili Player 工具需升到 0.1.2**（`app.json` 的 `requires` 已同步）。
 > 0.3.0 重做界面并加入真实封面：左侧图标导航 + 顶部居中标签 + 5 张圆角封面卡片（播放量/弹幕/时长角标、
 > 两行标题、UP 主与日期）；封面由 App 用 Node https（租约 DNS）取 B 站 `@480w_270h_1c.jpg` 缩放图，
 > 经 `jpeg.js`（纯 JS JPEG 解码）解码后通过 Kit 图像槽绘制，失败时回退到自绘渐变封面。为支持原生渲染器的
 > 圆角图片，Kit 的 `mgu-render/1` 客户端补上了 `IMAGE(10)` 上传（预乘 RGBA）与 op 18 布局转换。
-> **尚未在车机或模拟器上运行。** 已在电脑上通过：离线界面预览、完整入口状态机（假客户端/假播放器/假音频路由）、
-> 以及真实 `biliplay.py` 守护进程的集成测试（TCP 控制、假 ffmpeg、临时帧文件）。
-> 实车解码性能、音频是否可听、Store 对工具组件的安装都还需要上车验证。
+> 0.3.1 根据实车 0.3.0 反馈修复：本地媒体代理在播放/缓冲的回压期间会冻结停顿计时、不再误杀上游，
+> 上游中途断开或停顿时按已转发字节 Range 续传到备用地址；`mix` 模式探测不到 CarPlay/Android Auto 音乐流时
+> **不再自动改走叠加通道**（本车叠加通道无法出声），只播放画面并提示；跳转前先显示“正在缓冲”，守护进程的
+> 进程终止与跳转重启有超时；登录 Cookie 与用户名保存到 `ctx.dataDir` 并镜像到 OAP `data/`，重启后显示“正在确认登录状态”
+> 并自动确认，网络失败时保留已保存登录而不是退回扫码页；守护进程在音频输出意外结束后从当前进度自动重连
+> （CarPlay 音乐流重建会重新探测通道）。**Bilibili Player 工具需升到 0.1.3**。
+> `audio` 设置带 `reset: "0.3.1"`，过去版本保存下来的“叠加通道”会一次性重置回默认的混入音乐流；
+> 如果确实要叠加，请在设置里重新选择。
+> 已在实车（iDrive 8，0.3.0）验证安装、界面、封面与播放；0.3.1 的上述修复仍需上车复测。
 
 ## 预览（电脑离屏渲染，非车机实拍）
 
@@ -38,6 +44,7 @@
 ![播放中](../../docs/screens/bilibili-detail-playing.png)
 ![行驶中暂停](../../docs/screens/bilibili-detail-paused.png)
 ![扫码登录](../../docs/screens/bilibili-mine-qr.png)
+![离线保留登录](../../docs/screens/bilibili-mine-offline.png)
 
 ## 功能
 
@@ -46,7 +53,7 @@
 | 热门 | 热门视频每页 5 张封面卡片；「下一组」翻页并自动取下一批接口数据 |
 | 排行 | 全区排行榜 100 条，每页 5 条，循环翻页 |
 | 搜索 | 热搜词（10 条）→ 点按查看搜索结果；结果页「返回」回到热搜。还没有屏幕键盘 |
-| 我的 | B 站客户端扫码登录、显示用户名/大会员、二次确认退出；Cookie 存在应用数据目录 |
+| 我的 | B 站客户端扫码登录、显示用户名/大会员、二次确认退出；Cookie 与用户名存在 `ctx.dataDir` 并镜像到 OAP `data/`，重启后自动确认并保留登录资料 |
 | 视频详情/播放 | 左侧 16:9 大视频区（未播放时显示封面），右侧标题/UP 主/播放·弹幕·点赞/简介；播放/暂停、±15 秒跳转、进度条与时间；点视频区域切换暂停；右上「暂停/重播/重试/继续」按钮 |
 | 安全门 | 默认开启：视频只在**新鲜车速信号且 ≤ 0.5 km/h** 时允许开始或继续；行驶中自动暂停；信号丢失按不允许处理 |
 | 设置 | **车速限制**（默认开启；关闭后跳过车速检测，未启动无信号或行驶中也能播放）、视频清晰度（480P/720P/1080P）、播放帧率（15/24/30）、音频输出（混入音乐流/叠加通道/关闭）、配色、布局、渲染方式 |
@@ -73,8 +80,9 @@
 App (OAP Node 8, uid 应用)
  ├─ bili.js         获取 playurl：选 AVC 视频流 + 音频流；请求使用 mgu-uplink 租约 DNS（uplink.js）
  ├─ cdn_proxy.js    仅监听 127.0.0.1 的本地 HTTP 媒体代理：App 用 Node https（租约 DNS）读取本次 playurl 的
- │                  视频/音频主地址，4xx/超时自动回退备用地址，再以 http://127.0.0.1:<port>/media/<id> 提供给 ffmpeg；透传 Range
- ├─ audio_route.js  叠加通道/回退：通过音频管理器把 1048 OAPGenericOverlay 接到 1024 MediaSink_Front；后台等待 CS_CONNECTED 并重试
+ │                  视频/音频主地址与备用地址（优先 upos/443 镜像）；回压期间暂停上游并冻结停顿计时；上游
+ │                  中途断开/停顿按已发送字节 Range 续传到下一个地址；最终失败时断开连接而不是以 EOF 收尾
+ ├─ audio_route.js  叠加通道：通过音频管理器把 1048 OAPGenericOverlay 接到 1024 MediaSink_Front；后台等待 CS_CONNECTED 并重试
  ├─ player_client.js  /run/bilibili-player/ctl.sock，一行一个 JSON
  └─ mgu-render 视频协议：ctx.video(1, '/dev/shm/mgu-video-bili') + Recorder.video() → VIDEO op 19
 
@@ -84,25 +92,28 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
  ├─ 音频 ffmpeg：URL → S16LE →
  │    mix：24 kHz 双声道 → alsa_play.py mix → 混入 CarPlayMain / AndroidAutoMedia 的 48 kHz 音乐环形缓冲
  │    overlay：24 kHz 单声道 → alsa_play.py play → plug:smartx:<叠加通道>
+ ├─ 音频输出意外结束（网络截断、音乐流重建、ALSA 异常）时从当前进度自动重连，最多 6 次（指数退避）
  └─ 暂停 = 停止读取 + SIGSTOP；继续 = SIGCONT；跳转 = 用 -ss 重启 ffmpeg
 ```
 
 - 应用声明 `"internet": true`；MGU Store 构建写入 `mguInternet: true`，`mgu-uplink` 按应用 uid 放行并写租约。
 - 系统 resolver 不能解析公网域名：B 站 API 的 HTTPS 请求与本地媒体代理都用 `uplink.json` / `lease.json` 里的 DNS 服务器
- （`dns.Resolver.setServers`）。`bili.js` 的 `https.request` 传入自定义 `lookup`。
+ （`dns.Resolver.setServers`）。`bili.js` 的 `https.request` 传入自定义 `lookup`；B 站域名返回多个 A 记录时随机选一个，
+ 对 EHOSTUNREACH 等瞬时网络错误重试 2 次（不重试超时/业务错误）。
 - 解码服务以 root 运行，写 `/dev/shm/mgu-video-bili`（mgu-render 允许 root 拥有的帧文件）。它自己**不**直连外网：
   ffmpeg 只访问 App 在本机 127.0.0.1 启动的 HTTP 媒体代理，不自带 DNS/代理；联网由 App 的 uid 完成。
 - 音频模式（设置 → 音频输出，默认 **混入音乐流**）：
   - **mix（默认）**：App 播放前经播放器 `audio_probe`（`alsa_play.py rings`）检查
     `/dev/shm/smartx_CarPlayMain_CF_48_STEREO_p_ringbuffer` 与 `..._AndroidAutoMedia_CF_48_STEREO_...` 是否在推进
-    （即音乐正在播放）；命中则 `alsa_play.py mix <通道> 24000` 把 24 kHz 立体声 PCM 升采样到 48 kHz，实时混入音乐
+    （即音乐正在播放）；正在播放的流优先，都暂停时只要环形缓冲存在也会选中（0.3.1 起，`present` 回退），
+    音乐恢复后继续出声。命中则 `alsa_play.py mix <通道> 24000` 把 24 kHz 立体声 PCM 升采样到 48 kHz，实时混入音乐
     环形缓冲。不需要音频管理器连接，不压低音乐，音量跟随音乐。**需要 CarPlay / Android Auto 正在播放音频**；
-    未探测到活动音乐流时自动回退叠加通道并提示。
-  - **overlay（回退/调试）**：`alsa_play.py`（复制自 `tools/iconix-audiod/alsa_play.py`）写 `plug:smartx:<叠加通道>`，
+    未探测到活动音乐流时本次不带音频、只播放画面并提示（0.3.1 起不再自动改走叠加通道）。
+  - **overlay（需手动选择）**：`alsa_play.py`（复制自 `tools/iconix-audiod/alsa_play.py`）写 `plug:smartx:<叠加通道>`，
     `audio_route.js` 按 `car_route.js` 的 overlay 路由把 1048 叠加音源接到 1024 前排输出；连接（实车约 6 秒）期间
     车机会压低原音乐，停止/结束时断开恢复；**24 kHz 单声道**。与 iconix_sounds 一样先订阅
     `volumeChanged / mainVolumeChanged / sinkVolumeChanged`；连接在后台等待 `CS_CONNECTED` 并重试，不阻塞画面，
-    未就绪时显示“音频连接中…”。部分车机（包括模拟声浪）此通道无法出声，仅作回退。
+    未就绪时显示“音频连接中…”。部分车机（包括模拟声浪）此通道无法出声，所以默认不再自动回退到这里。
   - **off**：仅画面。
 - 应用在播放期间每 450 ms 轮询一次 `status`；每帧重绘时间隔 ≤450 ms，保证渲染器保活（>3 秒静默会被隐藏）。
 
@@ -110,11 +121,13 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 
 1. 详情页点击「播放」→ 先检查渲染器 `video` 能力；「车速限制」开启时再检查车速信号新鲜且停车（关闭后跳过这两项）。
 2. `playurl(bvid, cid, qn)`：清晰度设置映射到 qn（480→32、720→64、1080→80）；未登录实际只能拿到 480P/360P。
+   `audio_probe` 与 `playurl` 并行执行，省掉约 0.6 秒的串行等待。
 3. 计算解码尺寸：`decodeHeight = min(视频流高度, 清晰度高度)`，宽高取偶数；分辨率上限 2048，且需满足 mgu-render 的
    单帧 ≤ 12 MiB 限制。
-4. 音频模式为 mix（默认）时先 `audio_probe`：有活动 CarPlay/AndroidAuto 音乐流则用 `mix:<通道>` 启动音频解码；
-   没有则回退叠加通道（后台 `route.connect(20000)` 并每 2.5 秒重试，不阻塞画面，左上角显示“音频连接中…”，就绪后消失）。
-   音频模式为 overlay 时直接走叠加通道；off 时不带音频。
+4. 音频模式为 mix（默认）时看 `audio_probe` 结果：有活动 CarPlay/AndroidAuto 音乐流则用 `mix:<通道>` 启动音频解码；
+   没有则本次 `audioDevice=off`，只播放画面并提示“先播放 CarPlay 音乐后再重试，或改选叠加通道”。
+   音频模式为 overlay 时才走叠加通道（后台 `route.connect(20000)` 并每 2.5 秒重试，不阻塞画面，左上角显示“音频连接中…”，
+   就绪后消失）；off 时不带音频。
 5. 启动本机 HTTP 媒体代理，向播放器发送 `play`：本机视频/音频地址（`/media/video`、`/media/audio`）、请求头、解码尺寸、fps、时长。
 6. 播放器回 `ok` 后，App 用 `status` 推进阶段（starting→playing/paused/ended/error），并更新进度。
 7. 返回列表 / 切栏目 / 换视频 / 播放结束 / 出错时停止或释放：`stop`、断开音频通道、关闭本地媒体代理。
@@ -135,7 +148,7 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 1. 车机上已有 MGU Store 及基础组件：`mgu-render` **≥ 0.4.0**（视频协议，`X_READY` caps 含 16）、
    `mgu-uplink`（联网）、`mgu-python`（随更新器安装）。
 2. Store → 设置 → 添加来源 `4utumnW1nd/idrive8-app`，分支 `main`，检查更新。
-3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.1.2`，Store 会同时安装/更新工具源里的
+3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.1.3`，Store 会同时安装/更新工具源里的
    **Bilibili Player**（`tools/bilibili-player`）。工具也可在 Store 的 Tools 页单独看到。
 4. 按提示重启车机（iDrive 8 下次启动生效）。
 5. 打开应用，进设置选择清晰度/帧率/音频输出；详情页点击播放（车速限制开启时需停车）。
@@ -156,22 +169,26 @@ node kit/tools/test_bilibili.js --preview
 
 测试覆盖：
 
-- 14 个界面状态离屏绘制（真实封面夹具渲染含播放量/弹幕/时长角标，另含关闭车速限制与“音频连接中…”提示）、
+- 17 个界面状态离屏绘制（真实封面夹具渲染含播放量/弹幕/时长角标，另含关闭车速限制、“音频连接中…”、“音频输出失败”、
+  “正在确认登录状态”与“网络不可用但保留登录资料”）、
   字形覆盖、可点击区域边界与注册顺序（播放按钮不被视频区域盖住）；
 - 字体清晰度回归：所有中文逻辑字号必须 ≤ 30（iDrive 8 全屏放大 1.319 倍后仍小于 40px 图集），
   字库基础字号必须 ≥ 40；
 - `Recorder.video()` 的 op 19 编码、视频标识集合在 reset/append 中的行为；
 - 入口状态机（假客户端/假播放器/假音频路由/假 CDN 代理）：栏目、搜索、详情、播放全流程、跳转、用户暂停与继续、
   行驶自动暂停、行驶中拒绝继续、关闭车速限制后行驶中不暂停且可继续、音频通道未就绪时视频照常开始并显示“音频连接中…”、
-  就绪后提示消失、默认 mix 模式探测到 CarPlay 后用 `mix:CarPlayMain_CF_48_STEREO` 且不建立叠加通道连接、返回停止并断开音频、
-  翻页、扫码、登录、二次确认退出；
+  就绪后提示消失、默认 mix 无音乐流时只播放画面且不连接叠加通道、探测到 CarPlay 后用 `mix:CarPlayMain_CF_48_STEREO` 且不建立
+  叠加通道连接、返回停止并断开音频、翻页、扫码、登录、网络暂时不可用时保留资料并自动重试、二次确认退出；
 - 播放器守护进程：帧文件头（magic/version/尺寸/nslot/matrix/range/seq/slot）、帧数据与 seq 一致性、
   按帧率推进、暂停冻结位置与帧序号、继续、跳转、自然结束、拒绝非法尺寸、ffmpeg 失败进入 error、
   `-http_proxy` 参数传给 ffmpeg、`audio_probe` 返回活动音乐流列表、mix 模式调度（测试环境无 /dev/shm 时音频报错但不影响视频）、
   停止后回到 idle；
-- 本地媒体代理：主地址返回 503 时自动回退到备用地址，Range 与 Referer 原样送到上游并透传 206/Content-Range，未知 token 返回 404。
+- 本地媒体代理：主地址返回 503 时自动回退到备用地址，Range 与 Referer 原样送到上游并透传 206/Content-Range，未知 token 返回 404；
+  上游中途截断、带 Range 的中途截断、上游只送 1 字节后停顿都会从已发送字节续传到备用地址并拼出完整响应；
+  所有地址都截断时必须断开连接；稳定镜像排序（upos-* 优先于 mcdn/edge）；
 - 封面：480×270 地址生成（不重复追加参数）、真实夹具 JPEG 解码为 RGBA、槽位 201 发布、失败保留占位状态、
   已就绪封面不重复上传；
+- 登录持久化：Cookie 同时写入主目录与镜像，主文件缺失时从镜像加载，旧的单 `cookieFile` 参数仍兼容；
 - Kit 原生像素图像：`IMAGE(10)` 类型、4 字节头部、RGBA 预乘；op 18 从上游布局改写成
   `x y w h r id`（圆角半径在第 6 个字、id 在最后），且不改动记录器原数据。
 
@@ -189,9 +206,13 @@ node kit/tools/test_bilibili.js --preview
   （4483/8082 等）是否可达（主地址失败会自动回退备用地址）；实车解码帧率与音画同步；
 - 音频：使用 **CarPlay / Android Auto 放音乐时** 是否能听到混入的 B 站声音（`source` 应为 `mix:CarPlayMain_CF_48_STEREO`
   或 `mix:AndroidAutoMedia_CF_48_STEREO`，`audio` 为 `on`）；音乐暂停时画面继续但无声、恢复后应恢复；音乐流重建时
-  `alsa_play.py mix` 会退出（需重新播放）。没有活动音乐流时会回退叠加通道，部分车机的叠加通道无法出声（模拟声浪同样只能用
-  CarPlay 混入）。SOME/IP 车速信号、叠加回退的 24 kHz 单声道是否可听仍待验证；若仍无声音，查看应用日志里的
-  `bilibili: audio route …` / `bilibili: AM …` 与 `/tmp/bilibili-player.json` 的 `source`、`audio` 字段；
+  `alsa_play.py mix` 会退出，0.3.1 守护进程应从当前进度自动重连并重新探测音乐通道（`audio_restarts` 增加、
+  `source` 可能切到另一个通道）；没有活动音乐流时只播放画面，不再回退叠加通道。SOME/IP 车速信号、手动选择 overlay 时的
+  24 kHz 单声道是否可听仍待验证；若仍无声音，查看应用日志里的 `bilibili: audio route …` / `bilibili: AM …` 与
+  `/tmp/bilibili-player.json` 的 `source`、`audio`、`audio_restarts` 字段；
+- 0.3.1 回归：修复后声音是否还会在 2–3 秒后消失或断断续续、按 ±15 秒后是否先显示“正在缓冲/跳转”并恢复画面、
+  视频是否还会提前显示“播放结束”、重启车机后是否不再要求重新扫码；播放器日志用
+  `journalctl -u bilibili-player -b --no-pager | tail -120`；
 - mgu-render 是否报告 `video` 能力、视频帧是否被接受（root 拥有）、叠加控件的触摸/旋钮命中；
 - mgu-render/1 原生图像：`IMAGE(10)` 预乘图片是否按 op 18 的圆角半径显示、5 张封面是否出现在卡片与详情页、
   翻页/返回列表时图像槽切换是否正常、在 Atom 上解码 5 张 480×270 JPEG（约 0.5–1.5 秒）是否可接受；
@@ -208,12 +229,13 @@ node kit/tools/test_bilibili.js --preview
   `jpeg.js` 只解码 JPEG（非 JPEG 的 `pic` 也会回退）。封面图占用 `mgu-render` 图像共享内存（每张 480×270×4 ≈ 0.5 MB），
   mgu-render 的原生图像上限是每个应用 64 张、全局共享 96 MiB。
 - 音频默认混入正在播放的 CarPlay / Android Auto 音乐流：需要该音乐流持续活跃，音乐停止时 B 站声音也会听不到（音乐恢复后恢复），
-  音量跟随音乐、没有独立音量调节；若音乐流缓冲重建，mix 进程会退出并报音频错误，需要重新播放。无活动音乐流时回退的叠加通道是
+  音量跟随音乐、没有独立音量调节；音乐流缓冲重建时 `alsa_play.py mix` 会退出，0.3.1 起守护进程从当前进度自动重连并重新探测
+  通道，连续失败 6 次才标记音频错误。没有活动音乐流时本次只播放画面（不自动回退叠加）；手动选 overlay 的叠加通道是
   24 kHz 单声道，且部分车机上可能无声。没有音轨选择；暂停后恢复可能有欠载杂音，尚未实车调校。
 - 暂停时不允许跳转；播放结束停止音频解码；`stop` 后位置归零。跳转时视频与音频分别以 `-ss` 重启，不保证毫秒级对齐。
 - 守护进程每帧写入前按 `k/fps` 墙钟节拍；解码落后会直接写最新帧（渲染器丢中间帧），长时间落后时音画会偏移。
 - 应用文字清洗会丢弃字库没有的字符（表情符号等），不在常用字表/预览数据中的生僻字同样会被丢弃。
-  字库为 **40px、2984 个字形**（《现代汉语常用字表》常用字 2500 + 界面/预览额外字符 + ASCII/标点/日文假名/西里尔字母），
+  字库为 **40px、2986 个字形**（《现代汉语常用字表》常用字 2500 + 界面/预览额外字符 + ASCII/标点/日文假名/西里尔字母），
   图集 1024×4568、约 1.3 MiB，会被 `fonts.js` 按行切成约 9 块占用 mgu-render 全局共享字形图集（约多占每列 300px），
   需上车用 `journalctl -u mgu-render` 确认与其他应用的字图集共存。
   字体清晰的原理：原厂 cjk 图集是 44px；初版 32px 在 iDrive 8 全屏（逻辑页放大 1.319 倍）时 24 逻辑像素以上
@@ -228,18 +250,18 @@ node kit/tools/test_bilibili.js --preview
 |---|---|
 | `app.json` | 应用标识、按钮、设置、`internet`、`requires`、车速与音频管理器信号声明 |
 | `main.js` | 入口与状态机：列表/详情/登录/播放流程、安全门、轮询、绘制循环 |
-| `bili.js` | Node 内置模块实现的 B 站客户端：Cookie、WBI 签名、接口、playurl、错误归类 |
+| `bili.js` | Node 内置模块实现的 B 站客户端：Cookie（多文件镜像保存/加载）、WBI 签名、接口、playurl、网络重试与错误归类 |
 | `ui.js` | 全部画面绘制与可点击区域（含播放器叠加控件） |
 | `cover.js` | 封面下载（租约 DNS、备用地址/重定向）、解码、5 个图像槽与 LRU 缓存 |
 | `jpeg.js` | 纯 JavaScript JPEG 解码器（摘自 jpeg-js，Apache-2.0/MIT，见「致谢」） |
 | `player_client.js` | 播放器控制 Socket 客户端（一行一个 JSON；支持测试用 TCP） |
 | `audio_route.js` | 音频管理器叠加通道（1048→1024）的连接/校验/断开/清理 |
-| `cdn_proxy.js` | 127.0.0.1 上的本地 HTTP 媒体代理（Node https 取上游 + 备用地址回退 + Range 透传 + 租约 DNS） |
+| `cdn_proxy.js` | 127.0.0.1 上的本地 HTTP 媒体代理（Node https 取上游 + 稳定镜像排序 + 回压免疫 + 中途截断/停顿的 Range 续传 + 租约 DNS） |
 | `uplink.js` | 读取 mgu-uplink 租约，提供 `dns.LookupFunction` |
-| `bilibili-cjk.json` | 应用专用中文字库（脚本生成，40px、2984 字形，约 1.3 MiB） |
+| `bilibili-cjk.json` | 应用专用中文字库（脚本生成，40px、2986 字形，约 1.3 MiB） |
 | `common2500.txt` | 《现代汉语常用字表》常用字（2500 字），字库烘焙输入 |
 | `icon.png` | 应用图标 |
-| `../../tools/bilibili-player/biliplay.py` | 播放器守护进程（ffmpeg、I420 帧文件、ALSA、控制 Socket） |
+| `../../tools/bilibili-player/biliplay.py` | 播放器守护进程 0.1.3（ffmpeg、I420 帧文件、ALSA、音频自动重连、控制 Socket） |
 | `../../tools/bilibili-player/alsa_play.py` | ALSA 播放助手（来自 iconix-audiod，MIT） |
 | `../../tools/bilibili-player/ffmpeg` | FFmpeg 7.1.5 静态 x86-64 二进制（LGPL-2.1+，OpenSSL 1.1.1） |
 | `../../tools/bilibili-player/test_fake_ffmpeg.py` | 测试用假 ffmpeg（不安装到车机） |

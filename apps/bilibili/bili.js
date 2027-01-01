@@ -40,7 +40,7 @@ function md5(s) {
   return crypto.createHash('md5').update(s).digest('hex');
 }
 
-function rawRequest(host, path, headers, timeout, lookup) {
+function rawRequestOnce(host, path, headers, timeout, lookup) {
   return new Promise((resolve, reject) => {
     let done = false;
     const finish = (fn, value) => { if (!done) { done = true; fn(value); } };
@@ -67,6 +67,21 @@ function rawRequest(host, path, headers, timeout, lookup) {
     req.on('error', (e) => finish(reject, biliError('network', (e && e.message) || '网络错误')));
     req.end();
   });
+}
+
+/** 对瞬时网络错误（EHOSTUNREACH 等）重试 2 次；不重试超时和接口业务错误。 */
+async function rawRequest(host, path, headers, timeout, lookup) {
+  let last = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await rawRequestOnce(host, path, headers, timeout, lookup);
+    } catch (e) {
+      last = e;
+      if (!e || e.kind !== 'network' || attempt === 2) throw e;
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+  throw last;
 }
 
 /** 简单 Cookie 容器，保存登录态和 buvid 设备标识。 */
@@ -207,25 +222,34 @@ class BiliClient {
     this.dataDir = opts.dataDir || null;
     this.jar = new CookieJar(opts.cookies);
     this.cookieFile = opts.cookieFile || null;
+    this.cookieFiles = Array.isArray(opts.cookieFiles) ? opts.cookieFiles.slice() : (this.cookieFile ? [this.cookieFile] : []);
+    if (!this.cookieFiles.length && this.cookieFile) this.cookieFiles.push(this.cookieFile);
     this.wbi = null;
   }
 
   /** 从应用数据目录读取已保存的 Cookie。 */
   load() {
-    if (!this.cookieFile) return this;
-    try {
-      const j = JSON.parse(fs.readFileSync(this.cookieFile, 'utf8'));
-      if (j && j.cookies) this.jar = new CookieJar(j.cookies);
-    } catch (e) { /* 文件不存在或损坏时视为未登录。 */ }
+    for (let i = 0; i < this.cookieFiles.length; i++) {
+      try {
+        const j = JSON.parse(fs.readFileSync(this.cookieFiles[i], 'utf8'));
+        if (j && j.cookies) { this.jar = new CookieJar(j.cookies); return this; }
+      } catch (e) { /* 尝试下一个位置。 */ }
+    }
     return this;
   }
 
   save() {
-    if (!this.cookieFile) return;
-    try {
-      fs.writeFileSync(this.cookieFile, JSON.stringify({ savedAt: Date.now(), cookies: this.jar.map }), { encoding: 'utf8', mode: 0o600 });
-    } catch (e) {
-      if (this.log && this.log.warn) this.log.warn('bilibili: save cookies: ' + (e && e.message));
+    if (!this.cookieFiles.length) return;
+    const data = JSON.stringify({ savedAt: Date.now(), cookies: this.jar.map });
+    for (let i = 0; i < this.cookieFiles.length; i++) {
+      try {
+        const f = this.cookieFiles[i], tmp = f + '.tmp';
+        fs.writeFileSync(tmp, data, { encoding: 'utf8', mode: 0o600 });
+        try { fs.chmodSync(tmp, 0o600); } catch (e) { /* 忽略不支持 chmod 的文件系统。 */ }
+        fs.renameSync(tmp, f);
+      } catch (e) {
+        if (this.log && this.log.warn) this.log.warn('bilibili: save cookies to ' + this.cookieFiles[i] + ': ' + (e && e.message));
+      }
     }
   }
 

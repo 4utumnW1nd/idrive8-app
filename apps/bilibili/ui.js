@@ -371,12 +371,17 @@ function drawMine(cv, st, now) {
     cv.roundRect(LOGOUT_BOX.x, LOGOUT_BOX.y, LOGOUT_BOX.w, LOGOUT_BOX.h, 23, armed ? C.pink : '#262933');
     T(cv, armed ? '确认退出？' : '退出登录', LOGOUT_BOX.x + LOGOUT_BOX.w / 2, LOGOUT_BOX.y + 30, 20, armed ? C.white : C.text, { align: 'center' });
     T(cv, '登录后可获取 720P / 1080P 播放地址', 282, 402, 18, C.dim);
+    if (L.status === 'offline' || L.offline) T(cv, '网络不可用，稍后自动重试确认登录', 282, 430, 17, C.amber);
+    else if (L.status === 'checking') T(cv, '正在确认登录状态…', 282, 430, 17, C.dim);
 
     cv.circle(1240, 270, 132, '#8b6cf61a');
     cv.circle(1240, 270, 92, '#8b6cf60f');
     drawTV(cv, 1240, 270, 132, 92, 6, '#b9a7ffcc');
     return;
   }
+  // 有已保存的 Cookie、但资料尚未确认（例如刚启动或网络暂时不可用）：不要退回扫码页。
+  if (L.status === 'checking') return drawState(cv, '正在确认登录状态…', '已保存的登录信息正在验证');
+  if (L.status === 'offline') return drawState(cv, '登录信息已保存', '网络不可用，稍后自动重试');
   T(cv, '扫码登录', 128, 196, 30, C.text);
   T(cv, '打开哔哩哔哩客户端', 128, 248, 21, C.dim);
   T(cv, '使用「扫一扫」登录', 128, 282, 21, C.dim);
@@ -509,6 +514,11 @@ function drawDetail(cv, st) {
     const w = Wd(cv, '音频连接中…', 17) + 30;
     cv.roundRect(px + 14, py + 14, w, 30, 15, '#0b0c0fe0');
     T(cv, '音频连接中…', px + 14 + w / 2, py + 14 + 20, 17, C.amber, { align: 'center' });
+  }
+  if (pb && pb.phase === 'playing' && pb.audioError) {
+    const w = Wd(cv, '音频输出失败，仅播放画面', 17) + 30;
+    cv.roundRect(px + 14, py + 14, w, 30, 15, '#0b0c0fe0');
+    T(cv, '音频输出失败，仅播放画面', px + 14 + w / 2, py + 14 + 20, 17, C.amber, { align: 'center' });
   }
 
   /* 右侧信息 */
@@ -644,7 +654,7 @@ function hits(st, now) {
   if (st.tab === 'mine') {
     const L = st.login || {};
     if (L.user) out.push({ key: 'logout', x: LOGOUT_BOX.x, y: LOGOUT_BOX.y, w: LOGOUT_BOX.w, h: LOGOUT_BOX.h, r: 23, act: 'logout' });
-    else out.push({ key: 'qr', x: QR_BOX.x, y: QR_BOX.y, w: QR_BOX.w, h: QR_BOX.h, r: 24, act: 'refresh' });
+    else if (L.status !== 'checking' && L.status !== 'offline') out.push({ key: 'qr', x: QR_BOX.x, y: QR_BOX.y, w: QR_BOX.w, h: QR_BOX.h, r: 24, act: 'refresh' });
   }
   return out;
 }

@@ -194,6 +194,10 @@ assert.strictEqual(r.hits[r.hits.length - 1].key, 'play-box');
 r = render('detail-audio-pending', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid), audioRouteReady: false }));
 assert(r.labels.includes('音频连接中…'), '音频通道未就绪时应显示连接中提示');
 
+/* ---------- 详情：音频输出失败（自动重连耗尽后） ---------- */
+r = render('detail-audio-error', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { audio: false, audioError: true }) }));
+assert(r.labels.includes('音频输出失败，仅播放画面'), '音频失败时应持续提示');
+
 /* ---------- 详情：行驶中暂停 ---------- */
 r = render('detail-paused', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { phase: 'paused', pausedBy: 'motion', position: 83 }) }));
 assert(r.labels.includes('行驶中已暂停，停车后可继续'));
@@ -225,6 +229,20 @@ r = render('mine-user', stateWith({
 assert(hasLabel(r, samples.mine.uname));
 assert(r.labels.includes('确认退出？'));
 assert(r.hits.some((h) => h.act === 'logout'));
+
+/* ---------- 重启后确认登录中 / 网络不可用 ---------- */
+r = render('mine-offline', stateWith({
+  tab: 'mine',
+  login: { status: 'offline', offline: true, qrUrl: '', qrKey: '', matrix: null, user: samples.mine, error: '网络不可用', busy: false }
+}));
+assert(r.labels.includes('网络不可用，稍后自动重试确认登录'), '离线时应保留登录资料并提示重试');
+assert(r.hits.some((h) => h.act === 'logout'), '离线时仍应显示退出登录');
+r = render('mine-checking', stateWith({
+  tab: 'mine',
+  login: { status: 'checking', qrUrl: '', qrKey: '', matrix: null, user: null, error: null, busy: false }
+}));
+assert(r.labels.includes('正在确认登录状态…'), '启动确认登录时应显示确认中，而不是二维码');
+assert(!r.hits.some((h) => h.key === 'qr'), '确认登录时不应生成二维码');
 
 /* ---------- 加载与错误 ---------- */
 const loadingState = stateWith({});
@@ -266,6 +284,28 @@ assert(vrec.videos.has(3));
 const vrec2 = new Recorder(200, 100); vrec2.append(vrec);
 assert(vrec2.videos.has(3), 'append 应带上视频标识');
 vrec.reset(); assert.strictEqual(vrec.videos.size, 0, 'reset 应清空视频标识');
+
+/* ---------- 登录 Cookie 同时写到 ctx.dataDir 与 OAP data/ 镜像，单文件参数兼容 ---------- */
+async function testCookiePersistence() {
+  const Bili = app('bili.js');
+  const dirs = [fs.mkdtempSync(path.join(os.tmpdir(), 'bili-ck1-')), fs.mkdtempSync(path.join(os.tmpdir(), 'bili-ck2-'))];
+  try {
+    const files = dirs.map((d) => path.join(d, 'cookies.json'));
+    const log = { warn: () => {}, info: () => {} };
+    const c1 = new Bili.BiliClient({ cookieFile: files[0], cookieFiles: files, log: log });
+    c1.jar.set('SESSDATA', 'abc'); c1.jar.set('bili_jct', 'xyz'); c1.save();
+    assert(fs.existsSync(files[0]) && fs.existsSync(files[1]), 'Cookie 应同时写到两个位置');
+    const c2 = new Bili.BiliClient({ cookieFiles: files, log: log }); c2.load();
+    assert(c2.jar.loggedIn() && c2.jar.map.bili_jct === 'xyz', 'Cookie 重新加载失败');
+    fs.unlinkSync(files[0]);
+    const c3 = new Bili.BiliClient({ cookieFiles: files, log: log }); c3.load();
+    assert(c3.jar.loggedIn(), '主位置缺失时应从 OAP data 镜像加载');
+    const c4 = new Bili.BiliClient({ cookieFile: files[1], log: log }); c4.load();
+    assert(c4.jar.loggedIn(), '旧的单 cookieFile 参数仍应可用');
+  } finally {
+    dirs.forEach((d) => { try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) { /* ignore */ } });
+  }
+}
 
 /* ---------- 封面：下载地址、解码、槽位发布与失败回退 ---------- */
 function testCovers() {
@@ -370,7 +410,10 @@ function httpGet(url, headers) {
       const chunks = [];
       res.on('data', (d) => chunks.push(d));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      res.on('aborted', () => reject(new Error('response aborted')));
+      res.on('error', reject);
     });
+    req.setTimeout(5000, () => req.destroy(new Error('client timeout')));
     req.on('error', reject);
   });
 }
@@ -384,9 +427,31 @@ function testCdnProxy() {
       seenRange = String(req.headers.range || '');
       if (req.url === '/bad') { res.writeHead(503, { 'Content-Type': 'text/plain' }); res.end('unavailable'); return; }
       const body = 'hello-media';
+      if (req.url === '/stall') {
+        // 只送 1 个字节后保持连接：代理应在 stallMs 后从偏移 1 续传到备用地址。
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(body.length) });
+        res.write(body.slice(0, 1));
+        return;
+      }
+      if (req.url === '/trunc' || req.url === '/truncrange') {
+        const r = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range || ''));
+        if (!r) {
+          res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(body.length), 'Connection': 'close' });
+          res.write(body.slice(0, 5)); res.end();
+        } else {
+          const start = Number(r[1]), end = r[2] ? Number(r[2]) : body.length - 1;
+          const part = body.slice(start, end + 1);
+          res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Length': String(part.length), 'Content-Range': 'bytes ' + start + '-' + end + '/' + body.length, 'Accept-Ranges': 'bytes', 'Connection': 'close' });
+          res.write(part.slice(0, 3)); res.end();
+        }
+        return;
+      }
       if (req.headers.range) {
-        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Length': '5', 'Content-Range': 'bytes 0-4/11', 'Accept-Ranges': 'bytes' });
-        res.end(body.slice(0, 5));
+        const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range));
+        const start = m ? Number(m[1]) : 0, end = m && m[2] ? Math.min(Number(m[2]), body.length - 1) : body.length - 1;
+        const part = body.slice(start, end + 1);
+        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Length': String(part.length), 'Content-Range': 'bytes ' + start + '-' + end + '/' + body.length, 'Accept-Ranges': 'bytes' });
+        res.end(part);
       } else {
         res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(body.length) });
         res.end(body);
@@ -396,7 +461,11 @@ function testCdnProxy() {
     upstream.listen(0, '127.0.0.1', () => {
       const up = 'http://127.0.0.1:' + upstream.address().port;
       CdnProxy.start(os.tmpdir(), { warn: () => {} }, {
-        video: { urls: [up + '/bad', up + '/ok'], headers: { 'Referer': 'https://www.bilibili.com/video/BVtest', 'User-Agent': 'TestUA' } }
+        video: { urls: [up + '/bad', up + '/ok'], headers: { 'Referer': 'https://www.bilibili.com/video/BVtest', 'User-Agent': 'TestUA' } },
+        trunc: { urls: [up + '/trunc', up + '/ok'], headers: {} },
+        truncrange: { urls: [up + '/truncrange', up + '/ok'], headers: {} },
+        stall: { urls: [up + '/stall', up + '/ok'], headers: {}, stallMs: 120 },
+        truncfail: { urls: [up + '/trunc'], headers: {} }
       }).then(async (proxy) => {
         try {
           // 主地址 503 → 自动换备用地址；Range 与 Referer 原样送到上游；返回 206 与片段数据。
@@ -407,6 +476,37 @@ function testCdnProxy() {
           assert.deepStrictEqual(hits, ['/bad', '/ok'], '应先试主地址再回退到备用地址: ' + JSON.stringify(hits));
           assert.strictEqual(seenReferer, 'https://www.bilibili.com/video/BVtest');
           assert.strictEqual(seenRange, 'bytes=0-4');
+
+          // 稳定镜像排序：upos-* 在 PCDN/edge 之前。
+          const ordered = CdnProxy.orderUrls([
+            'https://xy112x83x35x250xy.mcdn.bilivideo.cn:8082/a',
+            'https://lbf119o.edge.mountaintoys.cn:4483/b',
+            'https://upos-sz-estgcos.bilivideo.com/c'
+          ]);
+          assert(ordered[0].indexOf('upos-sz-estgcos') >= 0, '应优先稳定镜像: ' + JSON.stringify(ordered));
+          assert(ordered[ordered.length - 1].indexOf('mountaintoys') >= 0, 'PCDN/edge 应排最后: ' + JSON.stringify(ordered));
+
+          // 中途截断（已发送 5 字节，Content-Length 11）：从 bytes=5- 续传到备用地址，客户端仍收到完整 11 字节。
+          const tr = await httpGet(proxy.url('trunc'));
+          assert.strictEqual(tr.status, 200, '流式续传应保持原状态码: ' + tr.status);
+          assert.strictEqual(tr.body, 'hello-media', '中途截断应无缝拼接备用地址: ' + tr.body);
+          assert(hits.indexOf('/trunc') >= 0 && hits.lastIndexOf('/ok') > hits.indexOf('/trunc'), '应记录截断后的备用尝试: ' + JSON.stringify(hits));
+
+          // 带 Range 的截断：原始请求 bytes=0-10，第一段只送 3 字节。
+          const trr = await httpGet(proxy.url('truncrange'), { Range: 'bytes=0-10' });
+          assert.strictEqual(trr.status, 206);
+          assert.strictEqual(trr.body, 'hello-media', '带 Range 的截断也应拼接完整: ' + trr.body);
+          assert.strictEqual(trr.headers['content-range'], 'bytes 0-10/11');
+
+          // 上游只送 1 字节后停顿：stallMs 到后从偏移 1 续传。
+          const st = await httpGet(proxy.url('stall'));
+          assert.strictEqual(st.body, 'hello-media', '上游停顿应自动换备用地址续传: ' + st.body);
+
+          // 所有地址都截断时必须是连接错误（不能干净地 EOF，否则解码器会显示“播放结束”）。
+          let failed = false;
+          try { await httpGet(proxy.url('truncfail')); } catch (e) { failed = true; }
+          assert(failed, '全部地址截断时应断开连接而不是正常结束');
+
           // 未知 token → 404
           const nf = await httpGet('http://127.0.0.1:' + proxy.port + '/media/nope');
           assert.strictEqual(nf.status, 404);
@@ -427,7 +527,7 @@ async function testStateMachine() {
   const origLoad = Module._load;
   const appFile = path.join(root, 'app.js').toLowerCase();
   const calls = [];
-  let authed = false, pollState = 'wait', loggedOut = false;
+  let authed = false, pollState = 'wait', loggedOut = false, navFail = false;
   let speedHandler = null, videoReg = null;
   const user = { isLogin: true, uname: '哔哩哔哩用户', mid: 1, face: '', vip: '大会员' };
   const playerState = { lastPlay: null, state: 'idle', pos: 0, requests: [], sentPlays: 0, mixActive: [] };
@@ -487,7 +587,11 @@ async function testStateMachine() {
     },
     async qrGenerate() { calls.push('qr'); return { url: samples.qrUrl, key: 'qrkey' }; },
     async qrPoll(key) { calls.push('poll'); await Promise.resolve(); return { state: pollState }; },
-    async nav() { calls.push('nav'); await Promise.resolve(); return authed ? user : { isLogin: false, uname: '', mid: 0, vip: '' }; },
+    async nav() {
+      calls.push('nav'); await Promise.resolve();
+      if (navFail) { const e = new Error('network EHOSTUNREACH'); e.kind = 'network'; throw e; }
+      return authed ? user : { isLogin: false, uname: '', mid: 0, vip: '' };
+    },
     logout() { loggedOut = true; authed = false; calls.push('logout'); }
   };
   let impl = null;
@@ -568,23 +672,24 @@ async function testStateMachine() {
     assert(calls.includes('view:' + fixtures.search.items[0].bvid), '打开详情没有取 view');
     assert(key('primary') && key('back-detail') && key('play-box'), '详情页目标缺失');
 
-    // 播放：playurl → 音频通道 → CDN 代理 → 播放器 play
+    // 播放（默认 mix）：没有 CarPlay / Android Auto 音乐流时只播放画面，不再自动回退叠加通道。
+    const connectsBeforeNoMusic = routeState.connects;
     await press('primary');
     await flush(12); await frame();
     assert.strictEqual(reqCount('play'), 1, '没有向播放器发送 play');
     const p1 = playerState.lastPlay;
     assert.strictEqual(p1.videoUrl, 'http://127.0.0.1:45999/media/video');
-    assert.strictEqual(p1.audioUrl, 'http://127.0.0.1:45999/media/audio');
-    assert.strictEqual(p1.audioDevice, 'smartx:Media_Overlay_Converter_Source_CF_24_MONO');
+    assert.strictEqual(p1.audioUrl, '');
+    assert.strictEqual(p1.audioDevice, 'off');
     assert.strictEqual(p1.headers.Referer, 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid);
     assert(p1.decodeWidth % 2 === 0 && p1.decodeHeight % 2 === 0 && p1.decodeHeight <= 480, '解码尺寸应取偶数且不超过设置高度: ' + p1.decodeWidth + 'x' + p1.decodeHeight);
     assert(!p1.proxy, '媒体代理改走本机 HTTP，播放请求不应再传 proxy 字段');
     const vh = 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid;
     assert(proxyRoutes && proxyRoutes.video && proxyRoutes.video.urls[0] === 'https://v.example.invalid/video.m4s' &&
       proxyRoutes.video.headers.Referer === vh, '媒体代理未收到视频上游路由/请求头: ' + JSON.stringify(proxyRoutes && proxyRoutes.video));
-    assert(proxyRoutes.audio && proxyRoutes.audio.urls[0] === 'https://a.example.invalid/audio.m4s', '媒体代理未收到音频上游路由');
+    assert(!proxyRoutes.audio, '没有音乐流时不应把音频上游交给代理');
+    assert.strictEqual(routeState.connects, connectsBeforeNoMusic, '默认 mix 无音乐流时不应连接叠加通道');
     assert.strictEqual(p1.fps, 24);
-    assert(routeState.connects >= 1, '没有连接音频通道');
     assert.strictEqual(playurls[0].qn, 32, '默认 480P 应请求 qn=32');
     // 状态轮询应把阶段推进到 playing
     await frame();
@@ -640,6 +745,7 @@ async function testStateMachine() {
     assert(routeState.disconnects >= 1, '返回时没有断开音频通道');
 
     // 音频通道连接慢：不阻塞视频开始，界面显示「音频连接中…」；就绪后提示消失。
+    settings.values.audio = 'overlay';
     routeState.hold = true;
     await press('hero-search');
     const playsBeforeHold = reqCount('play');
@@ -656,6 +762,7 @@ async function testStateMachine() {
     assert(key('hero-search'), '第二次返回后不在搜索结果');
 
     // 默认 mix 模式：探测到 CarPlay 音乐流时直接混入音乐流，不建立叠加通道连接，也不显示音频连接中提示。
+    settings.values.audio = 'mix';
     playerState.mixActive = ['CarPlayMain_CF_48_STEREO'];
     await press('hero-search');
     const connectsBeforeMix = routeState.connects;
@@ -690,6 +797,15 @@ async function testStateMachine() {
     await pressTimer();
     assert(calls.includes('poll'), '没有轮询扫码');
     assert(key('logout'), '登录成功后应显示退出按钮');
+
+    // 登录资料已保存后网络暂时不可用：保留资料并自动重试，不要退回扫码页。
+    navFail = true;
+    handlers.BTN_REFRESH(); await flush(8); await frame();
+    assert(lastLabels.indexOf('网络不可用，稍后自动重试确认登录') >= 0, '离线时应保留登录资料提示: ' + lastLabels.slice(0, 12).join('|'));
+    assert(key('logout') && !key('qr'), '离线时不应退回扫码页');
+    navFail = false;
+    handlers.BTN_REFRESH(); await flush(8); await frame();
+    assert(key('logout'), '网络恢复后登录资料应保留');
 
     // 退出登录需要点两次
     handlers.BTN_BACK(); await flush(); await frame();
@@ -742,7 +858,7 @@ async function testPlayerDaemon() {
   const port = await freePort();
   try { fs.unlinkSync(frameFile); } catch (e) { /* ignore */ }
   const child = cp.spawn(py.cmd, py.prefix.concat([daemon, '--tcp', '127.0.0.1:' + port, '--frame', frameFile, '--ffmpeg', ffmpegCmd, '--status', statusFile]), {
-    env: Object.assign({}, process.env, { FAKE_FRAMES: '30', FAKE_AUDIO_CHUNKS: '4', PYTHONIOENCODING: 'utf-8' }),
+    env: Object.assign({}, process.env, { FAKE_FRAMES: '30', FAKE_AUDIO_CHUNKS: '4', PYTHONIOENCODING: 'utf-8', BILIPLAY_AUDIO_RETRIES: '0' }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let out = '';
@@ -795,10 +911,12 @@ async function testPlayerDaemon() {
     assert((await client.send({ op: 'pause' })).ok);
     const p1 = await client.send({ op: 'status' });
     assert.strictEqual(p1.state, 'paused');
+    await realDelay(120);
+    const pausedSeq = fs.readFileSync(frameFile).readUInt32LE(16);
     await realDelay(300);
     const p2 = await client.send({ op: 'status' });
     assert.strictEqual(p2.state, 'paused');
-    assert.strictEqual(fs.readFileSync(frameFile).readUInt32LE(16), seq2, '暂停后仍在写帧');
+    assert.strictEqual(fs.readFileSync(frameFile).readUInt32LE(16), pausedSeq, '暂停后仍在写帧');
     assert(Math.abs(p2.position - p1.position) < 0.08, '暂停后位置仍在前进');
 
     // 继续与跳转
@@ -876,7 +994,7 @@ if (process.argv.includes('--daemon-only')) {
     process.exitCode = missing.size ? 1 : 0;
   }).catch((e) => { console.error(e && e.stack || e); process.exitCode = 1; });
 } else {
-  testCdnProxy().then(() => testCovers()).then(() => testNativeImages()).then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
+  testCdnProxy().then(() => testCovers()).then(() => testCookiePersistence()).then(() => testNativeImages()).then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
     if (missing.size) {
       console.log('MISSING GLYPHS: ' + Array.from(missing.entries()).map((x) => x[0] + 'x' + x[1]).join(' '));
       process.exitCode = 1;
