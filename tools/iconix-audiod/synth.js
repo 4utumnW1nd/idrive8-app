@@ -304,7 +304,8 @@
       if (this.cfg.overrunLevel && this._canBurst()) {
         var energy = clamp((finite(p.liftLoad, this.load) - 0.16) * 1.7, 0, 1.25);
         if (energy > 0.085) this.lift = { at:this.now, energy:energy,
-          next:this.now + 0.018 + this._liftRandom() * 0.078,
+          // 第一次点火立刻安排脉冲（不再等 18～96ms），后续脉冲才按随机间隔连响。
+          next:this.now, first:true,
           until:this.now + Math.min(0.95, 0.3 + energy * 0.99),
           single:this.cfg.overrunPattern === 'single', heavy:this.cfg.overrunTone === 'heavy' };
       }
@@ -342,7 +343,9 @@
     // 最近负载与其衰减决定是否产生脉冲。触发时按转速设定增益，使降转过程中后续脉冲逐步减弱。
     var energy = l.energy * Math.exp(-(now - l.at) / 0.51);
     var opportunity = energy * clamp((this.effectRpm - 1450) / 2750, 0.1, 1);
-    if (opportunity < 0.085 || this._liftRandom() > Math.min(0.68, opportunity * 0.79)) return;
+    if (opportunity < 0.085) return;
+    // 首个回火脉冲不掷概率骰子，保证松油门后第一时间出声；后续连响仍保留随机节奏。
+    if (!l.first && this._liftRandom() > Math.min(0.68, opportunity * 0.79)) return;
     for (var i = 0; i < this.liftVoices.length; i++) {
       var v = this.liftVoices[i];
       if (v.active) continue;
@@ -361,6 +364,7 @@
       v.env = v.front = 1;
       this.liftVoiceCount++;
       this.liftSerial++;
+      l.first = false;
       l.energy *= 0.79 + 0.09 * tail;
       l.next = now + (gap < 0.6 ? 0.022 + 0.071 * gap : 0.11 + 0.27 * (gap - 0.6));
       if (l.single) this.lift = null;

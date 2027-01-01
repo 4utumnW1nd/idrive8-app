@@ -302,6 +302,16 @@ downshift.configure({overrunLevel:2});
 downshift.setParams({rpm:2700, speed:65, overrun:true, effect:'downshift'});
 assert(downshift.burst && !downshift.lift);
 assert.strictEqual(downshift.burst.duration,0.13);
+// 收油回火的首个脉冲不再等待 18～96ms，应在下一次点火时立即发出。
+{
+  const s = new Synth(48000), pre = new Float32Array(9600), out = new Float32Array(240);
+  s.configure({profile:'supra',overrunLevel:2});
+  s.setParams({rpm:3500,load:0.7,speed:70}); s.render(pre,4800);
+  s.setParams({rpm:3500,load:0,speed:70,overrun:true,effect:'overrun',liftLoad:0.7});
+  let ms = 0;
+  while (s.liftSerial === 0 && ms < 60) { s.render(out,240); ms += 5; }
+  assert(ms > 0 && ms <= 15, 'first lift pulse within 15ms: ' + ms);
+}
 const upshift = new Synth(24000);
 upshift.configure({shiftLevel:2});
 upshift.setParams({rpm:3500, speed:65, effect:'shift'});

@@ -25,9 +25,13 @@ const SPEED_FRESH_MS = 8000;
 // 挡位和转速走不同的回调，真实变速箱的挡位信号可能早于或晚于转速变化。
 // 保留 600ms 转速历史找换挡前转速，给换挡确认 900ms 窗口。
 const RPM_HIST_MS = 600, SLOPE_WINDOW_MS = 250;
-const SHIFT_WINDOW_MS = 900, SHIFT_LOOKBACK_MS = 600, UPSHIFT_SETTLE_MS = 80;
-// 收油后等待 200ms 滑行确认期间，候选拉转状态保持较长时间，兼容较慢的转速回调与换挡信号。
+const SHIFT_WINDOW_MS = 900, SHIFT_LOOKBACK_MS = 600, UPSHIFT_SETTLE_MS = 50;
+// 收油只需约 70ms 即可确认并开始回火；候选拉转状态仍保留较长时间，兼容慢回调与换挡信号。
 const PULL_GAP_MS = 2000;
+// 降挡保留 150ms 确认，等待换挡后稍晚到达的油门（强制降挡）信号。
+const OVERRUN_CONFIRM_MS = 70, DOWNSHIFT_SETTLE_MS = 150;
+// 扭矩/踏板更新可提前驱动一次判定，最快约 25ms 一次，降低松油门后的反应延迟。
+const SIGNAL_SAMPLE_GAP_MS = 25;
 // 实车初始门槛，均以实测转速为准。
 const UPSHIFT_MIN_DROP = 120, DOWNSHIFT_MIN_RISE = 200;
 const DOWNSHIFT_MIN_BEFORE = 2100, DOWNSHIFT_MIN_AFTER = 2500, CLOSED_THROTTLE_MS = 150;
@@ -79,6 +83,7 @@ class VehicleFeed extends EventEmitter {
     this.watches = [];
     this.logged = {};
     this.mode = null;
+    this.lastSampleAt = 0;
   }
 
   start() {
@@ -115,6 +120,7 @@ class VehicleFeed extends EventEmitter {
         this._first('torque', v);
         if (raw === null || raw >= 4095) return; // 12 位字段，4095 表示无数据，见 car.js。
         this.v.torque = raw * 0.5 - 1023.5; this.v.torqueAt = this.clock.now();
+        this._sampleSoon();
       }
     });
     this._watch(IF.GEAR, {
@@ -155,6 +161,7 @@ class VehicleFeed extends EventEmitter {
         this.v.pedal = clamp(pct, 0, 100); this.v.pedalAt = this.clock.now();
         // 记住发生在两次转速回调之间的短促踩踏。
         if (this.v.pedal > 3) this.demandAt = this.v.pedalAt;
+        this._sampleSoon();
       }
     });
   }
@@ -250,7 +257,7 @@ class VehicleFeed extends EventEmitter {
       return;
     }
     // 升挡先收集掉转。降挡多等一会儿，以捕捉稍晚到达的踩油信号。
-    if (age < (change.up ? UPSHIFT_SETTLE_MS : CLOSED_THROTTLE_MS)) return;
+    if (age < (change.up ? UPSHIFT_SETTLE_MS : DOWNSHIFT_SETTLE_MS)) return;
     const drop = change.rpmBefore - rpm;
     if (change.up) {
       if (change.rpmBefore < idle + 700 || drop < UPSHIFT_MIN_DROP) return;
@@ -308,7 +315,7 @@ class VehicleFeed extends EventEmitter {
     let event;
     if (this.gear === undefined && drop >= Math.max(260, p.rpm * 0.09) && drop < p.rpm * 0.48 &&
         drop >= (now - p.at) * 1.05 && load >= (inferred ? 0.18 : 0.10) && !coast) event = 'shift';
-    else if (p.lift && now - p.lift >= 200 && drop >= -30 &&
+    else if (p.lift && now - p.lift >= OVERRUN_CONFIRM_MS && drop >= -30 &&
         drop < Math.max(260, p.rpm * (this.gear > 0 ? 0.5 : 0.13))) event = 'overrun';
     if (event) {
       if (event === 'overrun') this.liftLoad = p.load;
@@ -345,9 +352,19 @@ class VehicleFeed extends EventEmitter {
     return parts.join(' ');
   }
 
+  /** 扭矩/踏板回调变化时立即补一次判定；转速数据需足够新，并限制最小间隔避免刷爆判定。 */
+  _sampleSoon() {
+    if (this.stopped) return;
+    const now = this.clock.now();
+    if (!this.v.rpmAt || now - this.v.rpmAt > 1500) return;
+    if (now - this.lastSampleAt < SIGNAL_SAMPLE_GAP_MS) return;
+    this._sample();
+  }
+
   _sample() {
     const cfg = this.getCfg();
     const now = this.clock.now();
+    this.lastSampleAt = now;
     const rpm = this.v.rpm;
     let load = 0, overrun = false, inferred = false, src = cfg.loadSource;
     const torqueFresh = this.fresh('torque', LOAD_FRESH_MS), pedalFresh = this.fresh('pedal', LOAD_FRESH_MS);
