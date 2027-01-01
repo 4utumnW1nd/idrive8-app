@@ -346,6 +346,8 @@ mgu.run({
       const ds = c.link.connected && c.link.daemonStatus;
       const failure = ds && (ds.error || ds.lastFailure);
       const lines = failure ? ['Audio: ' + failure] : [];
+      // 即使还没有触发过音效，也显示回火/换挡识别的当前状态，便于判断卡在哪一项条件。
+      try { lines.push(c.feed.trace()); } catch (e) { /* 忽略诊断异常。 */ }
       // 仅实车数据路径填充这些记录，试听扫频不会写入。
       for (const fx of ds && ds.driveEffects || []) {
         lines.push('Drive FX: ' + fx.type + ' / ' + (fx.source || '--') + ' / D' + (fx.gear || '--') +

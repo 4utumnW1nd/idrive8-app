@@ -22,7 +22,7 @@ function drive(sequence, speed=65, loadSource="auto") {
   const original=Clock.now;
   Clock.now=()=>now;
   try {
-    const feed=new Feed(null,console,()=>({loadSource,carIdle:800,maxTorque:400}));
+    const feed=new Feed(null,{info(){},warn(){}},()=>({loadSource,carIdle:800,maxTorque:400}));
     feed.on('sample',p=>{ if(p.effect) events.push(p.effect); });
     for(const [rpm,torque,dt=50,v=speed,gear,pedal] of sequence) {
       now+=dt;
@@ -67,9 +67,71 @@ const ramp = [[2700,0],[2800,0],[2900,0]].concat(pull);
 assert.deepStrictEqual(drive(ramp.concat(shift.slice(4)),65,'rpm'),['shift']);
 assert.deepStrictEqual(drive(ramp.concat(lift.slice(4)),65,'rpm'),['overrun']);
 assert.deepStrictEqual(drive(ramp.concat([[2900,0],[2500,0],[2350,0],[2200,0]]),65,'rpm'),[]);
-assert.deepStrictEqual(drive(pull.concat([[2400,220,600]])),[]);
-assert.deepStrictEqual(drive(pull.concat([[2400,220,50,54]])),[]);
+// 较慢的转速回调（600ms）也能识别高负载掉转。
+assert.deepStrictEqual(drive(pull.concat([[2400,220,600]])),['shift']);
+// 收油后快速掉速不应清掉收油回火候选。
+const fastDecel = [[3000,260,50,80],[3100,260,50,80],[3200,260,50,80],[3300,260,50,80],
+  [3280,-20,50,77],[3240,-20,50,74],[3200,-20,50,70],[3170,-20,50,66],[3140,-20,50,62]];
+assert.deepStrictEqual(drive(fastDecel,80),['overrun']);
 assert.deepStrictEqual(drive([[2100,-20],[2700,-10],[2800,-20],[2100,-20]]),[]);
+// 实车转速回调可能较慢（400ms）：收油确认和候选保持不能依赖 50ms 的回调频率。
+assert.deepStrictEqual(drive([[3000,280,400,70,4],[3200,280,400,70,4],[3400,280,400,70,4],[3600,280,400,70,4],
+  [3500,-20,400,70,4],[3450,-20,400,70,4],[3400,-20,400,70,4]]),['overrun']);
+
+const quiet = {info(){},warn(){}};
+// 车速和扭矩可能只在变化时上报：长时间匀速后再收油仍应触发回火。
+{
+  let now=100000; const original=Clock.now; Clock.now=()=>now;
+  try {
+    const feed=new Feed(null,quiet,()=>({loadSource:'auto',carIdle:800,maxTorque:400}));
+    const events=[]; feed.on('sample',p=>{ if(p.effect) events.push(p.effect); });
+    feed._gear(4);
+    Object.assign(feed.v,{speed:80,speedAt:now,torque:280,torqueAt:now,pedal:70,pedalAt:now});
+    for(let i=0;i<90;i++){ now+=100; feed.v.rpm=3000+i*5; feed.v.rpmAt=now; feed._sample(); }
+    for(let i=0;i<8;i++){ now+=100; feed.v.rpm=3445-i*40; feed.v.rpmAt=now; feed.v.torque=-20; feed.v.torqueAt=now; feed.v.pedal=0; feed.v.pedalAt=now; feed._sample(); }
+    assert.deepStrictEqual(events,['overrun'],'stale speed/torque after steady cruise');
+  } finally { Clock.now=original; }
+}
+// 单独的扭矩/踏板停止刷新（车速仍新鲜）时，auto 不应在 1.5 秒后错误退回转速估算。
+{
+  let now=100000; const original=Clock.now; Clock.now=()=>now;
+  try {
+    const feed=new Feed(null,quiet,()=>({loadSource:'auto',carIdle:800,maxTorque:400}));
+    const events=[]; feed.on('sample',p=>{ if(p.effect) events.push(p.effect); });
+    feed._gear(4);
+    Object.assign(feed.v,{speed:70,speedAt:now,torque:280,torqueAt:now,pedal:70,pedalAt:now});
+    for(let i=0;i<60;i++){ now+=50; feed.v.speedAt=now; feed.v.rpm=3000+i*5; feed.v.rpmAt=now; feed._sample(); }
+    for(let i=0;i<12;i++){ now+=50; feed.v.speedAt=now; feed.v.rpm=3400-i*60; feed.v.rpmAt=now; feed.v.torque=-20; feed.v.torqueAt=now; feed.v.pedal=0; feed.v.pedalAt=now; feed._sample(); }
+    assert.deepStrictEqual(events,['overrun'],'stale torque and pedal');
+  } finally { Clock.now=original; }
+}
+// 真实换挡信号可能早于掉转 300ms 以上，也可能晚于掉转；两种时序都应识别。
+{
+  let now=100000; const original=Clock.now; Clock.now=()=>now;
+  try {
+    const make=()=>{
+      now=100000;
+      const feed=new Feed(null,quiet,()=>({loadSource:'auto',carIdle:800,maxTorque:400}));
+      const events=[]; feed.on('sample',p=>{ if(p.effect) events.push({effect:p.effect,shiftRpm:p.shiftRpm,shiftDrop:p.shiftDrop}); });
+      feed._gear(3);
+      const tick=rpm=>{ now+=50; Object.assign(feed.v,{rpm,rpmAt:now,torque:280,torqueAt:now,pedal:70,pedalAt:now,speed:70,speedAt:now}); feed._sample(); };
+      return {feed,events,tick};
+    };
+    // 挡位信号先到，转速 300ms 后才下降。
+    let t=make();
+    for(let i=0;i<9;i++) t.tick(3000+i*50);
+    t.feed._gear(4);
+    for(const rpm of [3400,3400,3400,3400,3400,3400,3150,3120]) t.tick(rpm);
+    assert(t.events.some(e=>e.effect==='shift' && e.shiftRpm>=3350 && e.shiftDrop>=200),'gear before rpm drop');
+    // 转速先下降超过 180ms，挡位信号才到。
+    t=make();
+    for(let i=0;i<9;i++) t.tick(3000+i*50);
+    for(const rpm of [3200,2900,2800,2790,2785,2780,2780]) t.tick(rpm);
+    t.feed._gear(4);
+    t.tick(2780); t.tick(2780);
+    assert(t.events.some(e=>e.effect==='shift' && e.shiftRpm>=3350 && e.shiftDrop>=500),'rpm drop before gear signal');
+  } finally { Clock.now=original; }
+}
 
 // 通过真实注册的回调覆盖两种 SDK 事件格式。
 const gearbox = new Feed({ watch() {} }, console, () => ({ loadSource: 'auto' }));

@@ -18,10 +18,16 @@ const IF = {
   GEAR: 'de.bmw.infrastructure.VehicleInformation'
 };
 const FRESH_MS = 1500;
-// 车速仅在变化时上报，延长有效期可避免匀速时误显示 0 km/h。
+// 扭矩和踏板状态量也可能只在变化时上报；匀速巡航时不能因 1.5 秒未更新就退回转速估算。
+const LOAD_FRESH_MS = 300000;
+// 车速仅在变化时上报。界面显示沿用 8 秒有效期；回火/换挡判定使用最后已知车速，避免匀速巡航时被判为静止。
 const SPEED_FRESH_MS = 8000;
-// 挡位和转速走不同的回调。保留候选换挡，同时用短期转速历史找出换挡前转速。
-const SHIFT_WINDOW_MS = 300, SHIFT_LOOKBACK_MS = 180, UPSHIFT_SETTLE_MS = 80;
+// 挡位和转速走不同的回调，真实变速箱的挡位信号可能早于或晚于转速变化。
+// 保留 600ms 转速历史找换挡前转速，给换挡确认 900ms 窗口。
+const RPM_HIST_MS = 600, SLOPE_WINDOW_MS = 250;
+const SHIFT_WINDOW_MS = 900, SHIFT_LOOKBACK_MS = 600, UPSHIFT_SETTLE_MS = 80;
+// 收油后等待 200ms 滑行确认期间，候选拉转状态保持较长时间，兼容较慢的转速回调与换挡信号。
+const PULL_GAP_MS = 2000;
 // 实车初始门槛，均以实测转速为准。
 const UPSHIFT_MIN_DROP = 120, DOWNSHIFT_MIN_RISE = 200;
 const DOWNSHIFT_MIN_BEFORE = 2100, DOWNSHIFT_MIN_AFTER = 2500, CLOSED_THROTTLE_MS = 150;
@@ -214,7 +220,10 @@ class VehicleFeed extends EventEmitter {
     }
   }
 
-  fresh(key) { return this.clock.now() - this.v[key + 'At'] < FRESH_MS; }
+  fresh(key, ms) {
+    const at = this.v[key + 'At'];
+    return !!at && this.clock.now() - at < (ms || FRESH_MS);
+  }
 
   /* 当前车速（km/h）独立于转速；发动机关闭滑行时可能不再上报转速。 */
   speedAvailable() { return !!this.v.speedAt && this.clock.now() - this.v.speedAt < SPEED_FRESH_MS; }
@@ -258,26 +267,30 @@ class VehicleFeed extends EventEmitter {
 
   // 用实测转速和未平滑负载判断事件，避免合成补油影响识别。
   _effect(now, rpm, load, coast, idle, inferred, throttleClosed) {
-    const speed = this.speed(), prev = this.effectAt;
+    // 最后已知车速用于判定车辆是否在行驶；信号只在变化时上报，长时间匀速不能当作数据过期。
+    const speed = this.v.speedAt ? this.v.speed : 0, prev = this.effectAt;
     this.effectAt = now;
-    if (!prev || now - prev > 300 || speed < 10 || now - this.v.speedAt > 3000 ||
-        rpm < idle + 400) {
+    // 转速回调可能只在变化时到达，间隔超过 300ms 并不表示数据中断。
+    // 车速只在变化时上报，长时间匀速时保持最后已知值；只有从未收到才视为 0。
+    if (!prev || speed < 10 || rpm < idle + 400) {
       this.gearChange = null;
       this.pull = null;
       return;
     }
     if (this.gearChange) {
-      this.pull = null;
-      // 确认真实换挡时暂停转速推断，避免同一次换挡重复发声。
+      // 确认真实换挡时暂停推断，但不立即丢弃拉转状态：换挡信号常与收油同时发生，
+      // 若换挡未构成有效音效，随后的滑行仍应能触发收油回火。
       this.effectCooldown = Math.max(this.effectCooldown || 0, this.gearChange.at + 400);
-      return this._confirmGearEffect(now, rpm, idle, throttleClosed);
+      const gearEffect = this._confirmGearEffect(now, rpm, idle, throttleClosed);
+      if (gearEffect) this.pull = null;
+      return gearEffect;
     }
     if (this.gear <= 0 || now < this.effectCooldown) {
       this.pull = null;
       return;
     }
     let p = this.pull;
-    if (p && (now - p.at > 500 || speed < p.speed - 3)) this.pull = p = null;
+    if (p && now - p.at > PULL_GAP_MS) this.pull = p = null;
     if (!p) {
       if (load >= 0.16 && !coast && rpm >= idle + 850)
         this.pull = { at:now, start:now, rpm, speed, load };
@@ -296,7 +309,7 @@ class VehicleFeed extends EventEmitter {
     if (this.gear === undefined && drop >= Math.max(260, p.rpm * 0.09) && drop < p.rpm * 0.48 &&
         drop >= (now - p.at) * 1.05 && load >= (inferred ? 0.18 : 0.10) && !coast) event = 'shift';
     else if (p.lift && now - p.lift >= 200 && drop >= -30 &&
-        drop < Math.max(260, p.rpm * (this.gear > 0 ? 0.24 : 0.13))) event = 'overrun';
+        drop < Math.max(260, p.rpm * (this.gear > 0 ? 0.5 : 0.13))) event = 'overrun';
     if (event) {
       if (event === 'overrun') this.liftLoad = p.load;
       else {
@@ -310,23 +323,56 @@ class VehicleFeed extends EventEmitter {
     return event;
   }
 
+  /** 当前回火/换挡识别的内部状态，供音频诊断与车机日志判断触发条件卡在哪一步。 */
+  trace() {
+    const st = this.lastState;
+    if (!st) return 'FX 状态: 无车况数据';
+    const now = this.clock.now();
+    const p = this.pull, gc = this.gearChange;
+    const parts = [
+      'FX 状态: rpm=' + Math.round(st.rpm), 'src=' + st.src,
+      'load=' + st.load.toFixed(2), 'speed=' + st.speed.toFixed(0) +
+        '(' + (this.v.speedAt ? Math.round((now - this.v.speedAt) / 100) / 10 : '?') + 's前)',
+      'gear=' + (this.gear === undefined ? '?' : this.gear),
+      'ped=' + (st.pedalKnown ? st.pedal.toFixed(0) : '?'),
+      'coast=' + (st.coast ? 1 : 0), 'thr=' + (st.throttleClosed ? 1 : 0)
+    ];
+    parts.push('pull=' + (p ? Math.round(p.rpm) + '/' + p.load.toFixed(2) + '/' +
+      Math.round(now - p.at) + 'ms' + (p.lift ? '/c' + Math.round(now - p.lift) : '') : '-'));
+    parts.push('shift=' + (gc ? (gc.up ? 'U' : 'D') + '/' + Math.round(now - gc.at) + 'ms' : '-'));
+    parts.push('cd=' + Math.max(0, Math.round((this.effectCooldown || 0) - now)));
+    parts.push('fx=' + (st.effect || '-'));
+    return parts.join(' ');
+  }
+
   _sample() {
     const cfg = this.getCfg();
     const now = this.clock.now();
     const rpm = this.v.rpm;
     let load = 0, overrun = false, inferred = false, src = cfg.loadSource;
-    if (src === 'auto') src = this.fresh('torque') ? 'torque' : (this.fresh('pedal') ? 'pedal' : 'rpm');
-    // 基于最近约 250 毫秒计算转速变化率（rpm/s），供各负载来源使用。
+    const torqueFresh = this.fresh('torque', LOAD_FRESH_MS), pedalFresh = this.fresh('pedal', LOAD_FRESH_MS);
+    if (src === 'auto') {
+      // 最近 1.5 秒有更新的信号优先；两者都长时间未变时，使用最后更新的那一路状态量，最后才退回转速估算。
+      if (this.fresh('torque')) src = 'torque';
+      else if (this.fresh('pedal')) src = 'pedal';
+      else if (torqueFresh || pedalFresh) src = (torqueFresh ? this.v.torqueAt : -1) >= (pedalFresh ? this.v.pedalAt : -1) ? 'torque' : 'pedal';
+      else src = 'rpm';
+    }
+    // 保留 600ms 转速历史供换挡识别；变化率只取最近约 250 毫秒（rpm/s）。
     this.rpmHist.push([now, rpm]);
-    while (this.rpmHist.length > 2 && now - this.rpmHist[0][0] > 250) this.rpmHist.shift();
-    const h0 = this.rpmHist[0];
+    while (this.rpmHist.length > 2 && now - this.rpmHist[0][0] > RPM_HIST_MS) this.rpmHist.shift();
+    let h0 = this.rpmHist[this.rpmHist.length - 1];
+    for (let i = this.rpmHist.length - 1; i >= 0; i--) {
+      if (now - this.rpmHist[i][0] <= SLOPE_WINDOW_MS) h0 = this.rpmHist[i];
+      else break;
+    }
     const dt = (now - h0[0]) / 1000;
     const slope = dt > 0.05 ? (rpm - h0[1]) / dt : 0;
 
-    if (src === 'torque' && this.fresh('torque')) {
+    if (src === 'torque' && torqueFresh) {
       load = clamp(this.v.torque / (cfg.maxTorque || 400), 0, 1);
       overrun = this.v.torque < -3 && rpm > cfg.carIdle + 300;
-    } else if (src === 'pedal' && this.fresh('pedal')) {
+    } else if (src === 'pedal' && pedalFresh) {
       load = this.v.pedal / 100;
       overrun = this.v.pedal < 1 && rpm > cfg.carIdle + 400;
     } else {
@@ -343,7 +389,7 @@ class VehicleFeed extends EventEmitter {
     const coasting = useRecent ? recent < -220 :
       overrun || (!inferred && load <= 0.025 && recent <= 100);
     // 用平滑及补油前的驾驶员需求结束连响。优先看真实踏板；没踏板时保守参考扭矩，因为自动补油也可能产生正扭矩。
-    const pedalKnown = this.fresh('pedal');
+    const pedalKnown = this.fresh('pedal', LOAD_FRESH_MS);
     const liftResume = pedalKnown ? this.v.pedal > 3 : inferred ? recent > 300 : !overrun && load > 0.08;
     const demandKnown = pedalKnown || !inferred;
     const pedalOpen = pedalKnown ? this.v.pedal > 3 : !inferred && load > 0.06;
@@ -355,6 +401,15 @@ class VehicleFeed extends EventEmitter {
     this.effectFromGear = false;
     const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
       coasting, cfg.carIdle, inferred, throttleClosed);
+    const effectSpeed = this.v.speedAt ? this.v.speed : 0;
+    this.lastState = { now: now, rpm: rpm, load: useRecent ? clamp(recent / 1500, 0, 1) : load,
+      src: src, speed: effectSpeed, coast: coasting, overrun: overrun, inferred: inferred,
+      throttleClosed: throttleClosed, pedalKnown: pedalKnown, pedal: this.v.pedal, effect: effect };
+    // 行驶时每 3 秒记录一次触发状态，便于从车机日志判断回火/换挡为何没有触发。
+    if (effectSpeed >= 10 && rpm >= cfg.carIdle + 400 && (!this.lastTraceLog || now - this.lastTraceLog >= 3000)) {
+      this.lastTraceLog = now;
+      try { this.log.info('iconix: ' + this.trace()); } catch (e) { /* 忽略日志异常。 */ }
+    }
     // 降挡补油时转速可能快速上升而扭矩很小。短暂抬高负载，让声底表现出补油。
     if (slope > 900 && rpm > cfg.carIdle + 200) {
       // 延长补油前，只保留尚未过期的较高估算值。
@@ -373,7 +428,7 @@ class VehicleFeed extends EventEmitter {
       rpm: Math.max(0, rpm + ahead),
       measuredRpm: rpm,
       load: this.load,
-      speed: this.speed(),
+      speed: effectSpeed,
       overrun: overrun, effect: effect, liftLoad: this.liftLoad,
       liftResume: liftResume, effectFromGear: this.effectFromGear,
       shiftRpm: this.shiftRpm, shiftDrop: this.shiftDrop,
