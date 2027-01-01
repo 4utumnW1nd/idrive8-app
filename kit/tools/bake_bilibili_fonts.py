@@ -2,8 +2,13 @@
 """为 apps/bilibili 烘焙中文界面与标题字库。
 
 项目的 kit/runtime/fonts/cjk.json 只有 429 个字，B 站视频标题里的常用字覆盖不到。
-本脚本用 Noto Sans SC 把《通用规范汉字表》一级字（3500 字）、ASCII 和本应用源码里
-出现的中文烘焙成单个 32px 图集，输出到 apps/bilibili/bilibili-cjk.json。
+本脚本用 Noto Sans SC 把《现代汉语常用字表》常用字（2500 字）、ASCII、标点、日文假名、
+西里尔字母和本应用源码/预览数据里出现的中文烘焙成单个 40px 图集，输出到
+apps/bilibili/bilibili-cjk.json。
+为什么是 40px：iDrive 8 全屏布局把 1600×520 逻辑页放大约 1.319 倍（(764-80-48)/482）。
+原厂 cjk 图集是 44px，模拟声浪因此清晰；初版用 32px，24 逻辑像素以上的中文都会被放大发虚。
+40px 配合界面中文逻辑字号不超过 30（30×1.319≈39.6）全部是缩小采样；字数从 3500 减到
+2500 + 界面所需字符，避免较大的图集挤占 mgu-render 的全局共享字形纹理。
 build.py 只在构建 bilibili 应用时用它替换车机上的 cjk.json，其他应用继续使用原来的小字库。
 
 依赖：Pillow；字体：work/NotoSansSC.ttf（可用 BILI_FONT 指定其他 Noto Sans SC 字体文件）。
@@ -22,9 +27,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 FONT = os.environ.get('BILI_FONT', os.path.join(ROOT, 'work', 'NotoSansSC.ttf'))
 OUT = os.path.join(ROOT, 'apps', 'bilibili', 'bilibili-cjk.json')
-CHARSET = os.path.join(ROOT, 'apps', 'bilibili', 'common3500.txt')
+CHARSET = os.path.join(ROOT, 'apps', 'bilibili', 'common2500.txt')
 APPDIR = os.path.join(ROOT, 'apps', 'bilibili')
-SIZE = 32
+SIZE = 40
 ATLAS_W = 1024
 PUNCT = '·…—–“”‘’《》【】「」『』、。，！？：；（）～＋－％★☆♪▶◀→←↑↓•℃'
 

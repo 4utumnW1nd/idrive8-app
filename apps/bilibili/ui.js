@@ -131,11 +131,11 @@ function drawTV(cv, cx, cy, w, h, lw, col) {
 }
 
 function drawState(cv, title, sub) {
-  T(cv, title, W / 2, 258, 34, C.text, { align: 'center' });
+  T(cv, title, W / 2, 258, 30, C.text, { align: 'center' });
   if (sub) T(cv, fit(cv, sub, 22, 1200), W / 2, 300, 22, C.dim, { align: 'center' });
 }
 function drawError(cv, msg, title) {
-  T(cv, title || '加载失败', W / 2, 248, 34, C.amber, { align: 'center' });
+  T(cv, title || '加载失败', W / 2, 248, 30, C.amber, { align: 'center' });
   T(cv, fit(cv, msg || '', 22, 1200), W / 2, 292, 22, C.dim, { align: 'center' });
   T(cv, '按底栏「刷新」重试', W / 2, 330, 20, C.faint, { align: 'center' });
 }
@@ -172,9 +172,9 @@ function drawHero(cv, v, label, rank, page, pages) {
   T(cv, fit(cv, meta, 20, 470), x + 28, metaY, 20, '#ffffffd9');
   T(cv, '第 ' + page + ' / ' + pages + ' 组', x + w - 26, metaY, 19, '#ffffffb8', { align: 'right' });
 
-  const lines = wrap(cv, v.title || '（无标题）', 33, w - 56, 2);
+  const lines = wrap(cv, v.title || '（无标题）', 30, w - 56, 2);
   const lastBase = metaY - 44;
-  lines.forEach((line, i) => T(cv, line, x + 28, lastBase - (lines.length - 1 - i) * 42, 33, C.white));
+  lines.forEach((line, i) => T(cv, line, x + 28, lastBase - (lines.length - 1 - i) * 40, 30, C.white));
 }
 
 function drawRow(cv, v, rank, r) {
@@ -228,8 +228,8 @@ function drawMine(cv, st, now) {
     cv.card(64, 118, 900, 318, 24, [[0, '#191f30'], [1, '#10141f']]);
     const cx = 150, cy = 224, r = 54;
     cv.circle(cx, cy, r, C.pink);
-    T(cv, (L.user.uname || 'B').slice(0, 1), cx, cy + 16, 48, C.white, { align: 'center' });
-    T(cv, fit(cv, L.user.uname || '已登录', 36, 600), 232, 210, 36, C.text);
+    T(cv, (L.user.uname || 'B').slice(0, 1), cx, cy + 13, 30, C.white, { align: 'center' });
+    T(cv, fit(cv, L.user.uname || '已登录', 30, 600), 232, 210, 30, C.text);
     cv.roundRect(232, 232, 96, 32, 16, '#fb729933');
     T(cv, '已登录', 280, 255, 19, C.pink2, { align: 'center' });
     if (L.user.vip) T(cv, L.user.vip, 342, 255, 19, C.amber);
@@ -241,7 +241,7 @@ function drawMine(cv, st, now) {
     drawTV(cv, 1268, 276, 150, 104, 7, '#fb7299aa');
     return;
   }
-  T(cv, '扫码登录', 96, 204, 44, C.text);
+  T(cv, '扫码登录', 96, 200, 30, C.text);
   T(cv, '打开哔哩哔哩客户端', 96, 258, 24, C.dim);
   T(cv, '使用「扫一扫」登录', 96, 294, 24, C.dim);
   let status = '', col = C.pink;
@@ -261,7 +261,7 @@ function drawMine(cv, st, now) {
       for (let x = 0; x < m.size; x++) if (m.get(x, y)) cv.fillRect(ox + (x + 4) * px, oy + (y + 4) * px, px, px, '#0b0b10');
     }
   } else {
-    T(cv, '…', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h / 2 + 14, 44, '#9aa3b5', { align: 'center' });
+    T(cv, '…', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h / 2 + 12, 32, '#9aa3b5', { align: 'center' });
   }
   T(cv, L.status === 'scan' ? '请在手机上确认登录' : '二维码 3 分钟内有效', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h + 32, 20, C.dim, { align: 'center' });
 }

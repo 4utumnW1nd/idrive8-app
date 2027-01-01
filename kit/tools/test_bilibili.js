@@ -73,6 +73,7 @@ function stateWith(changes) {
 const detailState = stateWith({ detail: { video: fixtures.detail, full: fixtures.detail, loading: false, error: null } });
 
 const missing = new Map();
+let maxCjkLogical = 0;
 function checkGlyphs(s, size, opts) {
   s = String(s);
   const o = opts || {};
@@ -81,6 +82,7 @@ function checkGlyphs(s, size, opts) {
   else if (/[\u3000-\u9fff\uff00-\uffef]/.test(s)) family = 'cjk';
   else if (/[\u0400-\u04ff]/.test(s)) family = fonts.has('cyrillic') ? 'cyrillic' : (fonts.has('cjk') ? 'cjk' : 'label');
   const actual = fonts.has(family) ? family : 'label';
+  if (actual === 'cjk' && /[\u3000-\u9fff\uff00-\uffef]/.test(s)) maxCjkLogical = Math.max(maxCjkLogical, size);
   const atlas = fonts.get(actual, size, s);
   for (const ch of s) {
     if (ch === ' ' || ch === '\n') continue;
@@ -205,6 +207,11 @@ r = render('error', errorState);
 assert(r.labels.includes('加载失败'));
 assert(hasLabel(r, 'Internet uplink'));
 assert(r.hits.some((h) => h.act === 'refresh'));
+
+// 字体清晰度：iDrive 8 全屏把逻辑页面放大约 1.319 倍；中文逻辑字号必须 ≤ 30，字库基础字号必须 ≥ 40。
+assert(maxCjkLogical > 0 && maxCjkLogical <= 30, '中文逻辑字号应不超过 30px，实际 ' + maxCjkLogical);
+const hudCjk = fonts.get('cjk', 40, '中');
+assert(hudCjk && hudCjk.size >= 40, '中文字库基础字号应至少 40px，实际 ' + (hudCjk && hudCjk.size));
 
 /* ---------- 纯函数与 Recorder 视频指令 ---------- */
 assert.strictEqual(_internal.cleanTitle('<em class="keyword">科技</em> &amp; 生活'), '科技 & 生活');
