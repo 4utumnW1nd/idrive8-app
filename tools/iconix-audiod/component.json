@@ -1,7 +1,7 @@
 {
   "id": "iconix-audiod",
   "kind": "tool",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "title": "Sound Drive Audio",
   "description": "Audio-Dienst für Sound Drive: erzeugt den Motorsound und spielt ihn über die Fahrzeuglautsprecher.",
   "mguHmi": ["ID7", "ID8"],

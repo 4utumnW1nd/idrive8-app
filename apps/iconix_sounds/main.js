@@ -19,7 +19,7 @@ const Diagnose = require('./diagnose');
 const Clock = require('./clock');
 const Demo = require('./demo');
 
-const VERSION = '1.4.7'; // 音频服务协议与最低版本要求。Kit 顶栏在「设置」旁有独立的「声浪」选项卡，可退出设置并返回声浪页。
+const VERSION = '1.4.8'; // 音频服务协议与最低版本要求。Kit 顶栏在「设置」旁有独立的「声浪」选项卡，可退出设置并返回声浪页。
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
 // 实车上音频管理器约需 6 秒才能进入可听的 CS_CONNECTED 状态。收到车辆唤醒后的首批数据就提前连接，发动机运行期间及停机后短时间内维持连接，避免每次启动或暂停后丢失前几秒声音。
 const ROUTE_KEEP_MS = 120000;  // 收到最后一次播放、发动机运行或车辆唤醒信号后，保持音频连接的时长。

@@ -13,7 +13,7 @@ const cp = require('child_process');
 const path = require('path');
 const E = require('./engine');
 
-const VERSION = '1.4.7';
+const VERSION = '1.4.8';
 const SOCKETS = process.env.ICONIX_AUDIOD_SOCKET
   ? [process.env.ICONIX_AUDIOD_SOCKET]
   : ['/run/iconix-audiod/audiod.sock', '/tmp/iconix-audiod.sock'];
@@ -152,4 +152,3 @@ if (require.main === module) {
   if (process.argv.indexOf('--diag-json') >= 0) process.stdout.write(JSON.stringify({ endpoints: E.smartxEndpoints(), rings: E.rings() }));
   else runDaemon();
 }
-

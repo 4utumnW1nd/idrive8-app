@@ -10,7 +10,7 @@
   "mguHmi": ["ID7", "ID8"],
   "autostart": true,
   "requires": {
-    "iconix-audiod": "1.4.7"
+    "iconix-audiod": "1.4.8"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.CDS": {
