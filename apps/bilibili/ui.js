@@ -311,12 +311,13 @@ function drawDetail(cv, st) {
     (pb.phase === 'playing' || pb.phase === 'paused' || pb.phase === 'ended');
   if (showVideo) cv.video(1, px, py, pw, ph, 24);
   else if (!pb) {
+    const gateOn = st.speedGateOn !== false;
     drawTV(cv, px + pw - 104, py + 90, 86, 60, 5, '#ffffff1c');
     const cx = px + pw / 2, cy = py + ph / 2 - 24;
     cv.circle(cx, cy, 44, C.pink);
     cv.fill([[cx - 12, cy - 19], [cx - 12, cy + 19], [cx + 21, cy]], C.white);
     T(cv, '点击播放', cx, cy + 86, 26, C.text, { align: 'center' });
-    T(cv, '视频仅在停车时播放', cx, cy + 120, 21, C.dim, { align: 'center' });
+    T(cv, gateOn ? '视频仅在停车时播放' : '车速安全限制已关闭', cx, cy + 120, 21, gateOn ? C.dim : C.amber, { align: 'center' });
   }
 
   if (pb && (pb.phase === 'preparing' || pb.phase === 'starting')) {

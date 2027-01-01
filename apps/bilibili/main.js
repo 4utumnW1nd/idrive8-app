@@ -70,6 +70,7 @@ mgu.run({
       logoutArmedUntil: 0,
       playback: null,
       videoSupported: false,
+      speedGateOn: true,
       dirty: true
     };
     let qrTimer = null;
@@ -102,7 +103,9 @@ mgu.run({
       } catch (e) { log.warn('bilibili: speed watch: ' + (e && e.message || e)); }
     }
     function speedFresh() { return speedAt > 0 && Date.now() - speedAt < SPEED_FRESH_MS; }
-    function parked() { return speedFresh() && speed !== null && speed <= 0.5; }
+    // 车速限制默认开启；设置里改为 off 后跳过全部车速检查（未启动无信号、或行驶中都能播放）。
+    function speedGateOn() { return String(setting('speedGate', 'on')) !== 'off'; }
+    function parked() { return !speedGateOn() || (speedFresh() && speed !== null && speed <= 0.5); }
 
     /* ---------------- 视频帧登记 ---------------- */
     if (ctx.video) { try { ctx.video(VIDEO_ID, FRAME_FILE); } catch (e) { log.warn('bilibili: video register: ' + (e && e.message || e)); } }
@@ -236,8 +239,10 @@ mgu.run({
           duration: Number(v.duration) || 0, message: '渲染器不支持视频，需要 mgu-render 0.4.0 或更新版本', audio: false, pausedBy: null, at: Date.now() };
         st.dirty = true; return;
       }
-      if (!speedFresh()) { markNotice('无法读取车速信号，已禁止播放视频'); return; }
-      if (!parked()) { markNotice('车辆行驶中，请停车后再播放视频'); return; }
+      if (speedGateOn()) {
+        if (!speedFresh()) { markNotice('无法读取车速信号，已禁止播放视频（可在设置中关闭「车速限制」）'); return; }
+        if (!parked()) { markNotice('车辆行驶中，请停车后再播放视频'); return; }
+      }
       if (st.playback) await stopPlayback();
       const token = v.bvid + '-' + (++playSeq);
       st.playback = { bvid: v.bvid, token: token, phase: 'preparing', position: 0, duration: Number(v.duration) || 0,
@@ -308,8 +313,10 @@ mgu.run({
         st.dirty = true; return;
       }
       if (pb.phase === 'paused') {
-        if (!speedFresh()) { markNotice('无法读取车速信号，不能继续播放视频'); return; }
-        if (!parked()) { markNotice('车辆行驶中，请停车后继续播放'); return; }
+        if (speedGateOn()) {
+          if (!speedFresh()) { markNotice('无法读取车速信号，不能继续播放视频（可在设置中关闭「车速限制」）'); return; }
+          if (!parked()) { markNotice('车辆行驶中，请停车后继续播放'); return; }
+        }
         const res = await player.send({ op: 'resume' });
         if (currentPlayback() !== pb) return;
         if (res && res.ok) { pb.phase = 'playing'; pb.pausedBy = null; pb.message = ''; }
@@ -562,6 +569,8 @@ mgu.run({
       const now = Date.now();
       const sup = !!(ctx.videoSupported && ctx.videoSupported());
       if (sup !== st.videoSupported) { st.videoSupported = sup; st.dirty = true; }
+      const gate = speedGateOn();
+      if (gate !== st.speedGateOn) { st.speedGateOn = gate; st.dirty = true; }
       if (st.playback) { pollPlayer(false); motionCheck(); }
       const interval = st.playback ? 450 : 900;
       if (!st.dirty && now - lastDraw < interval) return undefined;

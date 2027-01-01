@@ -59,7 +59,8 @@ function blankState() {
     notice: null,
     logoutArmedUntil: 0,
     playback: null,
-    videoSupported: true
+    videoSupported: true,
+    speedGateOn: true
   };
 }
 
@@ -145,6 +146,12 @@ assert(r.labels.includes('返回列表'));
 assert(r.hits.some((h) => h.act === 'primary' && h.key === 'primary'));
 assert(r.hits.some((h) => h.act === 'back'));
 assert(r.hits.some((h) => h.act === 'primary' && h.key === 'play-box'));
+
+/* ---------- 详情：关闭车速限制 ---------- */
+r = render('detail-no-gate', stateWith({ detail: detailState.detail, speedGateOn: false }));
+assert(r.labels.includes('点击播放'));
+assert(r.labels.includes('车速安全限制已关闭'));
+assert(!r.labels.includes('视频仅在停车时播放'), '关闭车速限制后不应再显示仅停车提示');
 
 /* ---------- 详情：播放中 ---------- */
 r = render('detail-playing', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid) }));
@@ -301,8 +308,9 @@ async function testStateMachine() {
   let loopFn = null, targets = [];
   const noop = () => {};
   const log = { info: noop, warn: noop, error: noop, debug: noop };
+  const settings = { values: {}, get(k) { return this.values[k]; }, set: noop };
   const ctx = {
-    log: log, settings: { get: () => undefined, set: noop }, dataDir: os.tmpdir(),
+    log: log, settings: settings, dataDir: os.tmpdir(),
     ui: { onClick: (id, fn) => { handlers[id] = fn; }, image: () => Promise.resolve() },
     canvas: (w, h) => {
       const cv = new Canvas(w, h);
@@ -400,6 +408,21 @@ async function testStateMachine() {
     await press('primary');
     assert(reqCount('resume') === resumes + 1, '停车后继续没有发送 resume');
     await flush(); await frame();
+
+    // 关闭车速限制：行驶中不自动暂停，暂停后可在行驶中继续（未启动无信号时同理放行）
+    settings.values.speedGate = 'off';
+    await frame();
+    speedHandler(1920); await flush(); await frame();   // 30 km/h
+    assert.strictEqual(playerState.state, 'playing', '关闭车速限制后行驶中不应自动暂停');
+    await press('primary');                              // 暂停
+    assert.strictEqual(playerState.state, 'paused', '关闭车速限制后暂停失败');
+    const resumesOff = reqCount('resume');
+    await press('primary');                              // 行驶中继续
+    assert.strictEqual(playerState.state, 'playing', '关闭车速限制后行驶中应能继续');
+    assert(reqCount('resume') === resumesOff + 1, '关闭车速限制后行驶中没有发送 resume');
+    await flush(); await frame();
+    settings.values.speedGate = 'on';
+    speedHandler(0); await flush(); await frame();
 
     // 返回列表：停止播放并断开音频通道
     const stopsBefore = reqCount('stop');

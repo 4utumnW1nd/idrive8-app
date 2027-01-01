@@ -469,6 +469,9 @@ class Player:
             to = min(max(0.0, to), self.duration)
         else:
             to = max(0.0, to)
+        # 先停掉旧的 ffmpeg（终止进程可能耗时），再开始新一段的计时；否则 kill 的时间会被算成播放进度。
+        self.gen += 1
+        await self._kill_procs()
         self.start_media = to
         self.run_elapsed = 0.0
         self.run_clock = time.monotonic()
