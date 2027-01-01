@@ -19,6 +19,7 @@ const MAX_STREAMS = 2;
 const MAX_CACHE = 12;
 const RETRY_MS = 60000;
 const SLOT_BASE = 201;
+const MAX_SLOTS = 8;      // 列表 6 张 + 详情页当前视频与后续推荐
 
 function coverUrl(pic) {
   const u = String(pic || '');
@@ -182,9 +183,9 @@ class CoverCache {
 
   /** 按界面当前页的可见顺序更新封面槽；每帧调用也可以（没有变化时几乎无开销）。 */
   sync(list) {
-    const wanted = (list || []).slice(0, 5);
+    const wanted = (list || []).slice(0, MAX_SLOTS);
     const keep = {};
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < MAX_SLOTS; i++) {
       const slotId = SLOT_BASE + i, item = wanted[i] || null, ent = this.slots[slotId];
       if (!item) {
         if (ent) { delete this.covers[ent.bvid]; if (ent.state === 'loading') ent.token = -1; delete this.slots[slotId]; }

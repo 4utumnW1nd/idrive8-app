@@ -102,6 +102,9 @@ mgu.run({
       hot: { items: [], loading: false, error: null, at: 0 },
       searchView: 'hot',
       detail: null,
+      related: { bvid: '', items: [], loading: false, error: null },
+      danmaku: { bvid: '', cid: 0, items: [], loading: false, error: null },
+      danmakuOn: true,
       login: emptyLogin(),
       notice: null,
       logoutArmedUntil: 0,
@@ -136,6 +139,16 @@ mgu.run({
         const v = ctx.settings && ctx.settings.get ? ctx.settings.get(key) : undefined;
         return v === undefined || v === null ? def : v;
       } catch (e) { return def; }
+    }
+    st.danmakuOn = String(setting('danmaku', 'on')) === 'on';
+    if (ctx.settings && ctx.settings.onChange) {
+      try {
+        ctx.settings.onChange((key, value) => {
+          if (key !== 'danmaku') return;
+          st.danmakuOn = String(value) === 'on'; st.dirty = true;
+          if (st.danmakuOn && st.detail && st.detail.full && st.detail.full.cid) ensureDanmaku(st.detail.video.bvid, st.detail.full.cid, false);
+        });
+      } catch (e) { /* 忽略。 */ }
     }
     function markNotice(text) {
       st.notice = { text: String(text || ''), until: Date.now() + NOTICE_MS };
@@ -191,7 +204,7 @@ mgu.run({
       if (!list || list.loading) return;
       if (list.error && !list.items.length) { loadList(kind, true); return; }
       if (!list.items.length) return;
-      const pages = Math.max(1, Math.ceil(list.items.length / 5));
+      const pages = Math.max(1, Math.ceil(list.items.length / UI.PAGE_SIZE));
       const next = (list.page || 0) + 1;
       if (next < pages) { list.page = next; st.dirty = true; return; }
       if (kind === 'ranking') { list.page = 0; st.dirty = true; return; }
@@ -223,17 +236,86 @@ mgu.run({
       st.hot.loading = false; st.dirty = true;
     }
 
+    function turnPage(delta) {
+      if (st.detail) return;
+      let kind = null;
+      if (st.tab === 'popular' || st.tab === 'ranking') kind = st.tab;
+      else if (st.tab === 'search' && st.searchView === 'results') kind = 'search';
+      if (!kind) return;
+      const list = st.lists[kind];
+      if (!list || !list.items || !list.items.length) return;
+      const pages = Math.max(1, Math.ceil(list.items.length / UI.PAGE_SIZE));
+      if (delta > 0) {
+        const next = (list.page || 0) + 1;
+        if (next < pages) { list.page = next; st.dirty = true; }
+        else loadMore(kind);
+      } else {
+        const next = (list.page || 0) - 1;
+        list.page = next >= 0 ? next : pages - 1;
+        st.dirty = true;
+      }
+    }
+
+    function toggleDanmaku() {
+      const next = st.danmakuOn ? 'off' : 'on';
+      try { if (ctx.settings && ctx.settings.set) ctx.settings.set('danmaku', next); } catch (e) { /* 忽略。 */ }
+      st.danmakuOn = next === 'on';
+      st.dirty = true;
+      if (st.danmakuOn && st.detail && st.detail.full && st.detail.full.cid) {
+        ensureDanmaku(st.detail.video.bvid, st.detail.full.cid, false);
+      }
+    }
+
     /* ---------------- 详情 ---------------- */
-    async function reloadDetail() {
+    async function ensureRelated(bvid, force) {
+      if (!bvid) return;
+      if (!st.detail || !st.detail.video || st.detail.video.bvid !== bvid) return;
+      if (!force && st.related && st.related.bvid === bvid) return;
+      st.related = { bvid: bvid, items: [], loading: true, error: null };
+      st.dirty = true;
+      try {
+        const items = await client.related(bvid);
+        if (!st.detail || !st.detail.video || st.detail.video.bvid !== bvid) return;
+        st.related.items = items || [];
+      } catch (e) {
+        if (st.detail && st.detail.video && st.detail.video.bvid === bvid) st.related.error = friendly(e);
+        log.warn('bilibili: related: ' + (e && e.stack || e));
+      }
+      if (st.detail && st.detail.video && st.detail.video.bvid === bvid) { st.related.loading = false; st.dirty = true; }
+    }
+
+    async function ensureDanmaku(bvid, cid, force) {
+      if (!bvid || !cid) return;
+      if (!st.detail || !st.detail.video || st.detail.video.bvid !== bvid) return;
+      if (!force && st.danmaku && st.danmaku.bvid === bvid) return;
+      st.danmaku = { bvid: bvid, cid: cid, items: [], loading: true, error: null };
+      st.dirty = true;
+      try {
+        const items = await client.danmaku(cid);
+        if (!st.detail || !st.detail.video || st.detail.video.bvid !== bvid) return;
+        st.danmaku.items = items || [];
+      } catch (e) {
+        if (st.detail && st.detail.video && st.detail.video.bvid === bvid) st.danmaku.error = friendly(e);
+        log.warn('bilibili: danmaku: ' + (e && e.stack || e));
+      }
+      if (st.detail && st.detail.video && st.detail.video.bvid === bvid) { st.danmaku.loading = false; st.dirty = true; }
+    }
+
+    async function reloadDetail(force) {
       const d = st.detail;
       if (!d) return;
       d.loading = true; d.error = null; st.dirty = true;
       try {
         const full = await client.view(d.video.bvid);
+        if (st.detail !== d) return;   // 等待期间用户已返回或打开了另一个视频，不覆盖当前详情。
         if (!full.owner) full.owner = d.video.owner;
         if (!full.tname) full.tname = d.video.tname;
         if (!full.views) full.views = d.video.views;
         d.full = full;
+        if (d.video && d.video.bvid) {
+          ensureRelated(d.video.bvid, !!force);
+          if (st.danmakuOn && full.cid) ensureDanmaku(d.video.bvid, full.cid, !!force);
+        }
       } catch (e) {
         d.error = friendly(e);
         log.warn('bilibili: view: ' + (e && e.stack || e));
@@ -241,16 +323,29 @@ mgu.run({
       d.loading = false; st.dirty = true;
     }
 
+    function openItem(v) {
+      if (!v || !v.bvid) return;
+      stopQr();
+      if (st.playback) stopPlayback();
+      st.detail = { video: v, full: null, loading: true, error: null };
+      st.related = { bvid: '', items: [], loading: false, error: null };
+      st.danmaku = { bvid: '', cid: 0, items: [], loading: false, error: null };
+      st.dirty = true;
+      ensureRelated(v.bvid, true);
+      reloadDetail();
+    }
+
     function openVideo(index) {
       const kind = st.tab === 'search' && st.searchView === 'results' ? 'search' : st.tab;
       const list = st.lists[kind];
       const v = list && list.items && list.items[index];
-      if (!v) return;
-      stopQr();
-      if (st.playback) stopPlayback();
-      st.detail = { video: v, full: null, loading: true, error: null };
-      st.dirty = true;
-      reloadDetail();
+      if (v) openItem(v);
+    }
+
+    function openRelated(bvid) {
+      const rel = st.related;
+      const v = rel && rel.items && rel.items.filter((x) => x.bvid === bvid)[0];
+      if (v) openItem(v);
     }
 
     /* ---------------- 播放器 ---------------- */
@@ -330,7 +425,7 @@ mgu.run({
       if (st.playback) await stopPlayback();
       const token = v.bvid + '-' + (++playSeq);
       st.playback = { bvid: v.bvid, token: token, phase: 'preparing', position: 0, duration: Number(v.duration) || 0,
-        message: '正在获取播放地址…', pausedBy: null, audio: false, audioError: false, at: Date.now() };
+        message: '正在获取播放地址…', pausedBy: null, audio: false, audioError: false, positionAt: Date.now(), at: Date.now() };
       st.audioRouteReady = false;
       st.dirty = true;
       const t0 = Date.now();
@@ -444,7 +539,7 @@ mgu.run({
         }
         const res = await player.send({ op: 'resume' });
         if (currentPlayback() !== pb) return;
-        if (res && res.ok) { pb.phase = 'playing'; pb.pausedBy = null; pb.message = ''; }
+        if (res && res.ok) { pb.phase = 'playing'; pb.pausedBy = null; pb.message = ''; pb.positionAt = Date.now(); }
         else markNotice((res && res.error) || '恢复播放失败');
         st.dirty = true; return;
       }
@@ -469,7 +564,7 @@ mgu.run({
       const prevPhase = pb.phase;
       // 先切到“正在跳转/缓冲”状态：daemon 重启音频/视频的两个 ffmpeg 需要一点时间，
       // 旧版本会在这段时间继续显示上一帧，看起来就像画面卡死。
-      pb.phase = 'starting'; pb.position = to; pb.message = '正在跳转…'; st.dirty = true;
+      pb.phase = 'starting'; pb.position = to; pb.positionAt = Date.now(); pb.message = '正在跳转…'; st.dirty = true;
       const res = await player.send({ op: 'seek', to: to });
       if (currentPlayback() !== pb) return;
       if (res && res.ok) {
@@ -486,7 +581,7 @@ mgu.run({
 
     function applyStatus(s, pb) {
       if (s.state === 'playing') {
-        if (pb.phase !== 'playing') { pb.phase = 'playing'; pb.message = ''; }
+        if (pb.phase !== 'playing') { pb.phase = 'playing'; pb.message = ''; pb.positionAt = Date.now(); }
       } else if (s.state === 'paused') {
         if (pb.phase !== 'paused') { pb.phase = 'paused'; pb.pausedBy = pb.pausedBy || 'user'; }
       } else if (s.state === 'ended') {
@@ -548,6 +643,7 @@ mgu.run({
         }
         if (String(s.id || '') !== cur.token) return;
         cur.position = Number(s.position) || 0;
+        cur.positionAt = Date.now();
         if (Number(s.duration)) cur.duration = Number(s.duration);
         if (s.width) cur.width = s.width;
         if (s.height) cur.height = s.height;
@@ -703,7 +799,7 @@ mgu.run({
 
     /* ---------------- 动作 ---------------- */
     function refresh() {
-      if (st.detail) { reloadDetail(); return; }
+      if (st.detail) { reloadDetail(true); return; }
       if (st.tab === 'popular' || st.tab === 'ranking') loadList(st.tab, true);
       else if (st.tab === 'search') {
         if (st.searchView === 'results') loadList('search', true); else ensureHot(true);
@@ -724,6 +820,9 @@ mgu.run({
       if (!h) return;
       if (h.act === 'tab') switchTab(h.tab);
       else if (h.act === 'open') openVideo(h.index);
+      else if (h.act === 'open-related') openRelated(h.bvid);
+      else if (h.act === 'page') turnPage(h.delta);
+      else if (h.act === 'danmaku') toggleDanmaku();
       else if (h.act === 'search') {
         const list = st.lists.search;
         list.keyword = h.keyword; list.items = []; list.error = null; list.page = 0; list.apiPage = 0; list.done = false; list.at = 0;
@@ -739,13 +838,16 @@ mgu.run({
 
     if (ctx.ui && ctx.ui.onClick) {
       ctx.ui.onClick('BTN_NEXT', () => {
-        if (st.detail) return;
-        if (st.tab === 'popular' || st.tab === 'ranking') loadMore(st.tab);
-        else if (st.tab === 'search' && st.searchView === 'results') loadMore('search');
+        turnPage(1);
       });
       ctx.ui.onClick('BTN_REFRESH', refresh);
       ctx.ui.onClick('BTN_BACK', back);
       ctx.ui.onClick('BTN_TAB', () => switchTab(TABS[(TABS.indexOf(st.tab) + 1) % TABS.length]));
+    }
+    if (ctx.onTab) {
+      ctx.onTab((i) => {
+        if (i >= 0 && i < TABS.length) switchTab(TABS[i]);
+      });
     }
 
     /* ---------------- 绘制循环 ---------------- */
@@ -760,7 +862,10 @@ mgu.run({
       const LG = st.login;
       if (st.tab === 'mine' && !st.detail && (LG.status === 'checking' || LG.status === 'offline') &&
         !LG.busy && now - (LG.lastTry || 0) > 5000) ensureLogin();
-      const interval = st.playback ? 450 : 900;
+      // 播放中且弹幕可见时以约 22 fps 重绘，让滚动弹幕平滑移动；其余情况仍按 450ms/900ms 保活。
+      const dmAnimate = !!(st.detail && st.playback && st.playback.phase === 'playing' && st.danmakuOn !== false &&
+        st.danmaku && st.danmaku.items && st.danmaku.items.length);
+      const interval = st.playback ? (dmAnimate ? 45 : 450) : 900;
       if (!st.dirty && now - lastDraw < interval) return undefined;
       const cv = ctx.canvas(UI.W, UI.H);
       if (cv.clear) cv.clear(UI.C.bg);

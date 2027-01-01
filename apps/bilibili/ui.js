@@ -1,14 +1,16 @@
 'use strict';
 /**
- * 哔哩哔哩应用的界面绘制（0.3，参考 blbl 的大屏风格重做）。
+ * 哔哩哔哩应用的界面绘制（0.4，按 iDrive 8 的宽屏内容区重排）。
  *
- * 视觉结构：深炭灰底 + 左侧竖排图标导航 + 顶部居中标签（选中白字 + 紫色下划线）+
- * 圆角封面卡片网格（封面左下角播放量/弹幕，右下角时长，两行标题，UP 主与日期）。
- * 封面来自 B 站真实图片（cover.js 下载并解码）；拿不到时按视频画渐变占位封面。
- * 只使用 Recorder 与 Canvas 共有的绘图接口，因此同一份 draw() 既能在车机上由
- * mgu-render 绘制，也能在电脑上重放成 PNG 预览。
+ * 逻辑内容区 1600×380：Kit 用 screens[].fullSrc 把它映射到 2880×684（scale 1.8），
+ * 正好铺满 ID8 状态条下方、去掉底部按钮栏后的整个应用区域。顶栏标签由 Kit 绘制
+ * （cv.chrome.tabs），本文件只画内容区；画布 y=0 从 Kit 顶栏下方开始，不会被状态栏遮住。
+ *
+ * 列表：左侧 80px 图标栏 + 2 列 × 3 行的小封面卡片（封面 152×86，标题在右侧自动换行）。
+ * 详情：640×360 大视频 + 右侧简介/播放控制 + 最右侧后续推荐；弹幕叠在视频上。
+ * 字体：device = 逻辑字号 × 1.8；40px CJK 图集要求中文逻辑字号 ≤ 22，本文件中文不超过 22。
  */
-const W = 1600, H = 520;
+const W = 1600, H = 380;
 const fonts = require('./kit/fonts');
 const C = {
   bg: '#0b0c10', rail: '#101116', railActive: '#241d38',
@@ -25,25 +27,44 @@ const TABS = [
 ];
 
 /* ---------- 布局 ---------- */
-const RAIL = { x: 0, y: 0, w: 96, h: H };
-const RAIL_BOX = TABS.map((t, i) => ({ x: 12, y: 112 + i * 84, w: 72, h: 72 }));
-const TAB_BOX = TABS.map((t, i) => ({ x: 623 + i * 118, y: 20, w: 96, h: 44, r: 22 }));
-const CARD = { x: 128, y: 120, w: 272, h: 153, gap: 20, titleY: 304, metaY: 362 };
-const CARD_BOX = [0, 1, 2, 3, 4].map((i) => ({
-  x: CARD.x + i * (CARD.w + CARD.gap), y: CARD.y, w: CARD.w, h: 258, r: 14
-}));
-const HERO = CARD_BOX[0];
-const ROW_BOX = CARD_BOX.slice(1);
-const HOT_BOX = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => ({
-  x: 128 + (i < 5 ? 0 : 732), y: 146 + (i % 5) * 66, w: 708, h: 56
-}));
-const QR_BOX = { x: 1204, y: 96, w: 304, h: 304 };
-const PBOX = { x: 128, y: 56, w: 736, h: 414 };
-const IX = 900, IW = 668;
-const LOGOUT_BOX = { x: 284, y: 296, w: 180, h: 46 };
-const BACK_BOX = { x: 900, y: 56, w: 130, h: 42 };
-const PRIMARY_BOX = { x: 1392, y: 56, w: 176, h: 42 };
-const CENTER = 848;   // 内容区水平中心
+const PAGE_SIZE = 6;
+const RAIL = { x: 0, y: 0, w: 80, h: H };
+const RAIL_BOX = TABS.map((t, i) => ({ x: 8, y: 8 + i * 58, w: 64, h: 56 }));
+const RAIL_REFRESH = { x: 8, y: 296, w: 64, h: 28, r: 14 };
+const RAIL_BACK = { x: 8, y: 330, w: 64, h: 28, r: 14 };
+const CONTENT = { x: 96, y: 0, w: 1488, h: H };
+const CENTER = CONTENT.x + CONTENT.w / 2;
+const LIST_GAP = 20;
+const LIST_COL_W = (CONTENT.w - LIST_GAP) / 2;
+const LIST_ROW_STEP = 102;
+const CARD = { coverW: 152, coverH: 86 };
+const CARD_BOX = [];
+for (let i = 0; i < PAGE_SIZE; i++) {
+  CARD_BOX.push({
+    x: CONTENT.x + (i % 2) * (LIST_COL_W + LIST_GAP), y: 8 + Math.floor(i / 2) * LIST_ROW_STEP,
+    w: LIST_COL_W, h: CARD.coverH
+  });
+}
+const PAGE_ARROW_L = { x: CENTER - 96, y: 332, w: 32, h: 26, r: 13 };
+const PAGE_ARROW_R = { x: CENTER + 64, y: 332, w: 32, h: 26, r: 13 };
+const HOT_BOX = [];
+for (let i = 0; i < 10; i++) {
+  HOT_BOX.push({ x: CONTENT.x + (i < 5 ? 0 : 752), y: 58 + (i % 5) * 58, w: 736, h: 44 });
+}
+const QR_BOX = { x: 1318, y: 36, w: 250, h: 250 };
+const PBOX = { x: 96, y: 8, w: 640, h: 360 };
+const IX = 752, IW = 408;
+const RIX = 1176, RIW = 408;
+const PRIMARY_BOX = { x: IX, y: 250, w: 112, h: 38, r: 19 };
+const SEEK_M15_BOX = { x: IX + 120, y: 250, w: 54, h: 38, r: 19 };
+const SEEK_P15_BOX = { x: IX + 182, y: 250, w: 54, h: 38, r: 19 };
+const DANMAKU_BOX = { x: IX + 244, y: 250, w: 96, h: 38, r: 19 };
+const REC_BOX = [];
+for (let i = 0; i < 4; i++) {
+  REC_BOX.push({ x: RIX, y: 36 + i * 80, w: RIW, h: 72, coverW: 128, coverH: 72 });
+}
+const LOGOUT_BOX = { x: 236, y: 176, w: 140, h: 38, r: 19 };
+const CARD_PLACEHOLDER_TV = 24;
 
 function pad2(n) { return n < 10 ? '0' + n : String(n); }
 
@@ -69,8 +90,6 @@ function fmtDate(sec) {
 }
 
 /* ---------- 文字清洗 ---------- */
-// B 站标题里混有表情符号、数学粗体字母、零宽连接符等。字库里没有的字符直接丢弃（粗体字母先还原成 ASCII），
-// 避免画面上出现满屏的「?」。与 kit/runtime/fonts.js 使用同一套字族判定。
 const cleanCache = new Map();
 function familyFor(s, opts) {
   let name = (opts && opts.font) || 'label';
@@ -149,35 +168,33 @@ function wrap(cv, text, size, maxW, maxLines, font) {
 
 /* ---------- 图标 ---------- */
 function iconFlame(cv, cx, cy, col, hole) {
-  cv.fill([[cx, cy - 13], [cx + 7, cy - 2], [cx + 8, cy + 5], [cx + 4, cy + 11], [cx - 3, cy + 12],
-    [cx - 9, cy + 7], [cx - 8, cy - 1], [cx - 4, cy - 6], [cx - 1, cy - 8]], col);
-  if (hole) cv.fill([[cx, cy - 1], [cx + 3, cy + 5], [cx + 1, cy + 9], [cx - 3, cy + 8], [cx - 4, cy + 4]], hole);
+  cv.fill([[cx, cy - 12], [cx + 6, cy - 2], [cx + 7, cy + 4], [cx + 4, cy + 9], [cx - 3, cy + 10],
+    [cx - 8, cy + 6], [cx - 7, cy - 1], [cx - 4, cy - 5], [cx - 1, cy - 7]], col);
+  if (hole) cv.fill([[cx, cy - 1], [cx + 3, cy + 4], [cx + 1, cy + 8], [cx - 3, cy + 7], [cx - 4, cy + 4]], hole);
 }
 function iconBars(cv, cx, cy, col) {
-  cv.roundRect(cx - 11, cy + 2, 6, 10, 3, col);
-  cv.roundRect(cx - 3, cy - 5, 6, 17, 3, col);
-  cv.roundRect(cx + 5, cy - 11, 6, 23, 3, col);
+  cv.roundRect(cx - 10, cy + 2, 5, 9, 2.5, col);
+  cv.roundRect(cx - 3, cy - 4, 5, 15, 2.5, col);
+  cv.roundRect(cx + 4, cy - 10, 5, 21, 2.5, col);
 }
 function iconSearch(cv, cx, cy, col) {
-  cv.arc(cx - 2, cy - 2, 7.5, 10.2, 0, 360, col);
-  cv.line(cx + 5, cy + 5, cx + 12, cy + 12, 3.4, col);
+  cv.arc(cx - 2, cy - 2, 6.8, 9.2, 0, 360, col);
+  cv.line(cx + 4, cy + 4, cx + 11, cy + 11, 3, col);
 }
 function iconUser(cv, cx, cy, col) {
-  cv.circle(cx, cy - 6, 6.5, col);
-  cv.roundRect(cx - 12, cy + 3, 24, 12, 9, col);
+  cv.circle(cx, cy - 6, 6, col);
+  cv.roundRect(cx - 11, cy + 3, 22, 11, 8, col);
 }
-
-/* ---------- 共用图形 ---------- */
 function drawTV(cv, cx, cy, w, h, lw, col) {
   const top = cy - h / 2;
   cv.line(cx - w * 0.16, top - h * 0.24, cx, top, lw, col);
   cv.line(cx + w * 0.16, top - h * 0.24, cx, top, lw, col);
-  cv.strokeRoundRect(cx - w / 2, top, w, h, Math.max(5, w * 0.14), lw, col);
+  cv.strokeRoundRect(cx - w / 2, top, w, h, Math.max(4, w * 0.14), lw, col);
   cv.roundRect(cx - w * 0.22, cy - h * 0.12, w * 0.12, h * 0.3, w * 0.05, col);
   cv.roundRect(cx + w * 0.1, cy - h * 0.12, w * 0.12, h * 0.3, w * 0.05, col);
 }
 
-/* ---------- 占位封面（没有真实封面时） ---------- */
+/* ---------- 占位封面 ---------- */
 const ART = [
   ['#ff7eb6', '#7c3aed'], ['#38bdf8', '#1d4ed8'], ['#fb923c', '#db2777'], ['#34d399', '#0f766e'],
   ['#c084fc', '#4f46e5'], ['#f472b6', '#be185d'], ['#facc15', '#ea580c'], ['#60a5fa', '#312e81']
@@ -193,134 +210,135 @@ function placeholderCover(cv, v, x, y, w, h, r, index) {
   cv.card(x, y, w, h, r, [[0, p[0]], [1, p[1]]]);
   cv.circle(x + w * 0.82, y + h * 0.22, w * 0.2, '#ffffff1c');
   cv.circle(x + w * 0.12, y + h * 1.02, w * 0.3, '#00000026');
-  drawTV(cv, x + w * 0.82, y + h * 0.44, 68, 48, 5, '#ffffffcc');
-  T(cv, pad2((index || 0) + 1), x + 18, y + 46, 34, '#ffffffd9', { font: 'bold' });
+  const tv = Math.max(24, Math.min(w, h) * 0.42);
+  drawTV(cv, x + w * 0.82, y + h * 0.44, tv, tv * 0.7, Math.max(2, tv * 0.07), '#ffffffcc');
+  T(cv, pad2((index || 0) + 1), x + 10, y + 27, 20, '#ffffffd9', { font: 'bold' });
 }
 
-/* ---------- 顶部标签与页码 ---------- */
+function coverOf(st, v) {
+  const c = st.covers && st.covers[v && v.bvid];
+  return c && c.ready && c.id ? c : null;
+}
+
+function drawCoverImage(cv, st, v, x, y, w, h, r, index) {
+  const cov = coverOf(st, v);
+  if (cov && typeof cv.image === 'function') cv.image(cov.id, x, y, w, h, r);
+  else placeholderCover(cv, v, x, y, w, h, r, index);
+}
+
+/* ---------- 左侧图标栏 ---------- */
+function canBack(st) {
+  return !!(st.detail || (st.tab === 'search' && st.searchView === 'results') || st.tab !== 'popular');
+}
+
+function drawRail(cv, st) {
+  cv.fillRect(RAIL.x, RAIL.y, RAIL.w, RAIL.h, C.rail);
+  cv.line(RAIL.w - 0.5, 0, RAIL.w - 0.5, H, 1, '#1b1c22');
+  TABS.forEach((t, i) => {
+    const r = RAIL_BOX[i], on = st.tab === t.id;
+    if (on) cv.roundRect(r.x, r.y, r.w, r.h, 16, C.railActive);
+    const col = on ? '#d6c8ff' : '#8a8f9c', cx = r.x + r.w / 2, cy = r.y + 22;
+    if (t.id === 'popular') iconFlame(cv, cx, cy, col, on ? C.railActive : C.rail);
+    else if (t.id === 'ranking') iconBars(cv, cx, cy, col);
+    else if (t.id === 'search') iconSearch(cv, cx, cy, col);
+    else iconUser(cv, cx, cy, col);
+    T(cv, t.label, cx, r.y + 46, 14, col, { align: 'center' });
+  });
+  // 原来底栏的刷新/返回放在图标栏的空白处，不再单独占用一整条高度。
+  cv.roundRect(RAIL_REFRESH.x, RAIL_REFRESH.y, RAIL_REFRESH.w, RAIL_REFRESH.h, RAIL_REFRESH.r, '#191b22');
+  T(cv, '刷新', RAIL_REFRESH.x + RAIL_REFRESH.w / 2, RAIL_REFRESH.y + 19, 13, C.dim, { align: 'center' });
+  if (canBack(st)) {
+    cv.roundRect(RAIL_BACK.x, RAIL_BACK.y, RAIL_BACK.w, RAIL_BACK.h, RAIL_BACK.r, '#191b22');
+    T(cv, '返回列表', RAIL_BACK.x + RAIL_BACK.w / 2, RAIL_BACK.y + 19, 13, C.text, { align: 'center' });
+  }
+}
+
+/* ---------- 顶栏标签交给 Kit 绘制 ---------- */
+function setChrome(cv, st) {
+  if (!cv.chrome) return;
+  const sel = TABS.map((t) => t.id).indexOf(st.tab);
+  cv.chrome.tabs = { tabs: TABS.map((t) => t.label), sel: sel < 0 ? 0 : sel, badges: [] };
+}
+
+/* ---------- 状态 ---------- */
+function drawState(cv, title, sub) {
+  cv.circle(CENTER, 132, 32, '#15171d');
+  cv.roundRect(CENTER - 15, 130, 7, 7, 2, C.accent);
+  cv.roundRect(CENTER - 4, 125, 7, 12, 2, C.accent);
+  cv.roundRect(CENTER + 8, 120, 7, 17, 2, C.accent);
+  T(cv, title, CENTER, 190, 20, C.text, { align: 'center' });
+  if (sub) T(cv, fit(cv, sub, 14, 900), CENTER, 216, 14, C.dim, { align: 'center' });
+}
+function drawError(cv, msg, title) {
+  cv.circle(CENTER, 128, 30, '#1d1a16');
+  T(cv, '!', CENTER, 138, 24, C.amber, { font: 'bold', align: 'center' });
+  T(cv, title || '加载失败', CENTER, 186, 20, C.text, { align: 'center' });
+  T(cv, fit(cv, msg || '', 14, 900), CENTER, 212, 14, C.dim, { align: 'center' });
+  T(cv, '按左侧刷新重试', CENTER, 238, 13, C.faint, { align: 'center' });
+}
+function drawNotice(cv, text) {
+  const w = Math.min(700, Wd(cv, text, 14) + 36);
+  const x = 1584 - w, y = 8;
+  cv.roundRect(x, y, w, 30, 15, '#2a2340f2');
+  T(cv, fit(cv, text, 14, w - 24), x + w / 2, y + 20, 14, C.accent2, { align: 'center' });
+}
+
+/* ---------- 封面角标 ---------- */
+function drawCoverBadges(cv, v, x, y, w, h, compactMode) {
+  const ph = compactMode ? 18 : 20, py = y + h - ph - 6, ty = py + 13;
+  const views = compact(v.views);
+  const pw = 12 + 8 + 4 + Wd(cv, views, 12) + 8;
+  cv.roundRect(x + 6, py, pw, ph, 9, '#000000a6');
+  cv.fill([[x + 13, py + 6], [x + 13, py + 14], [x + 19, py + 10]], C.white);
+  T(cv, views, x + 21, ty, 12, C.white);
+  if (v.duration) {
+    const du = fmtDuration(v.duration);
+    const dw = Wd(cv, du, 12) + 14;
+    cv.roundRect(x + w - 6 - dw, py, dw, ph, 9, '#000000a6');
+    T(cv, du, x + w - 6 - 7, ty, 12, C.white, { align: 'right' });
+  }
+}
+
+/* ---------- 列表卡片（小封面 + 标题在右侧） ---------- */
+function drawCard(cv, st, v, i, index) {
+  const b = CARD_BOX[i];
+  drawCoverImage(cv, st, v, b.x, b.y, CARD.coverW, CARD.coverH, 10, index);
+  drawCoverBadges(cv, v, b.x, b.y, CARD.coverW, CARD.coverH, false);
+  const tx = b.x + CARD.coverW + 14, tw = b.w - CARD.coverW - 14;
+  const lines = wrap(cv, v.title || '（无标题）', 18, tw, 2);
+  lines.forEach((line, j) => T(cv, line, tx, b.y + 18 + j * 22, 18, C.text));
+  const date = fmtDate(v.pubdate);
+  const owner = 'UP ' + (v.owner || '未知 UP 主');
+  const mw = date ? tw - Wd(cv, date, 13) - 10 : tw;
+  T(cv, fit(cv, owner, 13, mw), tx, b.y + 69, 13, C.dim);
+  if (date) T(cv, date, tx + tw, b.y + 69, 13, C.faint, { align: 'right' });
+}
+
+/* ---------- 页码 ---------- */
 function pageInfo(st) {
   let list = null;
   if (st.tab === 'popular') list = st.lists.popular;
   else if (st.tab === 'ranking') list = st.lists.ranking;
   else if (st.tab === 'search' && st.searchView === 'results') list = st.lists.search;
   if (!list || !list.items || !list.items.length) return null;
-  const pages = Math.max(1, Math.ceil(list.items.length / 5));
+  const pages = Math.max(1, Math.ceil(list.items.length / PAGE_SIZE));
   return { page: Math.min(list.page || 0, pages - 1), pages: pages };
 }
 
-function drawTabs(cv, st) {
-  TABS.forEach((t, i) => {
-    const r = TAB_BOX[i], on = st.tab === t.id;
-    T(cv, t.label, r.x + r.w / 2, r.y + 31, 23, on ? C.text : C.dim, { align: 'center' });
-    if (on) cv.roundRect(r.x + r.w / 2 - 15, r.y + r.h - 2, 30, 4, 2, C.accent);
-  });
-  const info = pageInfo(st);
-  if (info) T(cv, '第 ' + (info.page + 1) + ' / ' + info.pages + ' 组', W - 32, 46, 16, C.faint, { align: 'right' });
-  if (st.tab === 'search' && st.searchView === 'results' && st.lists.search.keyword) {
-    T(cv, fit(cv, '搜索「' + st.lists.search.keyword + '」', 16, 380), 128, 46, 16, C.dim);
-  }
+function chevron(cv, cx, cy, dir, col) {
+  cv.line(cx + dir * 4, cy - 6, cx - dir * 3, cy, 2.4, col);
+  cv.line(cx - dir * 3, cy, cx + dir * 4, cy + 6, 2.4, col);
 }
 
-/* ---------- 左侧导航栏 ---------- */
-function drawRail(cv, st) {
-  cv.fillRect(RAIL.x, RAIL.y, RAIL.w, RAIL.h, C.rail);
-  cv.line(RAIL.w - 0.5, 0, RAIL.w - 0.5, H, 1, '#1b1c22');
-  cv.card(26, 24, 44, 44, 14, [[0, '#ff8ab0'], [1, '#f25d92']]);
-  drawTV(cv, 48, 48, 24, 17, 3.2, C.white);
-  TABS.forEach((t, i) => {
-    const r = RAIL_BOX[i], on = st.tab === t.id;
-    if (on) cv.roundRect(r.x, r.y, r.w, r.h, 18, C.railActive);
-    const col = on ? '#d6c8ff' : '#8a8f9c', cy = r.y + 27;
-    if (t.id === 'popular') iconFlame(cv, r.x + r.w / 2, cy, col, on ? C.railActive : C.rail);
-    else if (t.id === 'ranking') iconBars(cv, r.x + r.w / 2, cy, col);
-    else if (t.id === 'search') iconSearch(cv, r.x + r.w / 2, cy, col);
-    else iconUser(cv, r.x + r.w / 2, cy, col);
-    T(cv, t.label, r.x + r.w / 2, r.y + 58, 16, col, { align: 'center' });
-  });
+function drawPager(cv, info) {
+  if (!info) return;
+  cv.roundRect(PAGE_ARROW_L.x, PAGE_ARROW_L.y, PAGE_ARROW_L.w, PAGE_ARROW_L.h, PAGE_ARROW_L.r, '#181a21');
+  cv.roundRect(PAGE_ARROW_R.x, PAGE_ARROW_R.y, PAGE_ARROW_R.w, PAGE_ARROW_R.h, PAGE_ARROW_R.r, '#181a21');
+  chevron(cv, PAGE_ARROW_L.x + PAGE_ARROW_L.w / 2, PAGE_ARROW_L.y + 13, -1, C.dim);
+  chevron(cv, PAGE_ARROW_R.x + PAGE_ARROW_R.w / 2, PAGE_ARROW_R.y + 13, 1, C.dim);
+  T(cv, (info.page + 1) + ' / ' + info.pages, CENTER, 350, 14, C.dim, { align: 'center' });
 }
 
-/* ---------- 状态 ---------- */
-function drawState(cv, title, sub) {
-  cv.circle(CENTER, 240, 44, '#15171d');
-  cv.roundRect(CENTER - 22, 236, 10, 10, 3, C.accent);
-  cv.roundRect(CENTER - 5, 230, 10, 16, 3, C.accent);
-  cv.roundRect(CENTER + 12, 224, 10, 22, 3, C.accent);
-  T(cv, title, CENTER, 316, 28, C.text, { align: 'center' });
-  if (sub) T(cv, fit(cv, sub, 18, 1100), CENTER, 348, 18, C.dim, { align: 'center' });
-}
-function drawError(cv, msg, title) {
-  cv.circle(CENTER, 232, 42, '#1d1a16');
-  T(cv, '!', CENTER, 246, 34, C.amber, { font: 'bold', align: 'center' });
-  T(cv, title || '加载失败', CENTER, 310, 28, C.text, { align: 'center' });
-  T(cv, fit(cv, msg || '', 18, 1100), CENTER, 342, 18, C.dim, { align: 'center' });
-  T(cv, '按底栏「刷新」重试', CENTER, 374, 17, C.faint, { align: 'center' });
-}
-function drawNotice(cv, text, detail) {
-  const w = Math.min(760, Wd(cv, text, 17) + 44);
-  const x = W - 32 - w, y = detail ? 104 : 84;
-  cv.roundRect(x, y, w, 36, 18, '#2a2340f2');
-  T(cv, fit(cv, text, 17, w - 28), x + w / 2, y + 24, 17, C.accent2, { align: 'center' });
-}
-
-/* ---------- 封面卡片 ---------- */
-function coverOf(st, v) {
-  const c = st.covers && st.covers[v && v.bvid];
-  return c && c.ready && c.id ? c : null;
-}
-
-function drawCoverBadges(cv, v, x, y, w, h) {
-  const ph = 26, py = y + h - ph - 10, ty = py + 18;
-  const views = compact(v.views);
-  const pw = 12 + 10 + 4 + Wd(cv, views, 15) + 10;
-  cv.roundRect(x + 10, py, pw, ph, 13, '#000000a6');
-  cv.fill([[x + 10 + 13, py + 8], [x + 10 + 13, py + 18], [x + 10 + 21, py + 13]], C.white);
-  T(cv, views, x + 10 + 25, ty, 15, C.white);
-  let left = pw + 6, durW = 0;
-  if (v.duration) {
-    const du = fmtDuration(v.duration);
-    durW = Wd(cv, du, 15) + 18;
-    cv.roundRect(x + w - 10 - durW, py, durW, ph, 13, '#000000a6');
-    T(cv, du, x + w - 10 - 9, ty, 15, C.white, { align: 'right' });
-  }
-  if (v.danmaku) {
-    const dm = compact(v.danmaku);
-    const dw = 11 + 9 + 4 + Wd(cv, dm, 15) + 10;
-    const bx = x + 10 + left;
-    if (bx + dw <= x + w - 10 - durW - 6) {
-      cv.roundRect(bx, py, dw, ph, 13, '#000000a6');
-      cv.strokeRoundRect(bx + 9, py + 8, 12, 10, 3, 1.4, C.white);
-      T(cv, dm, bx + 25, ty, 15, C.white);
-    }
-  }
-}
-
-function drawCard(cv, st, v, i, index) {
-  const x = CARD_BOX[i].x, y = CARD.y, w = CARD.w, h = CARD.h;
-  const cov = coverOf(st, v);
-  if (cov && typeof cv.image === 'function') cv.image(cov.id, x, y, w, h, 14);
-  else placeholderCover(cv, v, x, y, w, h, 14, index);
-  drawCoverBadges(cv, v, x, y, w, h);
-  const lines = wrap(cv, v.title || '（无标题）', 22, w, 2);
-  lines.forEach((line, j) => T(cv, line, x, CARD.titleY + j * 30, 22, C.text));
-  const date = fmtDate(v.pubdate);
-  const owner = 'UP ' + (v.owner || '未知 UP 主');
-  const maxW = date ? w - Wd(cv, date, 16) - 14 : w;
-  T(cv, fit(cv, owner, 16, maxW), x, CARD.metaY, 16, C.dim);
-  if (date) T(cv, date, x + w, CARD.metaY, 16, C.faint, { align: 'right' });
-}
-
-function drawDots(cv, info) {
-  if (!info || info.pages < 2) return;
-  const n = Math.min(info.pages, 10);
-  const spacing = 16, total = n * spacing;
-  const x0 = CENTER - total / 2 + spacing / 2, y = 482;
-  for (let i = 0; i < n; i++) {
-    if (i === info.page) cv.roundRect(x0 + i * spacing - 9, y - 3, 18, 6, 3, C.accent);
-    else cv.circle(x0 + i * spacing, y, 3, '#3a3d47');
-  }
-}
-
-/* ---------- 列表页 ---------- */
 function drawList(cv, st, list, label) {
   list = list || {};
   if ((list.loading || !list.at) && (!list.items || !list.items.length) && !list.error) {
@@ -329,25 +347,28 @@ function drawList(cv, st, list, label) {
   if (list.error && (!list.items || !list.items.length)) return drawError(cv, list.error, label === '搜索' ? '搜索失败' : '加载失败');
   const items = list.items || [];
   if (!items.length) return drawState(cv, label === '搜索' ? '没有找到相关视频' : '暂无内容', label === '搜索' ? '换个关键词再试试' : '');
-  const page = list.page || 0, start = page * 5, slice = items.slice(start, start + 5);
+  const page = list.page || 0, start = page * PAGE_SIZE, slice = items.slice(start, start + PAGE_SIZE);
   if (!slice.length) return drawState(cv, '暂无内容', '');
   slice.forEach((v, i) => drawCard(cv, st, v, i, start + i));
-  drawDots(cv, pageInfo(st));
+  drawPager(cv, pageInfo(st));
+  if (label === '搜索' && list.keyword) {
+    T(cv, fit(cv, '搜索「' + list.keyword + '」', 14, CENTER - CONTENT.x - 120), CONTENT.x, 350, 14, C.dim);
+  }
 }
 
 /* ---------- 热搜 ---------- */
 function drawHot(cv, st) {
-  T(cv, '大家都在搜', 128, 118, 28, C.text);
-  T(cv, '点击关键词查看视频', 1568, 118, 17, C.dim, { align: 'right' });
+  T(cv, '大家都在搜', CONTENT.x, 40, 20, C.text);
+  T(cv, '点击关键词查看视频', 1584, 40, 14, C.dim, { align: 'right' });
   const hot = st.hot || {};
   if (hot.loading && (!hot.items || !hot.items.length)) return drawState(cv, '正在加载…', '获取热搜');
   if (hot.error && (!hot.items || !hot.items.length)) return drawError(cv, hot.error, '热搜加载失败');
   if (!hot.items || !hot.items.length) return drawState(cv, '暂无热搜', '');
   hot.items.slice(0, 10).forEach((item, i) => {
     const r = HOT_BOX[i];
-    cv.card(r.x, r.y, r.w, r.h, 16, [[0, '#191b22'], [1, '#121318']]);
-    T(cv, pad2(i + 1), r.x + 22, r.y + 35, 21, i < 3 ? C.accent2 : C.faint, { font: 'bold' });
-    T(cv, fit(cv, item.show || item.keyword, 22, r.w - 110), r.x + 68, r.y + 35, 22, C.text);
+    cv.card(r.x, r.y, r.w, r.h, 14, [[0, '#191b22'], [1, '#121318']]);
+    T(cv, pad2(i + 1), r.x + 16, r.y + 29, 16, i < 3 ? C.accent2 : C.faint, { font: 'bold' });
+    T(cv, fit(cv, item.show || item.keyword, 16, r.w - 74), r.x + 52, r.y + 29, 16, C.text);
   });
 }
 
@@ -355,36 +376,35 @@ function drawHot(cv, st) {
 function drawMine(cv, st, now) {
   const L = st.login || {};
   if (L.user) {
-    cv.card(128, 112, 760, 344, 24, [[0, '#191b23'], [1, '#101116']]);
-    const cx = 206, cy = 206;
-    cv.circle(cx, cy, 50, C.accent);
-    cv.circle(cx, cy, 46, '#8b6cf6');
-    T(cv, (L.user.uname || 'B').slice(0, 1), cx, cy + 12, 30, C.white, { align: 'center', font: 'bold' });
-    T(cv, fit(cv, L.user.uname || '已登录', 30, 480), 282, 194, 30, C.text);
-    cv.roundRect(282, 210, 88, 30, 15, '#8b6cf633');
-    T(cv, '已登录', 326, 231, 16, C.accent2, { align: 'center' });
+    cv.card(96, 36, 860, 300, 20, [[0, '#191b23'], [1, '#101116']]);
+    const cx = 176, cy = 130;
+    cv.circle(cx, cy, 44, C.accent);
+    cv.circle(cx, cy, 40, '#8b6cf6');
+    T(cv, (L.user.uname || 'B').slice(0, 1), cx, cy + 9, 22, C.white, { align: 'center', font: 'bold' });
+    T(cv, fit(cv, L.user.uname || '已登录', 22, 460), 236, 116, 22, C.text);
+    cv.roundRect(236, 132, 76, 26, 13, '#8b6cf633');
+    T(cv, '已登录', 274, 150, 13, C.accent2, { align: 'center' });
     if (L.user.vip) {
-      cv.roundRect(380, 210, Wd(cv, L.user.vip, 16) + 28, 30, 15, '#ffb45422');
-      T(cv, L.user.vip, 380 + (Wd(cv, L.user.vip, 16) + 28) / 2, 231, 16, C.amber, { align: 'center' });
+      const vw = Wd(cv, L.user.vip, 13) + 24;
+      cv.roundRect(320, 132, vw, 26, 13, '#ffb45422');
+      T(cv, L.user.vip, 320 + vw / 2, 150, 13, C.amber, { align: 'center' });
     }
     const armed = st.logoutArmedUntil && st.logoutArmedUntil > now;
-    cv.roundRect(LOGOUT_BOX.x, LOGOUT_BOX.y, LOGOUT_BOX.w, LOGOUT_BOX.h, 23, armed ? C.pink : '#262933');
-    T(cv, armed ? '确认退出？' : '退出登录', LOGOUT_BOX.x + LOGOUT_BOX.w / 2, LOGOUT_BOX.y + 30, 20, armed ? C.white : C.text, { align: 'center' });
-    T(cv, '登录后可获取 720P / 1080P 播放地址', 282, 402, 18, C.dim);
-    if (L.status === 'offline' || L.offline) T(cv, '网络不可用，稍后自动重试确认登录', 282, 430, 17, C.amber);
-    else if (L.status === 'checking') T(cv, '正在确认登录状态…', 282, 430, 17, C.dim);
-
-    cv.circle(1240, 270, 132, '#8b6cf61a');
-    cv.circle(1240, 270, 92, '#8b6cf60f');
-    drawTV(cv, 1240, 270, 132, 92, 6, '#b9a7ffcc');
+    cv.roundRect(LOGOUT_BOX.x, LOGOUT_BOX.y, LOGOUT_BOX.w, LOGOUT_BOX.h, LOGOUT_BOX.r, armed ? C.pink : '#262933');
+    T(cv, armed ? '确认退出？' : '退出登录', LOGOUT_BOX.x + LOGOUT_BOX.w / 2, LOGOUT_BOX.y + 25, 15, armed ? C.white : C.text, { align: 'center' });
+    T(cv, '登录后可获取 720P / 1080P 播放地址', 236, 248, 14, C.dim);
+    if (L.status === 'offline' || L.offline) T(cv, '网络不可用，稍后自动重试确认登录', 236, 274, 14, C.amber);
+    else if (L.status === 'checking') T(cv, '正在确认登录状态…', 236, 274, 14, C.dim);
+    cv.circle(1260, 180, 110, '#8b6cf61a');
+    cv.circle(1260, 180, 76, '#8b6cf60f');
+    drawTV(cv, 1260, 180, 110, 76, 5, '#b9a7ffcc');
     return;
   }
-  // 有已保存的 Cookie、但资料尚未确认（例如刚启动或网络暂时不可用）：不要退回扫码页。
   if (L.status === 'checking') return drawState(cv, '正在确认登录状态…', '已保存的登录信息正在验证');
   if (L.status === 'offline') return drawState(cv, '登录信息已保存', '网络不可用，稍后自动重试');
-  T(cv, '扫码登录', 128, 196, 30, C.text);
-  T(cv, '打开哔哩哔哩客户端', 128, 248, 21, C.dim);
-  T(cv, '使用「扫一扫」登录', 128, 282, 21, C.dim);
+  T(cv, '扫码登录', 132, 122, 22, C.text);
+  T(cv, '打开哔哩哔哩客户端', 132, 160, 15, C.dim);
+  T(cv, '使用「扫一扫」登录', 132, 184, 15, C.dim);
   let status = '', col = C.accent2;
   if (L.status === 'loading' || L.status === 'idle' || !L.status) { status = '正在获取二维码…'; col = C.dim; }
   else if (L.status === 'wait') status = '等待扫码…';
@@ -392,45 +412,135 @@ function drawMine(cv, st, now) {
   else if (L.status === 'expired') { status = '二维码已过期，点击二维码刷新'; col = C.amber; }
   else if (L.status === 'error') { status = L.error || '登录失败，点击二维码重试'; col = C.amber; }
   if (status) {
-    cv.circle(136, 340, 5, col);
-    T(cv, fit(cv, status, 21, 900), 152, 347, 21, col);
+    cv.circle(138, 230, 4, col);
+    T(cv, fit(cv, status, 15, 820), 150, 235, 15, col);
   }
-
-  cv.roundRect(QR_BOX.x, QR_BOX.y, QR_BOX.w, QR_BOX.h, 24, '#ffffff');
+  cv.roundRect(QR_BOX.x, QR_BOX.y, QR_BOX.w, QR_BOX.h, 18, '#ffffff');
   const m = L.matrix;
   if (m) {
-    const total = m.size + 8, px = Math.floor((QR_BOX.w - 36) / total), size = px * total;
+    const total = m.size + 8, px = Math.floor((QR_BOX.w - 28) / total), size = px * total;
     const ox = QR_BOX.x + Math.floor((QR_BOX.w - size) / 2), oy = QR_BOX.y + Math.floor((QR_BOX.h - size) / 2);
     for (let y = 0; y < m.size; y++) {
       for (let x = 0; x < m.size; x++) if (m.get(x, y)) cv.fillRect(ox + (x + 4) * px, oy + (y + 4) * px, px, px, '#0b0b10');
     }
   } else {
-    T(cv, '…', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h / 2 + 12, 30, '#9aa3b5', { align: 'center' });
+    T(cv, '…', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h / 2 + 10, 22, '#9aa3b5', { align: 'center' });
   }
-  T(cv, L.status === 'scan' ? '请在手机上确认登录' : '二维码 3 分钟内有效', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h + 32, 17, C.dim, { align: 'center' });
+  T(cv, L.status === 'scan' ? '请在手机上确认登录' : '二维码 3 分钟内有效', QR_BOX.x + QR_BOX.w / 2, QR_BOX.y + QR_BOX.h + 26, 13, C.dim, { align: 'center' });
 }
 
-/* ---------- 视频详情与播放器 ---------- */
+/* ---------- 弹幕 ---------- */
+const DM_LAYOUT = new WeakMap();
+// 顶部固定 3 行、滚动 8 行（从顶部固定行下方开始）、底部固定 2 行，互不重叠。
+const DM = { size: 18, top: 3, scroll: 8, bottom: 2, laneGap: 26, speed: 110 };
+
+function dmEstWidth(text, size) {
+  let w = 0;
+  for (const ch of String(text || '')) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x2e80) w += size;
+    else if (ch === ' ') w += size * 0.32;
+    else w += size * 0.58;
+  }
+  return w;
+}
+
+function dmLayout(items, videoW) {
+  if (!items || !items.length) return [];
+  if (DM_LAYOUT.has(items)) return DM_LAYOUT.get(items);
+  const topFree = [], scrollFree = [], bottomFree = [];
+  for (let i = 0; i < DM.top; i++) topFree.push(0);
+  for (let i = 0; i < DM.scroll; i++) scrollFree.push(0);
+  for (let i = 0; i < DM.bottom; i++) bottomFree.push(0);
+  const out = [];
+  const list = items.slice().sort((a, b) => a.time - b.time);
+  for (const c of list) {
+    if (!c || !c.text) continue;
+    const t = Number(c.time) || 0, mode = Number(c.mode) || 1;
+    let lane = -1, dur = 0, band = '';
+    if (mode === 1) {
+      for (let i = 0; i < scrollFree.length; i++) if (scrollFree[i] <= t) { lane = i; break; }
+      if (lane < 0) continue;
+      dur = (videoW + dmEstWidth(c.text, DM.size)) / DM.speed + 0.15;
+      scrollFree[lane] = t + dur + 0.3;
+      band = 'scroll';
+    } else if (mode === 3) {
+      for (let i = 0; i < topFree.length; i++) if (topFree[i] <= t) { lane = i; break; }
+      if (lane < 0) continue;
+      dur = 4.5;
+      topFree[lane] = t + dur + 0.25;
+      band = 'top';
+    } else if (mode === 2) {
+      for (let i = 0; i < bottomFree.length; i++) if (bottomFree[i] <= t) { lane = i; break; }
+      if (lane < 0) continue;
+      dur = 4.5;
+      bottomFree[lane] = t + dur + 0.25;
+      band = 'bottom';
+    } else continue;
+    out.push({ time: t, mode: mode, text: c.text, color: c.color, dur: dur, band: band, lane: lane });
+  }
+  DM_LAYOUT.set(items, out);
+  return out;
+}
+
+function dmColor(n) {
+  const v = Number(n) || 16777215;
+  let h = (v & 0xffffff).toString(16);
+  while (h.length < 6) h = '0' + h;
+  return '#' + h;
+}
+
+function playPosition(pb, now) {
+  if (!pb) return 0;
+  let p = Number(pb.position) || 0;
+  if (pb.phase === 'playing' && pb.positionAt) p += Math.max(0, now - pb.positionAt) / 1000;
+  if (Number(pb.duration) > 0) p = Math.min(p, Number(pb.duration));
+  return Math.max(0, p);
+}
+
+function dmOutlined(cv, text, x, y, size, color) {
+  for (const [dx, dy] of [[-1.1, 0], [1.1, 0], [0, -1.1], [0, 1.1], [-0.9, -0.9], [0.9, -0.9], [-0.9, 0.9], [0.9, 0.9]]) {
+    T(cv, text, x + dx, y + dy, size, '#05060acc');
+  }
+  T(cv, text, x, y, size, color);
+}
+
+function drawDanmaku(cv, st, pb, now) {
+  if (!pb || st.danmakuOn === false) return;
+  if (pb.phase !== 'playing' && pb.phase !== 'paused' && pb.phase !== 'ended') return;
+  const dm = st.danmaku;
+  if (!dm || !dm.items || !dm.items.length) return;
+  const pos = playPosition(pb, now);
+  const items = dmLayout(dm.items, PBOX.w);
+  const vx = PBOX.x, vy = PBOX.y, vw = PBOX.w, vh = PBOX.h;
+  let drawn = 0;
+  for (let i = 0; i < items.length; i++) {
+    const c = items[i];
+    let x, y, w = 0;
+    if (c.mode === 1) {
+      const local = pos - c.time;
+      if (local < 0 || local > c.dur) continue;
+      w = Wd(cv, c.text, DM.size);
+      const progress = local / c.dur;
+      x = vx + vw - progress * (vw + w);
+      y = vy + 24 + (DM.top + c.lane) * DM.laneGap;
+    } else {
+      const local = pos - c.time;
+      if (local < 0 || local > c.dur) continue;
+      w = Wd(cv, c.text, DM.size);
+      x = vx + (vw - w) / 2;
+      y = c.mode === 3 ? vy + 24 + c.lane * DM.laneGap : vy + vh - 12 - c.lane * DM.laneGap;
+    }
+    dmOutlined(cv, c.text, x, y, DM.size, dmColor(c.color));
+    if (++drawn >= 60) break;
+  }
+}
+
+/* ---------- 详情/播放页 ---------- */
 function playbackFor(st) {
   const d = st.detail; if (!d) return null;
   const v = d.video || d.full || {};
   return st.playback && st.playback.bvid === v.bvid ? st.playback : null;
-}
-
-function drawGlyphPauseOrPlay(cv, cx, cy, playing, bg) {
-  if (bg) cv.circle(cx, cy, 18, bg);
-  if (playing) {
-    cv.roundRect(cx - 7, cy - 8, 5, 16, 2, C.white);
-    cv.roundRect(cx + 2, cy - 8, 5, 16, 2, C.white);
-  } else {
-    cv.fill([[cx - 5, cy - 8], [cx - 5, cy + 8], [cx + 9, cy]], C.white);
-  }
-}
-
-function textPill(cv, text, cx, y, size, color, bg) {
-  const w = Wd(cv, text, size) + 42, h = size + 20;
-  cv.roundRect(cx - w / 2, y, w, h, h / 2, bg);
-  T(cv, text, cx, y + h / 2 + size * 0.34, size, color, { align: 'center' });
 }
 
 function primaryLabel(pb) {
@@ -442,147 +552,186 @@ function primaryLabel(pb) {
   return '重试';
 }
 
-function drawDetail(cv, st) {
+function drawRelated(cv, st, vid) {
+  T(cv, '接下来播放', RIX, 24, 16, C.text);
+  T(cv, '相关推荐', RIX + RIW, 24, 12, C.faint, { align: 'right' });
+  const rel = st.related && st.related.bvid === vid ? st.related : null;
+  const items = rel && rel.items ? rel.items.slice(0, 4) : [];
+  if (!items.length) {
+    T(cv, rel && rel.loading ? '正在加载推荐…' : (rel && rel.error ? '推荐加载失败' : '暂无推荐'), RIX, 64, 14, C.dim);
+    return;
+  }
+  items.forEach((v, i) => {
+    const r = REC_BOX[i];
+    drawCoverImage(cv, st, v, r.x, r.y, r.coverW, r.coverH, 10, i);
+    if (v.duration) {
+      const du = fmtDuration(v.duration), dw = Wd(cv, du, 11) + 12;
+      cv.roundRect(r.x + r.coverW - 5 - dw, r.y + r.coverH - 24, dw, 18, 8, '#000000a8');
+      T(cv, du, r.x + r.coverW - 11, r.y + r.coverH - 11, 11, C.white, { align: 'right' });
+    }
+    const tx = r.x + r.coverW + 12, tw = r.w - r.coverW - 12;
+    const lines = wrap(cv, v.title || '（无标题）', 14, tw, 2);
+    lines.forEach((line, j) => T(cv, line, tx, r.y + 17 + j * 19, 14, C.text));
+    T(cv, fit(cv, 'UP ' + (v.owner || '未知 UP 主'), 12, tw), tx, r.y + 58, 12, C.dim);
+  });
+}
+
+function drawDetail(cv, st, now) {
   const d = st.detail, v = d.video || {}, full = d.full;
   const pb = playbackFor(st);
   const px = PBOX.x, py = PBOX.y, pw = PBOX.w, ph = PBOX.h;
 
   const showVideo = pb && typeof cv.video === 'function' &&
     (pb.phase === 'playing' || pb.phase === 'paused' || pb.phase === 'ended');
-  cv.card(px, py, pw, ph, 18, [[0, '#181b23'], [1, '#0c0d12']]);
+  cv.card(px, py, pw, ph, 16, [[0, '#181b23'], [1, '#0c0d12']]);
   if (!showVideo) {
     const cov = coverOf(st, v);
-    if (cov && typeof cv.image === 'function') cv.image(cov.id, px, py, pw, ph, 18);
+    if (cov && typeof cv.image === 'function') cv.image(cov.id, px, py, pw, ph, 16);
     else {
-      cv.card(px, py, pw, ph, 18, [[0, '#2a2142'], [0.55, '#181a26'], [1, '#0c0d12']]);
-      drawTV(cv, px + pw - 92, py + 84, 70, 50, 4, '#ffffff18');
-    }
-  }
-  if (showVideo) cv.video(1, px, py, pw, ph, 18);
-  else {
-    cv.roundRect(px, py, pw, ph, 18, '#05060a66');
-    if (!pb) {
-      const cx = px + pw / 2, cy = py + ph / 2 - 24;
-      cv.circle(cx, cy, 42, '#00000080');
-      cv.fill([[cx - 11, cy - 18], [cx - 11, cy + 18], [cx + 20, cy]], C.white);
-      T(cv, '点击播放', cx, cy + 82, 24, C.white, { align: 'center' });
-      const gateOn = st.speedGateOn !== false;
-      T(cv, gateOn ? '视频仅在停车时播放' : '车速安全限制已关闭', cx, cy + 114, 18, gateOn ? '#d0d3db' : C.amber, { align: 'center' });
+      cv.card(px, py, pw, ph, 16, [[0, '#2a2142'], [0.55, '#181a26'], [1, '#0c0d12']]);
+      drawTV(cv, px + pw - 82, py + 76, 60, 44, 4, '#ffffff18');
     }
   }
 
+  if (showVideo) cv.video(1, px, py, pw, ph, 16);
+  else cv.roundRect(px, py, pw, ph, 16, '#05060a66');
+
+  if (pb) drawDanmaku(cv, st, pb, now);
+
+  // 弹幕只在视频区域内可见：把视频四周的内容底色补回来（左栏、上下 8px、右侧信息区）。
+  cv.fillRect(0, 0, px, H, C.bg);
+  cv.fillRect(px, 0, pw, py, C.bg);
+  cv.fillRect(px, py + ph, pw, H - py - ph, C.bg);
+  cv.fillRect(px + pw, 0, W - px - pw, H, C.bg);
+  drawRail(cv, st);   // 左侧图标栏被遮住后补画
+
+  if (!pb) {
+    const cx = px + pw / 2, cy = py + ph / 2 - 18;
+    cv.circle(cx, cy, 38, '#00000080');
+    cv.fill([[cx - 10, cy - 16], [cx - 10, cy + 16], [cx + 18, cy]], C.white);
+    T(cv, '点击播放', cx, cy + 74, 20, C.white, { align: 'center' });
+    const gateOn = st.speedGateOn !== false;
+    T(cv, gateOn ? '视频仅在停车时播放' : '车速安全限制已关闭', cx, cy + 102, 14, gateOn ? '#d0d3db' : C.amber, { align: 'center' });
+  }
   if (pb && (pb.phase === 'preparing' || pb.phase === 'starting')) {
-    const cx = px + pw / 2, cy = py + ph / 2 - 20;
-    for (let i = 0; i < 3; i++) cv.circle(cx - 22 + i * 22, cy - 14, 5, i === 0 ? C.accent2 : '#ffffff88');
-    T(cv, pb.phase === 'preparing' ? '正在准备播放…' : '正在缓冲…', cx, cy + 26, 23, C.white, { align: 'center' });
-    if (pb.message) T(cv, fit(cv, pb.message, 18, pw - 80), cx, cy + 56, 18, '#c9cdd6', { align: 'center' });
+    const cx = px + pw / 2, cy = py + ph / 2 - 18;
+    for (let i = 0; i < 3; i++) cv.circle(cx - 18 + i * 18, cy - 12, 4, i === 0 ? C.accent2 : '#ffffff88');
+    T(cv, pb.phase === 'preparing' ? '正在准备播放…' : '正在缓冲…', cx, cy + 22, 20, C.white, { align: 'center' });
+    if (pb.message) T(cv, fit(cv, pb.message, 14, pw - 70), cx, cy + 48, 14, '#c9cdd6', { align: 'center' });
   }
   if (pb && pb.phase === 'error') {
-    T(cv, '播放失败', px + pw / 2, py + ph / 2 - 34, 28, C.amber, { align: 'center' });
-    const lines = wrap(cv, pb.message || '未知错误', 18, pw - 110, 2);
-    lines.forEach((line, i) => T(cv, line, px + pw / 2, py + ph / 2 + 2 + i * 26, 18, '#c9cdd6', { align: 'center' }));
-    T(cv, '停车后可点击「重试」', px + pw / 2, py + ph / 2 + 74, 17, C.faint, { align: 'center' });
+    T(cv, '播放失败', px + pw / 2, py + ph / 2 - 30, 20, C.amber, { align: 'center' });
+    const lines = wrap(cv, pb.message || '未知错误', 14, pw - 80, 2);
+    lines.forEach((line, i) => T(cv, line, px + pw / 2, py + ph / 2 + 2 + i * 22, 14, '#c9cdd6', { align: 'center' }));
+    T(cv, '停车后可点击重试', px + pw / 2, py + ph / 2 + 66, 13, C.faint, { align: 'center' });
   }
   if (pb && (pb.phase === 'paused' || pb.phase === 'ended')) {
-    const cx = px + pw / 2, cy = py + ph / 2 - 16;
-    cv.circle(cx, cy, 36, '#00000080');
-    cv.fill([[cx - 10, cy - 17], [cx - 10, cy + 17], [cx + 19, cy]], C.white);
+    const cx = px + pw / 2, cy = py + ph / 2 - 10;
+    cv.circle(cx, cy, 32, '#00000080');
+    cv.fill([[cx - 9, cy - 15], [cx - 9, cy + 15], [cx + 17, cy]], C.white);
     const msg = pb.phase === 'ended' ? '播放结束，点击重播' : (pb.pausedBy === 'motion' ? '行驶中已暂停，停车后可继续' : '已暂停');
-    textPill(cv, msg, cx, cy + 52, 20, C.white, '#0b0c0fe0');
+    const w = Wd(cv, msg, 16) + 32;
+    cv.roundRect(cx - w / 2, cy + 46, w, 30, 15, '#0b0c0fe0');
+    T(cv, msg, cx, cy + 66, 16, C.white, { align: 'center' });
   }
-
-  if (pb && (pb.phase === 'playing' || pb.phase === 'paused' || pb.phase === 'starting' || pb.phase === 'ended')) {
-    const bx = px + 14, bw = pw - 28, by = py + ph - 60, bh = 46, cy2 = by + bh / 2;
-    cv.roundRect(bx, by, bw, bh, 23, '#0b0c0fe0');
-    drawGlyphPauseOrPlay(cv, bx + 26, cy2, pb.phase === 'playing' || pb.phase === 'starting', null);
-    const total = pb.duration || (full && full.duration) || v.duration || 0;
-    T(cv, fmtDuration(pb.position) + ' / ' + fmtDuration(total), bx + 52, cy2 + 6, 16, C.text, { font: 'bold' });
-    const tx = bx + 160, tx2 = bx + bw - 122, ty = cy2 - 3;
-    cv.roundRect(tx, ty, tx2 - tx, 6, 3, '#343846');
-    const frac = total > 0 ? Math.max(0, Math.min(1, (pb.position || 0) / total)) : 0;
-    if (frac > 0.005) cv.roundRect(tx, ty, Math.max(6, (tx2 - tx) * frac), 6, 3, C.accent);
-    if (pb.phase === 'playing' || pb.phase === 'starting') {
-      cv.roundRect(bx + bw - 112, cy2 - 15, 46, 30, 15, '#22242c');
-      T(cv, '-15', bx + bw - 89, cy2 + 5, 15, C.text, { align: 'center' });
-      cv.roundRect(bx + bw - 58, cy2 - 15, 46, 30, 15, '#22242c');
-      T(cv, '+15', bx + bw - 35, cy2 + 5, 15, C.text, { align: 'center' });
-    }
-  }
-
-  // 音频叠加通道仍在连接/重试时，在视频左上角提示；声音就绪后自动消失。
   if (pb && (pb.phase === 'playing' || pb.phase === 'starting') && pb.audio && st.audioRouteReady === false) {
-    const w = Wd(cv, '音频连接中…', 17) + 30;
-    cv.roundRect(px + 14, py + 14, w, 30, 15, '#0b0c0fe0');
-    T(cv, '音频连接中…', px + 14 + w / 2, py + 14 + 20, 17, C.amber, { align: 'center' });
+    const w = Wd(cv, '音频连接中…', 14) + 24;
+    cv.roundRect(px + 12, py + 12, w, 26, 13, '#0b0c0fe0');
+    T(cv, '音频连接中…', px + 12 + w / 2, py + 12 + 18, 14, C.amber, { align: 'center' });
   }
   if (pb && pb.phase === 'playing' && pb.audioError) {
-    const w = Wd(cv, '音频输出失败，仅播放画面', 17) + 30;
-    cv.roundRect(px + 14, py + 14, w, 30, 15, '#0b0c0fe0');
-    T(cv, '音频输出失败，仅播放画面', px + 14 + w / 2, py + 14 + 20, 17, C.amber, { align: 'center' });
+    const w = Wd(cv, '音频输出失败，仅播放画面', 14) + 24;
+    cv.roundRect(px + 12, py + 12, w, 26, 13, '#0b0c0fe0');
+    T(cv, '音频输出失败，仅播放画面', px + 12 + w / 2, py + 12 + 18, 14, C.amber, { align: 'center' });
   }
 
-  /* 右侧信息 */
-  const playingNow = pb && (pb.phase === 'playing' || pb.phase === 'starting');
-  cv.roundRect(PRIMARY_BOX.x, PRIMARY_BOX.y, PRIMARY_BOX.w, PRIMARY_BOX.h, 21, playingNow ? '#252831' : C.pink);
-  T(cv, primaryLabel(pb), PRIMARY_BOX.x + PRIMARY_BOX.w / 2, PRIMARY_BOX.y + 28, 21, C.white, { align: 'center' });
-  cv.roundRect(BACK_BOX.x, BACK_BOX.y, BACK_BOX.w, BACK_BOX.h, 21, '#1c1e26');
-  cv.line(BACK_BOX.x + 26, BACK_BOX.y + 21, BACK_BOX.x + 34, BACK_BOX.y + 14, 2.6, C.text);
-  cv.line(BACK_BOX.x + 26, BACK_BOX.y + 21, BACK_BOX.x + 34, BACK_BOX.y + 28, 2.6, C.text);
-  T(cv, '返回列表', BACK_BOX.x + 46, BACK_BOX.y + 28, 19, C.text);
-  const chip = (full && full.tname) || v.tname || '';
-  if (chip) {
-    const cx0 = BACK_BOX.x + BACK_BOX.w + 16, maxW = PRIMARY_BOX.x - 16 - cx0;
-    const cw = Math.min(maxW, Wd(cv, chip, 16) + 28);
-    if (cw > 60) {
-      cv.roundRect(cx0, BACK_BOX.y + 4, cw, 34, 17, '#1c1e26');
-      T(cv, fit(cv, chip, 16, cw - 20), cx0 + cw / 2, BACK_BOX.y + 27, 16, C.accent2, { align: 'center' });
-    }
-  }
-
+  /* 右侧：简介与播放控制 */
   const title = full ? full.title : (v.title || '');
-  const lines = wrap(cv, title || '（无标题）', 28, IW, 3);
-  lines.forEach((line, i) => T(cv, line, IX, 138 + i * 36, 28, C.text));
-  const metaBase = 138 + lines.length * 36 + 2;
+  const tl = wrap(cv, title || '（无标题）', 20, IW, 2);
+  tl.forEach((line, i) => T(cv, line, IX, 30 + i * 26, 20, C.text));
   const src = full || v;
-  T(cv, fit(cv, 'UP ' + (src.owner || '未知 UP 主') + ' · ' + fmtDuration(src.duration), 18, IW - 8), IX, metaBase, 18, C.dim);
-  T(cv, fit(cv, '播放 ' + compact(src.views) + ' · 弹幕 ' + compact(src.danmaku) + ' · 点赞 ' + compact(src.like), 17, IW - 8), IX, metaBase + 28, 17, C.dim);
-  const divY = metaBase + 44;
+  const mb = 30 + tl.length * 26;
+  T(cv, fit(cv, 'UP ' + (src.owner || '未知 UP 主') + ' · ' + fmtDuration(src.duration), 13, IW), IX, mb + 16, 13, C.dim);
+  T(cv, fit(cv, '播放 ' + compact(src.views) + ' · 弹幕 ' + compact(src.danmaku) + ' · 点赞 ' + compact(src.like), 13, IW), IX, mb + 38, 13, C.dim);
+  const divY = mb + 52;
+  const ty = 216;   // 进度条的固定 y；简介行数据此裁剪
   cv.line(IX, divY, IX + IW, divY, 1, '#24262e');
-  if (d.loading && !full) {
-    T(cv, '正在加载视频简介…', IX, divY + 30, 18, C.dim);
-  } else if (d.error) {
-    T(cv, '简介加载失败：' + fit(cv, d.error, 17, IW - 130), IX, divY + 30, 18, C.amber);
-  } else {
+  if (d.loading && !full) T(cv, '正在加载视频简介…', IX, divY + 24, 14, C.dim);
+  else if (d.error) T(cv, '简介加载失败：' + fit(cv, d.error, 13, IW - 100), IX, divY + 24, 14, C.amber);
+  else {
     const desc = (full && full.desc) || '';
-    const dl = wrap(cv, desc || '暂无简介', 17, IW, 4);
-    dl.forEach((line, i) => T(cv, line, IX, divY + 28 + i * 23, 17, desc ? C.dim : C.faint));
+    // 标题占两行时压缩简介行数，保证最后一行不压到固定位置的进度条。
+    const descMax = Math.max(1, Math.floor((ty - 10 - (divY + 24)) / 20) + 1);
+    const dl = wrap(cv, desc || '暂无简介', 14, IW, Math.min(4, descMax));
+    dl.forEach((line, i) => T(cv, line, IX, divY + 24 + i * 20, 14, desc ? C.dim : C.faint));
   }
+
+  /* 进度条与时间 */
+  const total = pb ? (pb.duration || (full && full.duration) || v.duration || 0) : ((full && full.duration) || v.duration || 0);
+  const pos = pb ? playPosition(pb, now) : 0;
+  cv.roundRect(IX, ty - 3, IW, 6, 3, '#343846');
+  const frac = total > 0 ? Math.max(0, Math.min(1, pos / total)) : 0;
+  if (frac > 0.005) cv.roundRect(IX, ty - 3, Math.max(6, IW * frac), 6, 3, C.accent);
+  T(cv, fmtDuration(pos) + ' / ' + fmtDuration(total), IX, ty + 20, 13, C.text, { font: 'bold' });
+
+  /* 播放控制按钮（简介下方） */
+  const primary = primaryLabel(pb);
+  const playingNow = pb && (pb.phase === 'playing' || pb.phase === 'starting');
+  cv.roundRect(PRIMARY_BOX.x, PRIMARY_BOX.y, PRIMARY_BOX.w, PRIMARY_BOX.h, PRIMARY_BOX.r, playingNow ? '#2b2e38' : C.pink);
+  T(cv, primary, PRIMARY_BOX.x + PRIMARY_BOX.w / 2, PRIMARY_BOX.y + 25, 15, C.white, { align: 'center' });
+  const canSeek = pb && (pb.phase === 'playing' || pb.phase === 'starting');
+  const seekCol = canSeek ? C.text : C.faint;
+  cv.roundRect(SEEK_M15_BOX.x, SEEK_M15_BOX.y, SEEK_M15_BOX.w, SEEK_M15_BOX.h, SEEK_M15_BOX.r, '#1c1f27');
+  T(cv, '-15', SEEK_M15_BOX.x + SEEK_M15_BOX.w / 2, SEEK_M15_BOX.y + 25, 13, seekCol, { align: 'center' });
+  cv.roundRect(SEEK_P15_BOX.x, SEEK_P15_BOX.y, SEEK_P15_BOX.w, SEEK_P15_BOX.h, SEEK_P15_BOX.r, '#1c1f27');
+  T(cv, '+15', SEEK_P15_BOX.x + SEEK_P15_BOX.w / 2, SEEK_P15_BOX.y + 25, 13, seekCol, { align: 'center' });
+  const dmOn = st.danmakuOn !== false;
+  cv.roundRect(DANMAKU_BOX.x, DANMAKU_BOX.y, DANMAKU_BOX.w, DANMAKU_BOX.h, DANMAKU_BOX.r, dmOn ? '#3b2b63' : '#1c1f27');
+  T(cv, dmOn ? '弹幕 开' : '弹幕 关', DANMAKU_BOX.x + DANMAKU_BOX.w / 2, DANMAKU_BOX.y + 25, 13, dmOn ? C.accent2 : C.dim, { align: 'center' });
+
+  let statusText = '', statusCol = C.faint;
+  if (pb) {
+    if (pb.phase === 'paused') { statusText = pb.pausedBy === 'motion' ? '行驶中已暂停，停车后可继续' : '已暂停，点击播放继续'; statusCol = C.amber; }
+    else if (pb.phase === 'playing') { statusText = '点击视频可暂停 / 继续'; statusCol = C.dim; }
+    else if (pb.phase === 'error') { statusText = '播放出错，点击重试'; statusCol = C.amber; }
+    else if (pb.phase === 'ended') { statusText = '播放结束，点击重播'; statusCol = C.dim; }
+    else if (pb.phase === 'starting' || pb.phase === 'preparing') { statusText = pb.message || '正在准备…'; statusCol = C.dim; }
+  } else {
+    statusText = '选择左侧播放按钮开始';
+  }
+  if (statusText) T(cv, fit(cv, statusText, 13, IW), IX, 318, 13, statusCol);
+
+  /* 最右侧：后续推荐 */
+  cv.line(RIX - 8, 8, RIX - 8, 368, 1, '#1b1d24');
+  drawRelated(cv, st, v.bvid);
 }
 
 /* ---------- 总绘制 ---------- */
 function draw(cv, st, now) {
   cv.clear(C.bg);
   cv.gradientRect(0, 0, W, H, [[0, '#101116'], [0.55, '#0b0c10'], [1, '#08090c']]);
+  setChrome(cv, st);
   drawRail(cv, st);
-  if (st.detail) drawDetail(cv, st);
-  else {
-    drawTabs(cv, st);
-    if (st.tab === 'search') {
-      if (st.searchView === 'results') drawList(cv, st, st.lists.search, '搜索');
-      else drawHot(cv, st);
-    } else if (st.tab === 'mine') drawMine(cv, st, now);
-    else if (st.tab === 'ranking') drawList(cv, st, st.lists.ranking, '排行');
-    else drawList(cv, st, st.lists.popular, '热门');
-  }
-  if (st.notice && st.notice.until > now) drawNotice(cv, st.notice.text, !!st.detail);
+  if (st.detail) drawDetail(cv, st, now);
+  else if (st.tab === 'search') {
+    if (st.searchView === 'results') drawList(cv, st, st.lists.search, '搜索');
+    else drawHot(cv, st);
+  } else if (st.tab === 'mine') drawMine(cv, st, now);
+  else if (st.tab === 'ranking') drawList(cv, st, st.lists.ranking, '排行');
+  else drawList(cv, st, st.lists.popular, '热门');
+  if (st.notice && st.notice.until > now) drawNotice(cv, st.notice.text);
 }
 
-/* ---------- 当前页面需要的封面（顺序对应 201..205 号图像槽） ---------- */
+/* ---------- 当前页面需要的封面（顺序对应 201 起的图像槽） ---------- */
 function visibleCovers(st) {
   if (!st) return [];
   if (st.detail) {
     const d = st.detail, v = (d.video && d.video.bvid ? d.video : d.full) || {};
-    return v.bvid && v.pic ? [{ bvid: v.bvid, pic: v.pic }] : [];
+    const out = [];
+    if (v.bvid && v.pic) out.push({ bvid: v.bvid, pic: v.pic });
+    const rel = st.related && st.related.bvid === v.bvid ? st.related : null;
+    if (rel && rel.items) rel.items.slice(0, 4).forEach((x) => { if (x && x.bvid && x.pic) out.push({ bvid: x.bvid, pic: x.pic }); });
+    return out;
   }
   if (st.tab === 'mine') return [];
   let list = null;
@@ -591,7 +740,7 @@ function visibleCovers(st) {
   else if (st.tab === 'search' && st.searchView === 'results') list = st.lists.search;
   if (!list || !list.items) return [];
   const page = list.page || 0;
-  return list.items.slice(page * 5, page * 5 + 5).filter((v) => v && v.bvid && v.pic)
+  return list.items.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE).filter((v) => v && v.bvid && v.pic)
     .map((v) => ({ bvid: v.bvid, pic: v.pic }));
 }
 
@@ -599,14 +748,19 @@ function visibleCovers(st) {
 function listHits(list, key) {
   const out = [];
   if (!list || !list.items || !list.items.length) {
-    if (list && list.error) out.push({ key: 'retry-' + key, x: 500, y: 220, w: 600, h: 140, r: 20, act: 'refresh' });
+    if (list && list.error) out.push({ key: 'retry-' + key, x: 500, y: 120, w: 600, h: 140, r: 20, act: 'refresh' });
     return out;
   }
-  const page = list.page || 0, slice = list.items.slice(page * 5, page * 5 + 5);
+  const page = list.page || 0, slice = list.items.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
   slice.forEach((item, i) => {
-    const r = CARD_BOX[i];
-    out.push({ key: i === 0 ? 'hero-' + key : 'row-' + key + '-' + (i - 1), x: r.x, y: r.y, w: r.w, h: r.h, r: 14, act: 'open', index: page * 5 + i });
+    const b = CARD_BOX[i];
+    out.push({ key: i === 0 ? 'hero-' + key : 'row-' + key + '-' + (i - 1), x: b.x, y: b.y, w: b.w, h: b.h, r: 10, act: 'open', index: page * PAGE_SIZE + i });
   });
+  const info = pageInfo({ tab: key === 'search' ? 'search' : key, lists: { popular: key === 'popular' ? list : null, ranking: key === 'ranking' ? list : null, search: key === 'search' ? list : null }, searchView: 'results' });
+  if (info && info.pages > 1) {
+    out.push({ key: 'page-prev', x: PAGE_ARROW_L.x, y: PAGE_ARROW_L.y, w: PAGE_ARROW_L.w, h: PAGE_ARROW_L.h, r: 13, act: 'page', delta: -1 });
+    out.push({ key: 'page-next', x: PAGE_ARROW_R.x, y: PAGE_ARROW_R.y, w: PAGE_ARROW_R.w, h: PAGE_ARROW_R.h, r: 13, act: 'page', delta: 1 });
+  }
   return out;
 }
 
@@ -615,28 +769,27 @@ function hits(st, now) {
   TABS.forEach((t, i) => {
     if (st.tab !== t.id || st.detail) {
       const r = RAIL_BOX[i];
-      out.push({ key: 'tab-' + t.id, x: r.x, y: r.y, w: r.w, h: r.h, r: 18, act: 'tab', tab: t.id });
+      out.push({ key: 'tab-' + t.id, x: r.x, y: r.y, w: r.w, h: r.h, r: 16, act: 'tab', tab: t.id });
     }
   });
-  // 顶部的居中标签和左侧导航做同一件事；触摸时两处都能点。
-  if (!st.detail) {
-    TABS.forEach((t, i) => {
-      if (st.tab === t.id) return;
-      const r = TAB_BOX[i];
-      out.push({ key: 'top-' + t.id, x: r.x, y: r.y, w: r.w, h: r.h, r: 22, act: 'tab', tab: t.id });
-    });
-  }
+  out.push({ key: 'refresh-btn', x: RAIL_REFRESH.x, y: RAIL_REFRESH.y, w: RAIL_REFRESH.w, h: RAIL_REFRESH.h, r: 14, act: 'refresh' });
+  if (canBack(st)) out.push({ key: st.detail ? 'back-detail' : 'back-nav', x: RAIL_BACK.x, y: RAIL_BACK.y, w: RAIL_BACK.w, h: RAIL_BACK.h, r: 14, act: 'back' });
   if (st.detail) {
-    out.push({ key: 'primary', x: PRIMARY_BOX.x, y: PRIMARY_BOX.y, w: PRIMARY_BOX.w, h: PRIMARY_BOX.h, r: 21, act: 'primary' });
-    out.push({ key: 'back-detail', x: BACK_BOX.x, y: BACK_BOX.y, w: BACK_BOX.w, h: BACK_BOX.h, r: 21, act: 'back' });
     const pb = playbackFor(st);
+    out.push({ key: 'primary', x: PRIMARY_BOX.x, y: PRIMARY_BOX.y, w: PRIMARY_BOX.w, h: PRIMARY_BOX.h, r: 19, act: 'primary' });
     if (pb && (pb.phase === 'playing' || pb.phase === 'starting')) {
-      const bx = PBOX.x + 14, bw = PBOX.w - 28, by = PBOX.y + PBOX.h - 60;
-      out.push({ key: 'seek-15', x: bx + bw - 112, y: by + 8, w: 46, h: 30, r: 15, act: 'seek', delta: -15 });
-      out.push({ key: 'seek+15', x: bx + bw - 58, y: by + 8, w: 46, h: 30, r: 15, act: 'seek', delta: 15 });
+      out.push({ key: 'seek-15', x: SEEK_M15_BOX.x, y: SEEK_M15_BOX.y, w: SEEK_M15_BOX.w, h: SEEK_M15_BOX.h, r: 19, act: 'seek', delta: -15 });
+      out.push({ key: 'seek+15', x: SEEK_P15_BOX.x, y: SEEK_P15_BOX.y, w: SEEK_P15_BOX.w, h: SEEK_P15_BOX.h, r: 19, act: 'seek', delta: 15 });
     }
-    // 视频区域最后注册：小按钮先被命中，其他区域的点击切换播放/暂停。
-    out.push({ key: 'play-box', x: PBOX.x, y: PBOX.y, w: PBOX.w, h: PBOX.h, r: 18, act: 'primary' });
+    out.push({ key: 'danmaku-toggle', x: DANMAKU_BOX.x, y: DANMAKU_BOX.y, w: DANMAKU_BOX.w, h: DANMAKU_BOX.h, r: 19, act: 'danmaku' });
+    const d = st.detail, v = d.video || d.full || {};
+    const rel = st.related && st.related.bvid === v.bvid ? st.related : null;
+    const items = rel && rel.items ? rel.items.slice(0, 4) : [];
+    items.forEach((x, i) => {
+      const r = REC_BOX[i];
+      out.push({ key: 'rec-' + i, x: r.x, y: r.y, w: r.w, h: r.h, r: 10, act: 'open-related', bvid: x.bvid });
+    });
+    out.push({ key: 'play-box', x: PBOX.x, y: PBOX.y, w: PBOX.w, h: PBOX.h, r: 16, act: 'primary' });
     return out;
   }
   if (st.tab === 'popular' || st.tab === 'ranking') return out.concat(listHits(st.lists[st.tab], st.tab));
@@ -648,22 +801,24 @@ function hits(st, now) {
         const r = HOT_BOX[i];
         out.push({ key: 'hot-' + i, x: r.x, y: r.y, w: r.w, h: r.h, r: 14, act: 'search', keyword: item.keyword });
       });
-    } else if (hot.error) out.push({ key: 'retry-hot', x: 500, y: 220, w: 600, h: 140, r: 20, act: 'refresh' });
+    } else if (hot.error) out.push({ key: 'retry-hot', x: 500, y: 120, w: 600, h: 140, r: 20, act: 'refresh' });
     return out;
   }
   if (st.tab === 'mine') {
     const L = st.login || {};
-    if (L.user) out.push({ key: 'logout', x: LOGOUT_BOX.x, y: LOGOUT_BOX.y, w: LOGOUT_BOX.w, h: LOGOUT_BOX.h, r: 23, act: 'logout' });
-    else if (L.status !== 'checking' && L.status !== 'offline') out.push({ key: 'qr', x: QR_BOX.x, y: QR_BOX.y, w: QR_BOX.w, h: QR_BOX.h, r: 24, act: 'refresh' });
+    if (L.user) out.push({ key: 'logout', x: LOGOUT_BOX.x, y: LOGOUT_BOX.y, w: LOGOUT_BOX.w, h: LOGOUT_BOX.h, r: 19, act: 'logout' });
+    else if (L.status !== 'checking' && L.status !== 'offline') out.push({ key: 'qr', x: QR_BOX.x, y: QR_BOX.y, w: QR_BOX.w, h: QR_BOX.h, r: 18, act: 'refresh' });
   }
   return out;
 }
 
 module.exports = {
-  W: W, H: H, C: C, TABS: TABS, TAB_BOX: TAB_BOX, RAIL: RAIL, RAIL_BOX: RAIL_BOX,
-  CARD: CARD, CARD_BOX: CARD_BOX, HERO: HERO, ROW_BOX: ROW_BOX, HOT_BOX: HOT_BOX, QR_BOX: QR_BOX,
-  PBOX: PBOX, IX: IX, IW: IW, BACK_BOX: BACK_BOX, PRIMARY_BOX: PRIMARY_BOX, LOGOUT_BOX: LOGOUT_BOX,
-  playbackFor: playbackFor, primaryLabel: primaryLabel, visibleCovers: visibleCovers,
+  W: W, H: H, C: C, TABS: TABS, PAGE_SIZE: PAGE_SIZE, RAIL: RAIL, RAIL_BOX: RAIL_BOX, RAIL_REFRESH: RAIL_REFRESH, RAIL_BACK: RAIL_BACK,
+  CONTENT: CONTENT, CENTER: CENTER, CARD: CARD, CARD_BOX: CARD_BOX, HOT_BOX: HOT_BOX, QR_BOX: QR_BOX,
+  PBOX: PBOX, IX: IX, IW: IW, RIX: RIX, RIW: RIW, PRIMARY_BOX: PRIMARY_BOX, SEEK_M15_BOX: SEEK_M15_BOX, SEEK_P15_BOX: SEEK_P15_BOX,
+  DANMAKU_BOX: DANMAKU_BOX, REC_BOX: REC_BOX, LOGOUT_BOX: LOGOUT_BOX, PAGE_ARROW_L: PAGE_ARROW_L, PAGE_ARROW_R: PAGE_ARROW_R,
+  playbackFor: playbackFor, primaryLabel: primaryLabel, visibleCovers: visibleCovers, playPosition: playPosition,
   draw: draw, hits: hits, drawTV: drawTV, fit: fit, wrap: wrap, clean: clean,
-  compact: compact, fmtDuration: fmtDuration, fmtDate: fmtDate, pad2: pad2, TAB: TABS
+  compact: compact, fmtDuration: fmtDuration, fmtDate: fmtDate, pad2: pad2, TAB: TABS,
+  _internal: { dmLayout: dmLayout, dmEstWidth: dmEstWidth }
 };

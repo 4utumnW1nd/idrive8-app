@@ -233,7 +233,9 @@ class Display {
         const tgts = (this.pageTargets || []).map((q) => ({ k: 'tgt:' + q.key, tgt: q }));
         const top = this.pageScroll && this.pageScroll.y != null ? this.pageScroll.y : -Infinity;
         const over = tgts.filter((p) => p.tgt.y + p.tgt.h <= top);
-        return tabs.concat(over, scroll, tgts.filter((p) => over.indexOf(p) < 0), this.buttons().map((b) => ({ k: 'bar:' + b.id, bar: b.id })));
+        // 没有按钮栏（bar=false 或按钮已全部移到页面）时不把隐藏的底栏按钮放进旋钮焦点序列。
+        const bar = this.barH() ? this.buttons().map((b) => ({ k: 'bar:' + b.id, bar: b.id })) : [];
+        return tabs.concat(over, scroll, tgts.filter((p) => over.indexOf(p) < 0), bar);
     }
     /** 旋钮左推按 HMI 返回键的行为关闭当前页面。 */
     _back() {
@@ -256,7 +258,7 @@ class Display {
     closeSheet() {
         if (!this.sheet) return;
         const sh = this.sheet;
-        this.sheet = null; this.sheetTargets = null; this.sheetHead = false;
+        this.sheet = null; this.sheetTargets = null; this.sheetHead = false; this.sheetFit = null;
         if (this.sheetTimer) { clearInterval(this.sheetTimer); this.sheetTimer = null; }
         if (this.saved) { this.app = this.saved; this.saved = null; }
         this.lastWords = null;
@@ -274,22 +276,41 @@ class Display {
     _paintSheet() {
         if (!this.sheet) return;
         if (!this.active() || !this.place.full) return;
-        const L = this.last, sc = this.place.scale;
+        const L = this.last;
         if (!L) return;
+        // 应用自定义 fullSrc 后，内容框比例可能不同于 1600×520 的默认页面。覆盖面板仍按
+        // sheet.js 的 1600×520 布局绘制，因此单独缩放到顶栏与底栏（若存在）之间的可见区域。
+        const fit = this._sheetFit();
+        const sc = fit ? fit.s : this.place.scale;
         const r = this.sheetRec && this.sheetRec.textScale === sc ? this.sheetRec : (this.sheetRec = new Recorder(PAGE.w, PAGE.h, { textScale: sc }));
         r.reset();
         r.extra = this.place.extra || 0;
         let targets = [];
         try { targets = this.sheet.draw(r, this.theme()) || []; } catch (e) { this.log.error('sheet draw', e); }
         this.sheetTargets = targets;
+        this.sheetFit = fit;
         // 覆盖面板保留应用标签，点击标签离开面板进入对应页面。
         this.app = {
             name: L.name, softImage: L.softImage, w: r.w, h: r.h, textScale: sc, words: new Uint32Array(r.words()),
             atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), videos: new Set(r.videos || []),
-            tabs: this.tabInfo || { tabs: [], sel: -1, badges: [] }, reaches: r.extraUsed,
+            tabs: this.tabInfo || { tabs: [], sel: -1, badges: [] }, reaches: r.extraUsed, sheetFit: fit,
         };
         this._send(L.name, this._compose(), L.softImage, false);
         this._claimTabs(this.chromeRec.tabRects, null);
+    }
+
+    /** 覆盖面板专用的放置参数：把 1600×520 页面等比放进顶栏下方、底栏上方的区域。 */
+    _sheetFit() {
+        const pl = this.place;
+        if (!pl || !pl.full || !this.screen || !this.screen.fullSrc) return null;
+        const ah = pl.h - this.headH() - this.barH();
+        const s = Math.floor(Math.min(pl.w / PAGE.w, ah / PAGE.h) * 1000) / 1000;
+        if (!(s > 0)) return null;
+        return {
+            s: s,
+            ox: Math.round((pl.w - PAGE.w * s) / 2),
+            oy: this.headH() + Math.round((ah - PAGE.h * s) / 2),
+        };
     }
 
     /** 模拟原生按键行为调用底栏按钮 id。 */
@@ -417,11 +438,18 @@ class Display {
         }
         if (this.own()) {
             const pl = this.place, sx = x * pl.scale + pl.ox, sy = y * pl.scale + pl.oy;
+            // 覆盖面板可能按自己的 fit 缩放（fullSrc 页面），把应用逻辑坐标换算到面板逻辑坐标。
+            const sf = this.sheet && this.sheetFit;
+            const sheetAt = (r) => {
+                if (!sf) return inside(r);
+                const qx = (sx - sf.ox) / sf.s, qy = (sy - sf.oy) / sf.s;
+                return qx >= r.x && qx < r.x + r.w && qy >= r.y && qy < r.y + r.h;
+            };
             const bar = sy >= pl.h - this.barH() ? this.buttons().find((b) => sx >= b.x - this.barOff - pl.x && sx < b.x - this.barOff - pl.x + b.w) : null;
             // 覆盖面板打开时，包括设置在内的顶栏选项卡仍可用。
             const tab = !bar && (this.tabs || []).find(inside);
             const tgt = !bar && !tab && !this.sheet ? (this.pageTargets || []).find(inside) : null;
-            const key = bar ? 'bar:' + bar.id : tab ? 'tab:' + tab.i : tgt ? 'tgt:' + tgt.key : this.sheet ? 'sheet:' + (this.sheetTargets || []).findIndex(inside) : null;
+            const key = bar ? 'bar:' + bar.id : tab ? 'tab:' + tab.i : tgt ? 'tgt:' + tgt.key : this.sheet ? 'sheet:' + (this.sheetTargets || []).findIndex(sheetAt) : null;
             if (phase === 3 && this.dragging && !this.sheet) { this.dragging = false; this.ownDown = null; return; }
             if (phase === 3 && !this.dragging && key && key === this.ownDown && (tab || tgt)) {
                 this.ownDown = null;
@@ -441,7 +469,7 @@ class Display {
                 }
                 if (this.sheet && this.sheet.scroll && !bar && this.downAt) {
                     if (!this.dragging && Math.abs(y - this.downAt.y) > 14) this.dragging = true;
-                    if (this.dragging) { this.sheet.scroll(this.lastY - y); this._paintSheet(); }
+                    if (this.dragging) { this.sheet.scroll((this.lastY - y) * (sf ? pl.scale / sf.s : 1)); this._paintSheet(); }
                 }
                 this.lastY = y;
             } else if (phase === 3) {
@@ -450,7 +478,7 @@ class Display {
                 if (this.dragging) { this.dragging = false; if (this.sheet && this.sheet.release) this.sheet.release(); return; }
                 if (bar && was === key) { this._click(bar.id); return; }
                 if (this.sheet) {
-                    const i = (this.sheetTargets || []).findIndex(inside);
+                    const i = (this.sheetTargets || []).findIndex(sheetAt);
                     if (i >= 0 && was === key) this._sheetResult(() => this.sheetTargets[i].act());
                     return;
                 }
@@ -539,7 +567,11 @@ class Display {
         } else {
             // iDrive 7 表面覆盖全屏以挡住返回列下的原生按钮栏，内容放在返回列右侧。iDrive 8 使用状态条下的区域。
             const a = HMI.area ? this._area(HMI) : { x: 0, y: 0, w: scr.w, h: scr.h };
-            const w = a.w - HMI.left, h = a.h, src = FULL.src;
+            const w = a.w - HMI.left, h = a.h;
+            // 应用可在 screens[].fullSrc 声明自己的逻辑内容框（例如 ID8 上更宽、更矮的页面），
+            // 否则沿用 1600×520 页面的 1576×482 内容框。
+            const own = this.screen && this.screen.fullSrc;
+            const src = own && own.w > 0 && own.h > 0 ? own : FULL.src;
             const ah = h - this.headH() - this.barH();
             const s = Math.floor(Math.min(w / src.w, ah / src.h) * 1000) / 1000;
             pl = {
@@ -726,7 +758,14 @@ class Display {
         const a = this.app;
         const o = this.outRec && this.outRec.w === a.w && this.outRec.h === a.h ? this.outRec : (this.outRec = new Recorder(a.w, a.h, { textScale: a.textScale }));
         o.reset();
-        o._grow(a.words.length); o.u.set(a.words, 0); o.n = a.words.length;
+        if (a.sheetFit) {
+            // 先用表面像素铺满可见区域，再把 1600×520 的面板缩放到 fit 位置；后续顶栏自带 XF(1,0,0) 会复位。
+            o.xf(1, 0, 0);
+            o.fillRect(0, 0, this.place.w, this.place.h, this.theme().bg);
+            o.xf(a.sheetFit.s, a.sheetFit.ox, a.sheetFit.oy);
+        }
+        const start = o.n;
+        o._grow(a.words.length); o.u.set(a.words, start); o.n = start + a.words.length;
         a.atlases.forEach((x) => o.atlases.add(x)); a.ramps.forEach((x) => o.ramps.add(x));
         if (a.images) a.images.forEach((x) => o.images.add(x));
         if (a.videos) a.videos.forEach((x) => o.videos.add(x));

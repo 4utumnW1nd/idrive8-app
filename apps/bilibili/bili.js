@@ -55,7 +55,11 @@ function rawRequestOnce(host, path, headers, timeout, lookup) {
         try {
           const enc = String(res.headers['content-encoding'] || '').toLowerCase();
           if (enc === 'gzip') buf = zlib.gunzipSync(buf);
-          else if (enc === 'deflate') buf = zlib.inflateSync(buf);
+          else if (enc === 'deflate') {
+            // 弹幕 XML（list.so / comment.bilibili.com）声明 Content-Encoding: deflate，
+            // 实际是带压缩位的 raw DEFLATE（cc bd ...），没有 zlib 头。
+            try { buf = zlib.inflateSync(buf); } catch (e1) { buf = zlib.inflateRawSync(buf); }
+          }
         } catch (e) {
           finish(reject, biliError('parse', '响应解压失败'));
           return;
@@ -335,6 +339,43 @@ class BiliClient {
     await this._session();
     const j = await this._call(API_HOST, '/x/web-interface/ranking/v2', { rid: 0, type: 'all' });
     return ((j.data && j.data.list) || []).map(normVideo).filter((v) => v.bvid);
+  }
+
+  /** 后续推荐（详情页右侧）。接口返回 data 数组，排除当前视频。 */
+  async related(bvid) {
+    await this._session();
+    const j = await this._call(API_HOST, '/x/web-interface/archive/related', { bvid: bvid });
+    return (j.data || []).map(normVideo).filter((v) => v.bvid && v.bvid !== bvid);
+  }
+
+  /** 视频弹幕 XML（list.so 的 deflate 是 raw DEFLATE，rawRequest 已兼容）。返回按出现时间排序的条目。 */
+  async danmaku(cid) {
+    if (!cid) return [];
+    const headers = {
+      'User-Agent': UA, 'Accept': '*/*', 'Accept-Encoding': 'deflate', 'Accept-Language': 'zh-CN,zh;q=0.9',
+      'Referer': 'https://www.bilibili.com/'
+    };
+    const cookie = this.jar.header();
+    if (cookie) headers.Cookie = cookie;
+    const res = await rawRequest(API_HOST, '/x/v1/dm/list.so?oid=' + encodeURIComponent(cid), headers, this.timeout, uplink.lookupFor(this.dataDir));
+    const xml = res.body;
+    if (xml.indexOf('<d ') < 0 && xml.indexOf('<i>') < 0) throw biliError('parse', '弹幕接口返回异常');
+    const out = [];
+    const re = /<d p="([^"]*)">([\s\S]*?)<\/d>/g;
+    let m;
+    while ((m = re.exec(xml))) {
+      const p = String(m[1]).split(',');
+      const time = Number(p[0]);
+      const mode = Number(p[1]) || 1;
+      const size = Number(p[2]) || 25;
+      const color = Number(p[3]) || 16777215;
+      let text = String(m[2] || '').replace(/<[^>]*>/g, '');
+      text = decodeEntities(text).replace(/\s+/g, ' ').trim();
+      if (!text || !isFinite(time) || time < 0 || mode < 1 || mode > 3) continue;
+      out.push({ time: Math.round(time * 100) / 100, mode: mode, size: size, color: color, text: text });
+    }
+    out.sort((a, b) => a.time - b.time);
+    return out;
   }
 
   /** B 站搜索框里的热搜词。 */

@@ -31,6 +31,34 @@ const QR = app('kit/qr');
 const NOW = 1800000000000;
 
 assert.strictEqual(spec.id, 'bilibili');
+
+/* ---------- Kit：ID8 上的实际放置与 fullSrc 覆盖面板缩放 ---------- */
+function testKitPlacement() {
+  const { Display } = app('kit/display');
+  const d = Object.create(Display.prototype);
+  d.screen = spec.screens[0]; d.spec = spec;
+  d.settings = { get: (k) => (k === 'layout' ? 'full' : undefined) };
+  d.log = { info: () => {}, warn: () => {}, error: () => {} };
+  d.gpu = {
+    ready: true, screen: { w: 2880, h: 960 }, native: true, touch: true, info: { video: true },
+    area: { x: 0, y: 76, w: 2880, h: 764 }, place: () => {}
+  };
+  d.ownable = () => true; d.own = () => true; d.blocked = false;
+  d.ui = { visible: () => {} };
+  d._hmiBar = () => {}; d._grab = () => {}; d._layoutChanged = () => {};
+  d.recorders = new Map();
+  d._place();
+  assert.strictEqual(d.place.scale, 1.8, 'ID8 内容区应铺满 2880×684（scale=1.8），实际 ' + d.place.scale);
+  assert.strictEqual(d.place.ox, 0, '左右不应留黑，实际 ox=' + d.place.ox);
+  assert.strictEqual(d.place.oy, 80, '内容应从顶栏下方开始，实际 oy=' + d.place.oy);
+  assert.strictEqual(d.place.w, 2880); assert.strictEqual(d.place.h, 764);
+  assert.strictEqual(d.barH(), 0, 'bar=false 时不应生成底栏高度');
+  const fit = d._sheetFit();
+  assert(fit && fit.s === 1.315 && fit.ox === 388 && fit.oy === 80,
+    'Kit 设置覆盖面板应按 1600×520 单独缩放以适配屏幕: ' + JSON.stringify(fit));
+}
+testKitPlacement();
+
 assert(fonts.has('cjk'), '缺少中文字库');
 const cjk = fonts.get('cjk', 32, '哔哩哔哩');
 assert(cjk.glyphs['21734'], '字库缺少「哔」');
@@ -44,7 +72,7 @@ const samples = {
 function pb(bvid, changes) {
   return Object.assign({
     bvid: bvid, token: 'tok-1', phase: 'playing', position: 83, duration: 405, width: 854, height: 480,
-    message: '', pausedBy: null, audio: true, at: NOW
+    message: '', pausedBy: null, audio: true, positionAt: NOW, at: NOW
   }, changes || {});
 }
 
@@ -59,6 +87,9 @@ function blankState() {
     hot: { items: fixtures.hot, loading: false, error: null, at: NOW },
     searchView: 'hot',
     detail: null,
+    related: { bvid: '', items: [], loading: false, error: null },
+    danmaku: { bvid: '', cid: 0, items: [], loading: false, error: null },
+    danmakuOn: true,
     login: { status: 'idle', qrUrl: '', qrKey: '', matrix: null, user: null, error: null, busy: false },
     notice: null,
     logoutArmedUntil: 0,
@@ -75,7 +106,16 @@ function stateWith(changes) {
   return st;
 }
 
-const detailState = stateWith({ detail: { video: fixtures.detail, full: fixtures.detail, loading: false, error: null } });
+const detailState = stateWith({
+  detail: { video: fixtures.detail, full: fixtures.detail, loading: false, error: null },
+  related: { bvid: fixtures.detail.bvid, items: fixtures.related.slice(0, 4), loading: false, error: null },
+  danmaku: { bvid: fixtures.detail.bvid, cid: fixtures.detail.cid, items: fixtures.danmaku, loading: false, error: null }
+});
+function detailWith(changes) {
+  return stateWith(Object.assign({
+    detail: detailState.detail, related: detailState.related, danmaku: detailState.danmaku, danmakuOn: true
+  }, changes || {}));
+}
 
 const missing = new Map();
 const coverCache = new Map();
@@ -98,6 +138,7 @@ function checkGlyphs(s, size, opts) {
 
 function render(name, st) {
   const cv = new Canvas(ui.W, ui.H);
+  cv.chrome = {};   // 模拟 Kit 顶栏：列表标签由 mgu-render 的顶栏绘制，不占用内容区
   // 软件 Canvas 没有车机视频协议；预览时用渐变块模拟视频画面区域，便于检查叠加控件。
   cv.video = (id, x, y, w, h, r) => { cv.card(x, y, w, h, r || 0, [[0, '#1d3a5c'], [0.5, '#2a5b83'], [1, '#0d1b2e']]); };
   const labels = [];
@@ -133,7 +174,7 @@ function render(name, st) {
   if (process.argv.includes('--preview')) {
     fs.writeFileSync(path.join(root, '..', '..', 'preview-' + name + '.png'), cv.png());
   }
-  return { labels: labels, hits: hits, images: imagesDrawn };
+  return { labels: labels, hits: hits, images: imagesDrawn, chrome: cv.chrome };
 }
 function hasLabel(r, text) { return r.labels.some((x) => x.indexOf(text) >= 0); }
 
@@ -141,11 +182,14 @@ function hasLabel(r, text) { return r.labels.some((x) => x.indexOf(text) >= 0); 
 let r = render('hot', stateWith({}));
 assert(r.hits.some((h) => h.key === 'hero-popular'), '热门页缺少第一张封面卡片');
 assert(r.labels.join('').indexOf(fixtures.popular[0].title) >= 0, '热门页缺少第一条标题');
-assert.strictEqual(r.images, 5, '热门页应绘制 5 张真实封面');
-assert(hasLabel(r, '第 1 / 4 组'));
+assert.strictEqual(r.images, 6, '热门页应绘制 6 张真实封面（2 列 × 3 行）');
+assert(r.labels.includes('1 / 4'), '热门页应显示第 1 / 4 组页码');
 assert(r.hits.some((h) => h.act === 'open' && h.index === 0), '第一张卡片没有打开目标');
 assert(r.hits.some((h) => h.act === 'tab' && h.tab === 'ranking'), '缺少排行标签目标');
-assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 5);
+assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 6, '每页应显示 6 个视频');
+assert(r.hits.some((h) => h.key === 'page-prev') && r.hits.some((h) => h.key === 'page-next'), '缺少翻页目标');
+assert(r.chrome && r.chrome.tabs && r.chrome.tabs.tabs.join(',') === '热门,排行,搜索,我的' && r.chrome.tabs.sel === 0,
+  '顶部标签应交给 Kit 顶栏绘制: ' + JSON.stringify(r.chrome));
 
 /* ---------- 排行 ---------- */
 r = render('ranking', stateWith({ tab: 'ranking' }));
@@ -170,42 +214,47 @@ r = render('detail', detailState);
 assert(r.labels.includes('点击播放'));
 assert(r.labels.includes('视频仅在停车时播放'));
 assert(r.labels.includes('返回列表'));
-assert.strictEqual(r.images, 1, '详情页应绘制视频封面');
+assert.strictEqual(r.images, 5, '详情页应绘制当前视频封面 + 4 张后续推荐封面');
 assert(r.hits.some((h) => h.act === 'primary' && h.key === 'primary'));
 assert(r.hits.some((h) => h.act === 'back'));
 assert(r.hits.some((h) => h.act === 'primary' && h.key === 'play-box'));
+assert(hasLabel(r, '接下来播放') && r.hits.some((h) => h.key === 'rec-0'), '详情页缺少后续推荐');
+assert(r.hits.some((h) => h.act === 'open-related' && h.bvid === fixtures.related[0].bvid), '后续推荐缺少点击目标');
+assert(r.hits.some((h) => h.key === 'danmaku-toggle'), '详情页缺少弹幕开关');
 
 /* ---------- 详情：关闭车速限制 ---------- */
-r = render('detail-no-gate', stateWith({ detail: detailState.detail, speedGateOn: false }));
+r = render('detail-no-gate', detailWith({ speedGateOn: false }));
 assert(r.labels.includes('点击播放'));
 assert(r.labels.includes('车速安全限制已关闭'));
 assert(!r.labels.includes('视频仅在停车时播放'), '关闭车速限制后不应再显示仅停车提示');
 
 /* ---------- 详情：播放中 ---------- */
-r = render('detail-playing', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid) }));
+r = render('detail-playing', detailWith({ playback: pb(fixtures.detail.bvid) }));
 assert(r.labels.includes('暂停'), '播放中主按钮应为暂停');
 assert(hasLabel(r, '1:23 / 6:45'), '播放进度时间缺失');
 assert(r.hits.some((h) => h.key === 'seek-15') && r.hits.some((h) => h.key === 'seek+15'), '缺少 ±15 秒目标');
-assert.strictEqual(r.images, 0, '播放中封面不应盖在视频上');
+assert.strictEqual(r.images, 4, '播放中当前视频封面不应盖在视频上，只绘制 4 张推荐封面');
+assert(r.hits.some((h) => h.act === 'danmaku' && h.key === 'danmaku-toggle'), '播放页缺少弹幕开关目标');
+assert(r.labels.includes('社牛好强，有点不敢看'), '播放中应把当前进度附近的弹幕画到视频上');
 // 视频区域目标必须最后注册，避免盖住 ±15 秒按钮。
 assert.strictEqual(r.hits[r.hits.length - 1].key, 'play-box');
 
 /* ---------- 详情：播放中，音频叠加通道仍在连接/重试 ---------- */
-r = render('detail-audio-pending', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid), audioRouteReady: false }));
+r = render('detail-audio-pending', detailWith({ playback: pb(fixtures.detail.bvid), audioRouteReady: false }));
 assert(r.labels.includes('音频连接中…'), '音频通道未就绪时应显示连接中提示');
 
 /* ---------- 详情：音频输出失败（自动重连耗尽后） ---------- */
-r = render('detail-audio-error', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { audio: false, audioError: true }) }));
+r = render('detail-audio-error', detailWith({ playback: pb(fixtures.detail.bvid, { audio: false, audioError: true }) }));
 assert(r.labels.includes('音频输出失败，仅播放画面'), '音频失败时应持续提示');
 
 /* ---------- 详情：行驶中暂停 ---------- */
-r = render('detail-paused', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { phase: 'paused', pausedBy: 'motion', position: 83 }) }));
+r = render('detail-paused', detailWith({ playback: pb(fixtures.detail.bvid, { phase: 'paused', pausedBy: 'motion', position: 83 }) }));
 assert(r.labels.includes('行驶中已暂停，停车后可继续'));
 assert(r.labels.includes('继续'));
 assert(!r.hits.some((h) => h.key === 'seek-15'), '暂停时不应显示跳转按钮');
 
 /* ---------- 详情：错误 ---------- */
-r = render('detail-error', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { phase: 'error', message: '该视频没有可用的视频流', audio: false }) }));
+r = render('detail-error', detailWith({ playback: pb(fixtures.detail.bvid, { phase: 'error', message: '该视频没有可用的视频流', audio: false }) }));
 assert(r.labels.includes('播放失败'));
 assert(r.labels.includes('该视频没有可用的视频流'));
 assert(r.labels.includes('重试'));
@@ -257,8 +306,9 @@ assert(r.labels.includes('加载失败'));
 assert(hasLabel(r, 'Internet uplink'));
 assert(r.hits.some((h) => h.act === 'refresh'));
 
-// 字体清晰度：iDrive 8 全屏把逻辑页面放大约 1.319 倍；中文逻辑字号必须 ≤ 30，字库基础字号必须 ≥ 40。
-assert(maxCjkLogical > 0 && maxCjkLogical <= 30, '中文逻辑字号应不超过 30px，实际 ' + maxCjkLogical);
+// 字体清晰度：iDrive 8 上 1600×380 内容区按 1.8 倍映射到 2880×684；中文逻辑字号必须 ≤ 22（设备 39.6px），
+// 与 40px 中文图集基本 1:1，避免放大后发虚。字库基础字号必须 ≥ 40。
+assert(maxCjkLogical > 0 && maxCjkLogical <= 22, '中文逻辑字号应不超过 22px，实际 ' + maxCjkLogical);
 const hudCjk = fonts.get('cjk', 40, '中');
 assert(hudCjk && hudCjk.size >= 40, '中文字库基础字号应至少 40px，实际 ' + (hudCjk && hudCjk.size));
 
@@ -272,6 +322,17 @@ const signed = _internal.wbiQuery({ bvid: 'BV1xx411c7mD', cid: 1 }, '0123456789a
 assert(/wts=1700000000/.test(signed) && /w_rid=[0-9a-f]{32}$/.test(signed));
 assert.strictEqual(ui.clean('科技🎉'), '科技');
 assert.strictEqual(ui.clean('𝐃𝐉 科技'), 'DJ 科技');
+// 弹幕轨道：真实夹具（533 条滚动弹幕）分配轨道；另用合成条目验证顶部 3 条、底部 2 条轨道上限。
+const dmPlan = ui._internal.dmLayout(fixtures.danmaku, ui.PBOX.w);
+assert(dmPlan.length > 50 && dmPlan.every((c) => c.lane >= 0 && c.dur > 0 && c.band === 'scroll'), '滚动弹幕布局异常');
+const dmMixed = ui._internal.dmLayout([
+  { time: 0, mode: 3, text: '顶部一' }, { time: 1, mode: 3, text: '顶部二' }, { time: 2, mode: 3, text: '顶部三' },
+  { time: 3, mode: 3, text: '顶部四' }, { time: 0, mode: 2, text: '底部一' }, { time: 1, mode: 2, text: '底部二' },
+  { time: 2, mode: 2, text: '底部三' }, { time: 0, mode: 1, text: '滚动一' }
+], ui.PBOX.w);
+assert.strictEqual(dmMixed.filter((c) => c.band === 'top').length, 3, '顶部弹幕应有 3 条轨道');
+assert.strictEqual(dmMixed.filter((c) => c.band === 'bottom').length, 2, '底部弹幕应有 2 条轨道');
+assert.strictEqual(dmMixed.filter((c) => c.band === 'scroll').length, 1, '滚动弹幕布局缺失');
 
 const vrec = new Recorder(200, 100);
 vrec.video(3, 10, 20, 160, 90, 8);
@@ -575,7 +636,17 @@ async function testStateMachine() {
     async ranking() { calls.push('ranking'); return fixtures.ranking; },
     async hotSearch() { calls.push('hot'); return fixtures.hot; },
     async search(kw, page) { calls.push('search:' + kw + ':' + page); return page === 1 ? fixtures.search.items : []; },
-    async view(bvid) { calls.push('view:' + bvid); return fixtures.detail; },
+    async view(bvid) {
+      calls.push('view:' + bvid);
+      if (bvid === fixtures.detail.bvid) return fixtures.detail;
+      const pool = [].concat(fixtures.related || [], fixtures.popular, fixtures.ranking, fixtures.search.items || []);
+      const hit = pool.filter((v) => v.bvid === bvid)[0];
+      if (!hit) return fixtures.detail;
+      // 真实 view 接口会补全 cid；列表检索结果条目本身没有 cid。
+      return Object.assign({}, hit, { cid: hit.cid || fixtures.detail.cid });
+    },
+    async related(bvid) { calls.push('related:' + bvid); await Promise.resolve(); return fixtures.related; },
+    async danmaku(cid) { calls.push('danmaku:' + cid); await Promise.resolve(); return fixtures.danmaku; },
     async playurl(bvid, cid, qn) {
       calls.push('playurl:' + bvid + ':' + cid + ':' + qn);
       playurls.push({ bvid: bvid, cid: cid, qn: qn });
@@ -613,7 +684,12 @@ async function testStateMachine() {
   let loopFn = null, targets = [], lastLabels = [];
   const noop = () => {};
   const log = { info: noop, warn: noop, error: noop, debug: noop };
-  const settings = { values: {}, get(k) { return this.values[k]; }, set: noop };
+  const settings = {
+    values: {},
+    get(k) { return this.values[k]; },
+    set(k, v) { this.values[k] = v; const ls = this._listeners || []; ls.forEach((fn) => fn(k, v)); },
+    onChange(fn) { (this._listeners = this._listeners || []).push(fn); }
+  };
   const ctx = {
     log: log, settings: settings, dataDir: os.tmpdir(),
     ui: { onClick: (id, fn) => { handlers[id] = fn; }, image: () => Promise.resolve() },
@@ -671,6 +747,17 @@ async function testStateMachine() {
     await press('hero-search');
     assert(calls.includes('view:' + fixtures.search.items[0].bvid), '打开详情没有取 view');
     assert(key('primary') && key('back-detail') && key('play-box'), '详情页目标缺失');
+    assert(calls.includes('related:' + fixtures.search.items[0].bvid), '打开详情没有查询后续推荐');
+    assert(calls.some((c) => c.indexOf('danmaku:') === 0), '打开详情没有查询弹幕');
+    assert(key('rec-0'), '详情页缺少后续推荐目标');
+
+    // 点击右侧后续推荐打开对应视频，再返回列表重新打开原视频。
+    await press('rec-0');
+    assert(calls.includes('view:' + fixtures.related[0].bvid), '点击后续推荐没有打开对应视频');
+    assert(calls.includes('related:' + fixtures.related[0].bvid), '打开推荐视频后没有刷新后续推荐');
+    await press('back-detail');
+    assert(key('hero-search'), '推荐视频返回后不在搜索结果');
+    await press('hero-search');
 
     // 播放（默认 mix）：没有 CarPlay / Android Auto 音乐流时只播放画面，不再自动回退叠加通道。
     const connectsBeforeNoMusic = routeState.connects;
@@ -694,6 +781,14 @@ async function testStateMachine() {
     // 状态轮询应把阶段推进到 playing
     await frame();
     assert(key('seek+15') && key('seek-15'), '播放中缺少 ±15 秒按钮');
+
+    // 弹幕开关：切换后写入设置，按钮文字随之变化，再点恢复。
+    await press('danmaku-toggle');
+    assert.strictEqual(settings.values.danmaku, 'off', '点击弹幕开关应写入设置');
+    assert(lastLabels.includes('弹幕 关'), '弹幕关闭后按钮文字未更新');
+    await press('danmaku-toggle');
+    assert.strictEqual(settings.values.danmaku, 'on', '再次点击应恢复弹幕');
+    assert(lastLabels.includes('弹幕 开'), '弹幕开启后按钮文字未更新');
 
     // 跳转
     await press('seek+15');
@@ -780,10 +875,10 @@ async function testStateMachine() {
     handlers.BTN_BACK(); await flush(); await frame();
     assert(key('hero-popular'), '热搜按返回应回到热门');
 
-    // 热门翻页：第 2 组的第一条应是 fixtures.popular[5]
+    // 热门翻页：每页 6 条，第 2 组的第一条应是 fixtures.popular[6]
     handlers.BTN_NEXT(); await flush(); await frame();
     await press('hero-popular');
-    assert(calls.includes('view:' + fixtures.popular[5].bvid), '翻页后打开的不是 [5]');
+    assert(calls.includes('view:' + fixtures.popular[6].bvid), '翻页后打开的不是 [6]');
     handlers.BTN_BACK(); await flush(); await frame();
     for (let i = 0; i < 3; i++) { handlers.BTN_NEXT(); await flush(); await frame(); }
     handlers.BTN_NEXT(); await flush(8); await frame();

@@ -32,7 +32,7 @@ import struct
 import sys
 import time
 
-VERSION = '0.1.3'
+VERSION = '0.1.4'
 MAGIC = 0x4656474D          # 'MGVF'
 NSLOT = 3
 HDR = 64
