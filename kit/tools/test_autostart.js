@@ -1,11 +1,7 @@
 'use strict';
 /**
- * Autostart von Sound Drive ohne Auto: Die Plattform startet nur den Hintergrund (impl.background), niemand öffnet die
- * App. Fahrzeugdienst und Audiomanager sind anfangs noch nicht bereit, der Audio-Dienst kommt erst später dazu.
- * Geprüft: Danach kommen Einstellungen und Drehzahl beim (hier nachgebildeten) Dienst an, der Tonweg wird verbunden und
- * der Ton freigegeben (hold aus); beim Beenden wird der Tonweg getrennt.
- *
- *   node kit/tools/test_autostart.js
+ * 模拟车机只调用 impl.background、用户未打开页面的自动启动。车辆服务、音频管理器和音频服务延迟就绪。
+ * 验证设置和转速最终发送到模拟服务，路由建立后解除 hold，退出时释放路由。运行 node kit/tools/test_autostart.js。
  */
 const assert = require('assert');
 const EventEmitter = require('events');
@@ -19,7 +15,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const SOCK = process.platform === 'win32' ? '\\\\.\\pipe\\iconix-autostart-' + process.pid : path.join(os.tmpdir(), 'iconix-autostart-' + process.pid + '.sock');
 process.env.ICONIX_AUDIOD_SOCKET = SOCK;
 process.env.ICONIX_STATUS_FILE = path.join(os.tmpdir(), 'iconix-autostart-none.json');
-process.env.ICONIX_FALLBACK_MS = '600000';   // kein Ton aus der App selbst
+process.env.ICONIX_FALLBACK_MS = '600000';   // 应用不直接播放音频。
 
 let impl = null;
 const load = Module._load;
@@ -64,12 +60,12 @@ async function until(what, fn, ms) {
 
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'iconix-autostart-'));
-  // Einstellungen aus app.json, wie sie das Kit liefert
+  // 模拟 Kit 传入 app.json 的设置。
   const spec = JSON.parse(fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds/app.json'), 'utf8')), values = {};
   spec.settings.forEach((x) => { values[x.key] = x.default; });
   const settings = { get: (k) => values[k], set(k, v) { values[k] = v; }, onChange() {} };
   await impl.background({ app, log, settings, signals, spec, dataDir: dir });
-  // Head Unit noch nicht so weit: kein Dienst, kein Audiomanager, kein Drehzahl-Dienst
+  // 模拟车机还未就绪，服务、音频管理器和转速订阅都不可用。
   await new Promise((ok) => setTimeout(ok, 700));
   assert.ok(!handlers['de.bmw.infotainment.vehicle.CDS'] && !am.conns.length);
   server.listen(SOCK);
@@ -81,7 +77,7 @@ async function until(what, fn, ms) {
   const say = (o) => clients.forEach((s) => s.write(JSON.stringify(Object.assign({ op: 'status', version: '99.0.0', backend: 'x', playing: true, wants: true }, o)) + '\n'));
   await until('Tonweg verbunden', () => am.conns.length === 1, 6000);
   await until('Ton freigegeben', () => got.config.length && got.config[got.config.length - 1].cfg.hold === false, 6000);
-  // CarPlay spielt Musik: der Dienst meldet den laufenden Musikstrom -> Mix, eigene Verbindung weg
+  // 服务报告 CarPlay 音乐流已开始播放后，切换为直混并释放自身连接。
   const lastCfg = () => got.config[got.config.length - 1].cfg;
   assert.ok(lastCfg().mixProbe.indexOf('CarPlayMain_CF_48_STEREO') >= 0, 'Dienst soll den Musikstrom beobachten');
   am.conns.push({ mainConnectionID: 900, sourceID: 266, sinkID: 1024, connectionState: 2 });

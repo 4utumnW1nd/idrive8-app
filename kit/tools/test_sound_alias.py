@@ -1,4 +1,4 @@
-"""MGU Store may rename a second installation to iconix_sounds2."""
+"""MGU Store 可能将同一应用的第二次安装命名为 iconix_sounds2。"""
 import json
 from pathlib import Path
 import shutil

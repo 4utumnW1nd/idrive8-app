@@ -1,39 +1,22 @@
 'use strict';
 /**
- * signals.js - read live vehicle signals over SOME/IP.
- *
- * Interface configs come from the app's own oap_<uid>/someipInterfaces/,
- * which the installer generates from the app's manifest.json with BMW's own
- * generator (kit/tools/oapgen) against the unit's master catalog
- * /etc/oap/someip/someip-interfaces.json - exactly what MainApp does when it
- * installs an app. So any interface/field listed in app.json "signals" is
- * reachable, not just the trimmed MainApp subset.
- *
- *   const sub = await signals.watch('de.bmw.infotainment.vehicle.CDS', '1', {
- *       statusEngineSpeed2: (v) => rpm = v.actualValueRPMEngineCrankshaft,
- *   });
- *   sub.available  // true once the provider (the car) answers
+ * 通过 SOME/IP 读取实车信号。
+ * 安装器使用 BMW oapgen，将 app.json 的 signals 转成 manifest 后，根据车机总目录 /etc/oap/someip/someip-interfaces.json 生成应用私有 oap_<uid>/someipInterfaces/。流程与 MainApp 一致，应用可使用清单中声明的接口和字段。
+ * signals.watch 接受接口名、实例号和字段回调。车机提供方响应后 sub.available 为 true。
  */
 const fs = require('fs');
 const path = require('path');
 
 let someip = null;
-try { someip = require('someip'); } catch (e) { /* host preview / not installed */ }
+try { someip = require('someip'); } catch (e) { /* 主机预览或未安装。 */ }
 
 const APP_ROOT = path.resolve(__dirname, '..', '..', '..');
 const DIRS = [path.join(APP_ROOT, 'someipInterfaces'), path.join(__dirname, '..', '..', 'someipdefs')];
 
-// The native binding deadlocks (main thread stuck on a futex) when buildProxy/
-// init run inline inside the app's promise chains next to the SDK's own SOME/IP
-// traffic. The SDK always calls them from a fresh setImmediate tick, one at a
-// time - do the same.
-// Two queues, still one call at a time: method calls and the set-up of a proxy for them (proxy, on, onAvailable:
-// the diagnostic link) go before the watch() set-ups waiting. An app that watches ten interfaces queues ~40 of
-// those at start, and every UDS request used to wait behind all of them. After URGENT_RUN urgent calls in a row a
-// set-up waiting goes next: an app with several UDS readers going at once (Live Data's engine page, Redline's
-// knock, gearbox and 12 V) can keep the urgent lane busy without a break, and its signals (rpm, gear) would start
-// late or never.
-const lanes = [[], []];         // [urgent, set-up]
+// 在应用 Promise 链内直接调用 buildProxy 或 init 可能与 SDK 的 SOME/IP 流量冲突，导致主线程等 futex 锁。按 SDK 的做法通过新的 setImmediate 回调逐个执行。
+// 设置两个串行队列，方法调用和诊断链路所用的代理操作优先于 watch() 初始化，避免请求排在数十次订阅之后。
+// 最多连续运行 URGENT_RUN 个优先任务后处理一个订阅，防止连续 UDS 请求导致转速和挡位订阅饿死。
+const lanes = [[], []];         // 队列顺序为优先调用、订阅初始化。
 const URGENT_RUN = 4;
 let running = false, urgentRun = 0;
 function pump() {
@@ -56,17 +39,14 @@ function nativeTick(fn, urgent) {
 function loadConfig(iface) {
     const f = iface.replace(/\./g, '_') + '.json';
     for (const d of DIRS) {
-        try { return JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')); } catch (e) { /* next */ }
+        try { return JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')); } catch (e) { /* 调度下一项。 */ }
     }
     throw new Error('no SOME/IP config for ' + iface + ' (add it to app.json "signals")');
 }
 
 /**
- * Build a proxy and subscribe to fields. handlers = { fieldName: fn(value) }.
- * Also does an initial getValue() for fields that have a getter, so values
- * show up without waiting for the next change.
- * opts.pollMs: also re-read those fields that often while the provider is available - for
- * fields a car may not notify (BMW's x_call only ever reads TPMS, it never subscribes).
+ * 创建代理并订阅字段。handlers 是字段名到回调的映射。带 getter 的字段先通过 getValue() 读一次，无需等待变更通知。
+ * opts.pollMs 可在提供方可用时重新读取字段，例如 BMW x_call 的胎压字段只读不订阅。
  */
 async function watch(iface, instance, handlers, log, opts) {
     const res = { iface, available: false, proxy: null, error: null, shutdown: () => Promise.resolve() };
@@ -83,7 +63,7 @@ async function watch(iface, instance, handlers, log, opts) {
             }
         });
         await nativeTick(() => {
-            try { return p.subscribeToAvailability((a) => { res.available = !!a; if (a) setImmediate(fetchAll); }); } catch (e) { return null; /* older binding */ }
+            try { return p.subscribeToAvailability((a) => { res.available = !!a; if (a) setImmediate(fetchAll); }); } catch (e) { return null; /* 兼容旧版绑定。 */ }
         });
         for (const f of fields) {
             try {
@@ -101,34 +81,32 @@ async function watch(iface, instance, handlers, log, opts) {
     return res;
 }
 
-/** Call a method on an interface instance (e.g. UDS over InternalTasu). */
+/** 在接口实例上调用方法，例如 InternalTasu 上的 UDS 调用。 */
 async function proxy(iface, instance) {
     if (!someip) throw new Error('someip native module not available');
     const cfg = loadConfig(iface);
     return nativeTick(() => someip.buildProxy(cfg, String(instance)).then((p) => p.init().then(() => p)), true);
 }
 
-/** Call a method on a proxy from proxy(); params = the method's argument struct. */
+/** 调用 proxy() 返回的代理方法。params 为方法参数结构体。 */
 function call(p, method, params, timeoutMs) {
     return nativeTick(() => p.callMethod(method, params || {}, timeoutMs || 5000), true);
 }
 
 /**
- * Write a field that has a setter (e.g. ConditionBasedServicesLegacy.cBSReset) on a proxy from
- * proxy() or watch().proxy, as BMW's SDK does (_someIpProxy.setValue). value = the field's struct;
- * resolves when the provider took it. Needs "w" in the field's app.json flags, or the installer
- * leaves the setter out of the app's interface config.
+ * 在 proxy() 或 watch().proxy 上调用字段 setter，例如 ConditionBasedServicesLegacy.cBSReset，底层用 _someIpProxy.setValue。value 为字段结构体，提供方接收后完成。
+ * app.json 中字段标志需含 w，安装器才会写入 setter 配置。
  */
 function set(p, field, value, timeoutMs) {
     return nativeTick(() => p.setValue(field, value, timeoutMs || 5000));
 }
 
-/** Subscribe to a broadcast/event or field on a proxy from proxy(). */
+/** 订阅 proxy() 返回的代理上的广播、事件或字段。 */
 function on(p, name, fn, log) {
     return nativeTick(() => p.subscribe({ name, onReceive: (v) => { try { fn(v); } catch (e) { if (log) log.warn(name + ': ' + e); } } }), true);
 }
 
-/** Availability of a proxy's provider; fn(bool) on every change. */
+/** 代理提供方的可用性变化时调用 fn(bool)。 */
 function onAvailable(p, fn) {
     return nativeTick(() => { try { return p.subscribeToAvailability((a) => fn(!!a)); } catch (e) { return null; } }, true)
         .then(() => { if (p.isAvailable && p.isAvailable()) fn(true); });

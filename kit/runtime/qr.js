@@ -1,15 +1,10 @@
 'use strict';
 /**
- * qr.js - a small QR code encoder (byte mode, error correction L or M, versions 1-40), for codes the kit draws
- * on screen (the QR log). Follows ISO/IEC 18004; written for the kit, no dependencies.
- *
- *   const q = encode(bytes, { version: 15, ecl: 'L' })   bytes: Buffer / array of 0-255
- *   q.size                                               modules a side (17 + 4 x version), no quiet zone
- *   q.get(x, y)                                          true = dark
- *   capacity(version, ecl)                               how many bytes fit in one code of that version
+ * 按 ISO/IEC 18004 生成 Kit 屏幕日志使用的二维码，支持字节模式、L 或 M 级纠错以及版本 1～40，无外部依赖。
+ * encode(bytes, { version: 15, ecl: 'L' }) 接受 Buffer 或字节数组。返回值的 size 为边长模块数（17 + 4 × version，不含静区），get(x, y) 在深色模块处返回 true。capacity(version, ecl) 返回最大字节容量。
  */
 
-// error correction codewords per block, and blocks, by level and version (index 0 unused)
+// 按纠错级别和版本索引每块纠错码字数及块数，索引 0 空置。
 const ECC = {
     L: [0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
     M: [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
@@ -20,7 +15,7 @@ const BLOCKS = {
 };
 const FORMAT_BITS = { L: 1, M: 0 };
 
-/** Modules that carry data (and error correction) in a code of this version. */
+/** 当前版本中携带数据及纠错码字的模块数。 */
 function rawModules(ver) {
     let n = (16 * ver + 128) * ver + 64;
     if (ver >= 2) {
@@ -31,10 +26,10 @@ function rawModules(ver) {
     return n;
 }
 const dataCodewords = (ver, ecl) => Math.floor(rawModules(ver) / 8) - ECC[ecl][ver] * BLOCKS[ecl][ver];
-/** Bytes that fit in one code: the data codewords less the mode (4 bits) and count (8 or 16 bits). */
+/** 字节容量为数据码字数扣除模式位（4 位）和长度字段（8 或 16 位）。 */
 const capacity = (ver, ecl) => dataCodewords(ver, ecl) - (ver < 10 ? 2 : 3);
 
-/* ---- Reed-Solomon over GF(256), polynomial 0x11D ---- */
+/* GF(256) 中的 Reed-Solomon 纠错，使用多项式 0x11D。 */
 function gfMul(x, y) {
     let z = 0;
     for (let i = 7; i >= 0; i--) {
@@ -66,7 +61,7 @@ function rsRemainder(data, divisor) {
     return out;
 }
 
-/** The data codewords with error correction added and the blocks interleaved. */
+/** 添入纠错码字并交织各数据块。 */
 function addEcc(data, ver, ecl) {
     const nb = BLOCKS[ecl][ver], ecLen = ECC[ecl][ver], raw = Math.floor(rawModules(ver) / 8);
     const shortCount = nb - raw % nb, shortLen = Math.floor(raw / nb);
@@ -75,7 +70,7 @@ function addEcc(data, ver, ecl) {
         const dat = data.slice(k, k + shortLen - ecLen + (i < shortCount ? 0 : 1));
         k += dat.length;
         const ecc = rsRemainder(dat, div);
-        if (i < shortCount) dat.push(0);                  // a placeholder, left out below
+        if (i < shortCount) dat.push(0);                  // 占位项，输出时删除。
         blocks.push(dat.concat(ecc));
     }
     const out = [];
@@ -85,7 +80,7 @@ function addEcc(data, ver, ecl) {
     return out;
 }
 
-/* ---- the module matrix ---- */
+/* 二维码模块矩阵。 */
 class Matrix {
     constructor(ver) {
         this.ver = ver; this.size = ver * 4 + 17;
@@ -106,7 +101,7 @@ class Matrix {
                 this.align(pos[i], pos[j]);
             }
         }
-        this.format('L', 0);                               // reserves the format areas; drawn again with the mask
+        this.format('L', 0);                               // 预留格式信息位置，应用掩码后重新绘制。
         this.version();
     }
     finder(cx, cy) {
@@ -138,7 +133,7 @@ class Matrix {
         for (let i = 9; i < 15; i++) this.set(14 - i, 8, bit(i));
         for (let i = 0; i < 8; i++) this.set(n - 1 - i, 8, bit(i));
         for (let i = 8; i < 15; i++) this.set(8, n - 15 + i, bit(i));
-        this.set(8, n - 8, true);                          // the dark module
+        this.set(8, n - 8, true);                          // 固定深色模块。
     }
     version() {
         if (this.ver < 7) return;
@@ -186,7 +181,7 @@ class Matrix {
             }
         }
     }
-    /** The standard's penalty score (lower = easier to read): runs, 2x2 blocks, finder look-alikes, dark balance. */
+    /** 标准罚分项包含连续同色、2 × 2 方块、类似定位图案的序列和深色占比。分数较低更容易读取。 */
     penalty() {
         const n = this.size, m = this.m;
         let score = 0, dark = 0;
@@ -197,7 +192,7 @@ class Matrix {
                 if (run >= 5) s += run - 2;
                 run = 1;
             }
-            // 1:1:3:1:1 with four light modules on a side
+            // 1:1:3:1:1 比例，且一侧有四个浅色模块。
             for (let i = 0; i + 10 < n + 4; i++) {
                 const p = (k) => (k < 0 || k >= n ? false : get(k));
                 const core = p(i) && !p(i + 1) && p(i + 2) && p(i + 3) && p(i + 4) && !p(i + 5) && p(i + 6);
@@ -221,7 +216,7 @@ class Matrix {
     }
 }
 
-/** The data bits: byte mode, the count, the bytes, the terminator and the padding, as codewords. */
+/** 将字节模式、长度、数据、终止符和填充转换成码字。 */
 function dataBits(bytes, ver, ecl) {
     const bits = [], put = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
     put(4, 4);
@@ -237,8 +232,7 @@ function dataBits(bytes, ver, ecl) {
 }
 
 /**
- * A QR code of bytes. opts.version: that version (an error if the bytes don't fit), else the smallest that fits;
- * opts.ecl: 'L' (default, 7 % may be lost) or 'M' (15 %).
+ * 编码字节数据。opts.version 指定版本，容量不足时抛错，缺省时自动选最小可用版本。opts.ecl 可选 L（默认，约 7% 可恢复）或 M（约 15%）。
  */
 function encode(bytes, opts) {
     const o = opts || {}, ecl = o.ecl === 'M' ? 'M' : 'L';
@@ -255,7 +249,7 @@ function encode(bytes, opts) {
         mx.applyMask(mask); mx.format(ecl, mask);
         const s = mx.penalty();
         if (s < bestScore) { best = mask; bestScore = s; }
-        mx.applyMask(mask);                                // undo (XOR)
+        mx.applyMask(mask);                                // 用异或撤销掩码。
     }
     mx.applyMask(best); mx.format(ecl, best);
     return { version: ver, ecl, size: mx.size, get: (x, y) => mx.get(x, y), mask: best };

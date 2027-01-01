@@ -1,22 +1,7 @@
 'use strict';
 /**
- * mgu.js - the MGU App Kit runtime. Sits on top of BMW's oap-sdk and gives an
- * app everything it needs in a few calls:
- *
- *   const mgu = require('./kit/mgu');
- *   mgu.run({
- *     async start(ctx) {
- *       ctx.ui.onClick('BTN_RESET', () => ...);
- *       ctx.loop('MAIN', 4, async () => ctx.ui.image('MAIN_GFX', canvas));
- *     },
- *   });
- *
- * ctx = { app, ui, settings, log, theme(), signals, spec, dataDir }
- *
- * The screens / component names come from the app's app.json (see
- * kit/tools/build.py, which generates the RHMI layout from it). Every screen
- * is a real RHMI state rendered by the head unit's own HMI; graphics are PNGs
- * the app draws (canvas.js) and hands to the HMI as resources.
+ * MGU App Kit 运行时，在 BMW oap-sdk 上为应用提供少量统一接口。mgu.run 的 start(ctx) 可注册按钮并通过 ctx.loop 向 MAIN_GFX 提交画布。
+ * ctx 提供 app、ui、settings、log、theme()、signals、spec、dataDir。屏幕及组件由 app.json 定义，由 kit/tools/build.py 生成 RHMI 布局。每页是车机 HMI 的真实 RHMI 状态，应用可将 Canvas 生成的 PNG 作为资源交给 HMI。
  */
 const fs = require('fs');
 const path = require('path');
@@ -30,30 +15,26 @@ const { qrLogSheet } = require('./qrlog');
 const sdkLog = logging.getSDKLogger();
 const SPEC = JSON.parse(fs.readFileSync(path.join(__dirname, 'app-spec.json'), 'utf8'));
 
-/* ---------------- paths ---------------- */
-// cwd of an OAP app is oap_<uid>/data; source is oap_<uid>/source
+/* 路径。 */
+// OAP 应用的工作目录在 oap_<uid>/data，源码在 oap_<uid>/source。
 const APP_ROOT = path.resolve(__dirname, '..', '..', '..');
 const DATA_DIR = fs.existsSync(path.join(APP_ROOT, 'data')) ? path.join(APP_ROOT, 'data') : process.cwd();
 const RHMI_RES = path.join(APP_ROOT, 'rhmiData', 'resources');
 
-/* ---------------- logging: SDK logger (DLT) + small rotating file ---------------- */
+/* 通过 SDK 的 DLT 和小型轮转文件记录日志。 */
 const LOG_FILE = path.join(DATA_DIR, SPEC.id + '.log');
 const RUN_TAG = Date.now().toString(36);
-// Drawn frames (the HMI screens' images without the GPU renderer, the home-screen widgets) are written to RAM, not to the
-// eMMC: /tmp is tmpfs (one mount for every process), and the HMI takes a frame from there as from the app's resource
-// folder, as long as it can read it (the folder and the files world-readable; mode 0770 gets RESOURCE_ERROR). Up to 4
-// rotating files an image, so this stays a few hundred KB. A head unit that refuses one: the resource folder again.
+// 软件渲染的画面及主页组件图像存入 /tmp 的共享 tmpfs，避免频繁写 eMMC。HMI 需要读取文件和目录，0770 会报 RESOURCE_ERROR。每张图使用最多 4 个轮转文件，占用数百 KB。车机拒绝 RAM 文件时回退到资源目录。
 const FRAME_DIR = path.join('/tmp', 'mgu-frames-' + SPEC.id + '-' + (process.getuid ? process.getuid() : 0));
-let frameRam = null;                    // null: not tried yet; true: frames in FRAME_DIR; false: in the resource folder
-// drop drawn frames left by earlier runs
+let frameRam = null;                    // null 为尚未尝试，true 为使用 FRAME_DIR，false 为资源目录。清理前次运行留下的画布文件。
 try { fs.readdirSync(RHMI_RES).filter((f) => /^dyn_/.test(f)).forEach((f) => { try { fs.unlinkSync(path.join(RHMI_RES, f)); } catch (e) {} }); } catch (e) {}
 try { fs.readdirSync(FRAME_DIR).forEach((f) => { try { fs.unlinkSync(path.join(FRAME_DIR, f)); } catch (e) {} }); } catch (e) {}
-/** Write a frame's PNG (file: its name in the resource folder); returns the path to hand to the HMI. */
+/** 写入 PNG，参数包含资源目录中的文件名，返回供 HMI 使用的路径。 */
 function writeFrame(file, png) {
     if (frameRam !== false) {
         try {
             if (frameRam === null) {
-                try { fs.mkdirSync(FRAME_DIR, 0o755); } catch (e) { if (e.code !== 'EEXIST') throw e; }    // (node 8: no recursive)
+                try { fs.mkdirSync(FRAME_DIR, 0o755); } catch (e) { if (e.code !== 'EEXIST') throw e; }    // Node 8 无递归选项。
                 fs.chmodSync(FRAME_DIR, 0o755);
             }
             const ram = path.join(FRAME_DIR, path.basename(file));
@@ -72,7 +53,7 @@ function writeFrame(file, png) {
     fs.renameSync(file + '.tmp', file);
     return file;
 }
-/** The HMI refused a frame: one from RAM sends the next ones to the resource folder. */
+/** HMI 拒绝 RAM 中的图像时，后续改用资源目录。 */
 function frameRefused(file, e) {
     if (frameRam && file.indexOf(FRAME_DIR + '/') === 0) {
         frameRam = false;
@@ -84,10 +65,9 @@ function fileLog(level, msg) {
         const st = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE) : null;
         if (st && st.size > 256 * 1024) fs.renameSync(LOG_FILE, LOG_FILE + '.1');
         fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + level + ' ' + msg + '\n');
-    } catch (e) { /* data dir not writable (host preview) */ }
+    } catch (e) { /* 主机预览的数据目录不可写。 */ }
 }
-// The SDK can swallow the first RHMI resource error and fail later with a misleading
-// null entry-point factory. Preserve the original warnings/errors in the app log.
+// SDK 可能吞掉第一次 RHMI 资源错误，之后表现为入口工厂为空。应用日志保留最初的错误和警告。
 ['warn', 'error'].forEach((level) => {
     const original = sdkLog[level];
     sdkLog[level] = (...args) => {
@@ -96,8 +76,7 @@ function fileLog(level, msg) {
         return original.apply(sdkLog, args);
     };
 });
-// ...and the SDK's info lines that say why it did not create the app's screens (a CONFIG_STATE start, a
-// resource error, or a newer SDK's "conditionalLoading rhmiLoadingEnabled skipping loading": issue #39)
+// 也保留 SDK 解释为什么没创建页面的日志，包括 CONFIG_STATE 启动、资源失败或新版 SDK 的 conditionalLoading rhmiLoadingEnabled skipping loading，见问题 #39。
 {
     const original = sdkLog.info;
     sdkLog.info = (...args) => {
@@ -115,15 +94,14 @@ const log = {};
     };
 });
 
-// crashes otherwise only reach DLT; keep the reason next to the app's log
+// 将崩溃原因保存在应用日志旁，便于不访问 DLT 时查看。
 process.on('uncaughtException', (e) => { fileLog('FATAL', 'uncaught: ' + (e && e.stack || e)); process.exit(1); });
 process.on('exit', (code) => fileLog(code ? 'FATAL' : 'INFO', 'exit code ' + code + ' rss=' + Math.round(process.memoryUsage().rss / 1048576) + 'MB'));
 
-/* ---------------- settings (persisted in data/settings.json) ---------------- */
+/* 写入 data/settings.json 的设置。 */
 class Settings {
     /**
-     * Write a file whole or not at all: a temp file renamed over it (a reader or a power cut never sees half).
-     * In the class: hu-stub.js and test_runtime.js run this class on its own, cut from this file.
+     * 先写临时文件再重命名，避免读取者看到半写文件。hu-stub.js 和 test_runtime.js 从本文件抽取真实设置类来测试。
      */
     static writeWhole(file, text) {
         const tmp = file + '.' + process.pid + '.tmp';
@@ -138,28 +116,27 @@ class Settings {
         this.listeners = [];
         for (const s of this.schema) this.values[s.key] = s.default;
         try { Object.assign(this.values, JSON.parse(fs.readFileSync(this.file, 'utf8'))); } catch (e) {}
-        // "aliases": { old value: new value } - a value saved before the setting's values were renamed
+        // aliases 将旧版设置选项映射为新值。
         for (const s of this.schema) {
             if (s.aliases && Object.prototype.hasOwnProperty.call(s.aliases, this.values[s.key])) this.values[s.key] = s.aliases[this.values[s.key]];
         }
-        // one-time move of saved settings to the new default theme (M Tricolour); later choices are kept
+        // 将既有设置一次性迁移至默认 M Tricolour 主题，之后尊重用户的选择。
         const th = this.item('theme');
         if (th && this.values._themeV !== 2) {
             const saved = fs.existsSync(this.file);
-            this.values._themeV = 2;            // (a fresh install has the default: the mark is saved with its first setting)
+            this.values._themeV = 2;            // 新装已经使用默认值，首次保存设置时记录迁移标志。
             if (saved) {
                 this.values.theme = th.default;
-                try { Settings.writeWhole(this.file, JSON.stringify(this.values, null, 1)); } catch (e) { /* read-only */ }
+                try { Settings.writeWhole(this.file, JSON.stringify(this.values, null, 1)); } catch (e) { /* 忽略只读目录错误。 */ }
             }
         }
-        // a setting with "reset": n in app.json goes back to its default once when n changes
-        // (a new default reaches cars that saved the old one); later choices are kept
+        // app.json 的 reset 值改变时将该设置恢复到新默认值一次，后续改动继续保存。
         let changed = false;
         for (const it of this.schema) {
             const mark = '_reset_' + it.key;
             if (it.reset && this.values[mark] !== it.reset) { this.values[it.key] = it.default; this.values[mark] = it.reset; changed = true; }
         }
-        if (changed && fs.existsSync(this.file)) try { Settings.writeWhole(this.file, JSON.stringify(this.values, null, 1)); } catch (e) { /* read-only */ }
+        if (changed && fs.existsSync(this.file)) try { Settings.writeWhole(this.file, JSON.stringify(this.values, null, 1)); } catch (e) { /* 忽略只读目录错误。 */ }
     }
     get(key) { return this.values[key]; }
     set(key, value) {
@@ -170,20 +147,15 @@ class Settings {
     onChange(fn) { this.listeners.push(fn); }
     item(key) { return this.schema.find((s) => s.key === key); }
     /**
-     * Whether a setting is offered: not "hidden", and its "when" holds - { key: value or [values] }, each other
-     * setting at one of them (e.g. "when": { "diagPage": true }, "when": { "torqueUnit": "kgm" }). Its value
-     * stays as it is while it is not offered.
+     * 根据 hidden 和 when 判断设置能否显示。when 的各项约束可填一个值或多个可选值，暂时隐藏时保留该设置原值。
      */
     shown(s) {
         if (!s || s.hidden) return false;
         return !s.when || Object.keys(s.when).every((k) => [].concat(s.when[k]).indexOf(this.values[k]) >= 0);
     }
     /**
-     * The text of a number setting's value. "labels": a value's own text (e.g. 0 = "Auto"). "unitBy" + "units":
-     * the value is kept in "unit" and shown in the unit another setting chose (kit/tools/build.py names them all
-     * in the HMI's drop-down), e.g.
-     *   "unit": "kW", "unitBy": "powerUnit", "units": { "hp": { "unit": "hp", "mul": 1.34102 } }
-     *   "unit": "°C", "unitBy": "tempUnit", "units": { "f": { "unit": "°F", "mul": 1.8, "add": 32 } }
+     * 数字设置的 labels 可为特定值提供文字，例如 0 显示自动。unitBy 和 units 按另一个设置换算显示单位，保存时仍使用 unit。
+     * 例如 kW 转 hp 乘 1.34102，摄氏度转华氏度乘 1.8 再加 32。构建脚本会在 HMI 下拉项列出各单位。
      */
     numberText(s, v) {
         if (s.labels && s.labels[String(v)] !== undefined) return s.labels[String(v)];
@@ -191,7 +163,7 @@ class Settings {
         if (u && typeof v === 'number') return Math.round(v * (u.mul || 1) + (u.add || 0)) + ' ' + u.unit;
         return String(v) + (s.unit ? ' ' + s.unit : '');
     }
-    /** Human text for the current value of a setting. */
+    /** 返回当前设置值的可读文字。 */
     display(key) {
         const s = this.item(key), v = this.values[key];
         if (!s) return String(v);
@@ -200,7 +172,7 @@ class Settings {
         if (s.type === 'bool') return v ? 'On' : 'Off';
         return String(v);
     }
-    /** Advance a choice/number setting to its next value (wraps). */
+    /** 选择项或数字设为下一个可选值，到末尾回绕。 */
     cycle(key) {
         const s = this.item(key);
         if (!s) return;
@@ -212,28 +184,28 @@ class Settings {
     }
 }
 
-/* iDrive 7 cells -> iDrive 8's on a button (LT_Button_MediaEntry_1Row; kit/tools/build.py CELLS8) */
+/* 将 iDrive 7 按钮单元格映射到 iDrive 8 的 LT_Button_MediaEntry_1Row，见 build.py CELLS8。 */
 const CELLS8 = { Text: 'PrimaryText', Text1stRow: 'PrimaryText', Text1stCol: 'PrimaryText', Text2ndRow: 'FrequencyText', Text2ndCol: 'FrequencyText' };
 
-/* ---------------- UI wrapper ---------------- */
+/* 界面封装。 */
 class Ui {
     constructor(app) {
         this.app = app;
         this.rhmi = app.rhmiApplication;
-        this._img = Object.create(null);      // per-component dynamic image state
-        this._visible = Object.create(null);  // stateName -> bool
+        this._img = Object.create(null);      // 按组件维护动态图像状态。
+        this._visible = Object.create(null);  // 页面名映射到是否可见。
         this._visHandlers = [];
-        this._focus = Object.create(null);    // stateName -> false while a popup covers it
+        this._focus = Object.create(null);    // 页面名映射到焦点状态，被原生弹窗覆盖时为 false。
         this._focusHandlers = [];
-        this.timing = { png: 0, push: 0 };    // ms spent encoding / handing images to the HMI
+        this.timing = { png: 0, push: 0 };    // 编码并传给 HMI 图像的耗时，单位毫秒。
         this._cnText = new HmiText();
-        // iDrive 8: the HMI installed the app's iDrive 8 description (kit/tools/build.py), known by its hidden
-        // label. Its buttons are list rows with other cells (PrimaryText, FrequencyText), it has no drop-downs.
+        // 构建时生成 iDrive 8 描述，由隐藏标签识别。iDrive 8 的按钮为含 PrimaryText 和 FrequencyText 等字段的列表行，无下拉框。
         this.id8 = !!(this.rhmi && this.rhmi.getByName && this.rhmi.getByName('KIT_HMI_ID8'));
         if (this.id8) log.info('ui: iDrive 8 screens');
     }
-    /** The cell of a write on this HMI: on iDrive 8 an iDrive 7 cell name the component's row does not have as
-     *  iDrive 8's (a button's Text is its PrimaryText; a label keeps Text). */
+    /**
+     * 将不适用于当前 iDrive 8 控件的 iDrive 7 单元格名映射为新名。按钮的 Text 改为 PrimaryText，标签保留 Text。
+     */
     _cell(c, cell) {
         if (!this.id8 || !CELLS8[cell]) return cell;
         const d = c && c._uiDescription, r = d && d.rows && d.rows[0];
@@ -252,16 +224,16 @@ class Ui {
 
     text(name, text, row, cell) {
         const c = this.comp(name);
-        if (c && !row && (!cell || cell === 'Text') && this.display) this.display.label(name, text);   // slim bar mirrors it
+        if (c && !row && (!cell || cell === 'Text') && this.display) this.display.label(name, text);   // 窄栏同步更新文字。
         return c ? this._try('text ' + name, this._cnText.set(c, name, row || 0, this._cell(c, cell || 'Text'), text)) : Promise.resolve();
     }
-    /** Set several cells of one row: ui.cells('LIST', 3, { Text1stCol: 'a', Text2ndCol: 'b' }) */
+    /** 通过 ui.cells 设置一行的多个字段，例如 LIST 第 3 行的 Text1stCol 和 Text2ndCol。 */
     cells(name, row, obj) {
         const c = this.comp(name);
         if (!c) return Promise.resolve();
         return Promise.all(Object.keys(obj).map((k) => this._try('cell ' + name + '.' + k, this._cnText.set(c, name, row, this._cell(c, k), obj[k]))));
     }
-    /** Selected row of a drop-down menu. */
+    /** 设置下拉菜单选中行。 */
     selected(name, row) {
         const c = this.comp(name);
         return c ? this._try('selected ' + name, c.setValue('SelectedItem', row, 'UInt')) : Promise.resolve();
@@ -273,11 +245,11 @@ class Ui {
         const c = this.comp(name);
         if (!c) return Promise.resolve();
         if (this.id8) return this._try('checked ' + name, this._cnText.set(c, name, row || 0, 'FrequencyText', on ? 'On' : 'Off'));
-        // setValue creates the row if needed (setRowSelected only checks and fails)
+        // setValue 会在必要时创建行，setRowSelected 只检查行是否存在。
         const p = c.setValue(row || 0, 'eParam_RowSelected', !!on, 'Bool');
         return this._try('checked ' + name, p);
     }
-    /** Click handler; fn({ row, value }) */
+    /** 点击时调用 fn({ row, value })。 */
     onClick(name, fn) {
         const c = this.comp(name);
         if (c) c.on('action', (ev) => { log.info('click ' + name); Promise.resolve().then(() => fn(ev || {})).catch((e) => log.error('click ' + name, e)); });
@@ -285,7 +257,7 @@ class Ui {
     open(stateName) { return this._try('open ' + stateName, this.rhmi.openState(stateName)); }
     close(stateName) { return this._try('close ' + stateName, this.rhmi.closeState(stateName)); }
     isVisible(stateName) { return !!this._visible[stateName]; }
-    /** false while an HMI popup covers the (visible) screen */
+    /** 当前可见页被 HMI 弹窗覆盖时返回 false。 */
     hasFocus(stateName) { return this._focus[stateName] !== false; }
     onFocus(fn) { this._focusHandlers.push(fn); }
     _setFocus(stateName, on) {
@@ -294,30 +266,21 @@ class Ui {
         log.info('state ' + stateName + (on ? ' has focus again' : ' covered by an HMI popup'));
         this._focusHandlers.forEach((fn) => { try { fn(stateName, on); } catch (e) { log.error(e); } });
     }
-    /** forget what the HMI shows (the next image is pushed for sure) */
+    /** 忘记 HMI 的当前画面，强制提交下一帧。 */
     _invalidate() { Object.keys(this._img).forEach((k) => { this._img[k].lastPx = null; }); }
     onVisible(fn) { this._visHandlers.push(fn); }
     _setVisible(stateName, on) {
         if (this._visible[stateName] === on) return;
         this._visible[stateName] = on;
         if (on) this._focus[stateName] = true;
-        if (on) Object.keys(this._img).forEach((k) => { this._img[k].lastPx = null; });      // push the next frame for sure
+        if (on) Object.keys(this._img).forEach((k) => { this._img[k].lastPx = null; });      // 强制提交下一帧。
         log.debug('state ' + stateName + (on ? ' visible' : ' hidden'));
         this._visHandlers.forEach((fn) => { try { fn(stateName, on); } catch (e) { log.error(e); } });
     }
 
     /**
-     * Show a drawn image (canvas.js Canvas or PNG Buffer) in a graphic cell.
-     * The PNG goes to rhmiData/resources (readable by the HMI through the
-     * install ACLs), gets a resource handle from the app's ResourceBundle, and
-     * an older handle is released.
-     *
-     * The HMI loads a new image after setValue has already returned. Releasing the previous
-     * image right then made the screen blink black (~0.5 s) whenever loading was slow - mostly
-     * the first minutes after the head unit starts. So the previous image stays until the next
-     * frame is set (handles released two frames late), four files rotate so none is rewritten
-     * while it may still be on screen or loading, and each file is written under a temporary
-     * name and renamed into place, so the HMI never reads half a file.
+     * 在图像单元格中显示 Canvas 或 PNG Buffer。通过安装时授予访问权限的 rhmiData/resources 向 HMI 提供 PNG，使用应用 ResourceBundle 的句柄。
+     * setValue 返回后 HMI 仍会异步加载图像。若马上释放上一帧，启动初期加载慢时曾黑屏约 0.5 秒。保留上一帧直到再下一帧，使用 4 个轮转文件，并通过临时文件重命名保证 HMI 只读到完整文件。
      */
     image(name, img, cell) {
         if (this.display) return this.display.present(name, img, (n, cv) => this._image(n, cv, cell));
@@ -325,19 +288,16 @@ class Ui {
     }
     _image(name, img, cell) {
         const st = this._img[name] || (this._img[name] = { n: 0, live: [], busy: null, next: null });
-        // coalesce: if a push is in flight, remember only the newest frame
+        // 有一帧正在传输时，仅保留最新待传帧。
         if (st.busy) { st.next = img; return st.busy; }
         const run = async (frame) => {
             const c = this.comp(name);
             if (!c) return;
-            // a frame identical to the one on screen (parked car, steady values) is not encoded and
-            // pushed again - that is most of a frame's cost. Re-sent every 5 s anyway, and after the
-            // screen is opened again (_setVisible), in case the HMI dropped it.
+            // 画面未变时跳过耗时的编码和推送，例如停车时。每 5 秒或页面重开时强制重传一次以防 HMI 丢失图像。
             const px = Buffer.isBuffer(frame) ? null : Buffer.from(frame.d.buffer, frame.d.byteOffset, frame.d.length);
             if (px && st.shown && st.lastPx && Date.now() - st.lastPush < 5000 && px.equals(st.lastPx)) return;
             const rb = this.rhmi.getResourceBundle();
-            // per-run file names: the HMI keeps state per resource path, so
-            // names reused from an earlier run of the app get rejected
+            // 每次运行重新命名文件。HMI 按路径记忆状态，沿用前次名称可能拒绝读取。
             let file = path.join(RHMI_RES, 'dyn_' + RUN_TAG + '_' + name.toLowerCase() + '_' + (st.n++ % 4) + '.png');
             const t0 = Date.now(), first = !st.shown;
             const png = Buffer.isBuffer(frame) ? frame : frame.png();
@@ -348,11 +308,10 @@ class Ui {
             const handle = rb.getResourceHandle(file);
             if (first) log.info('image ' + name + ': handle ' + JSON.stringify(handle));
             await c.setValue(0, cell || 'Graphic', handle, 'Asset');
-            this.timing.png += t1 - t0; this.timing.push += Date.now() - t1;       // for the loop's log line
-            if (px) { st.lastPx = Buffer.from(px); st.lastPush = Date.now(); }       // a copy: the canvas may be drawn on again
+            this.timing.png += t1 - t0; this.timing.push += Date.now() - t1;       // 用于循环性能日志。
+            if (px) { st.lastPx = Buffer.from(px); st.lastPush = Date.now(); }       // 复制数据，因为调用者可能马上重用 Canvas。
             if (first) { st.shown = true; log.info('image ' + name + ': shown after ' + (Date.now() - t0) + ' ms'); }
-            // keep the image on screen and the one before it (the HMI may still show it while it
-            // loads this one); release anything older
+            // 保留正在显示以及上一张图，HMI 可能仍在切换，释放更旧的图。
             st.live = st.live.filter((f) => f !== file).concat([file]);
             while (st.live.length > 2) {
                 const old = st.live.shift();
@@ -368,16 +327,11 @@ class Ui {
 }
 
 
-/* ---------------- home-screen widget (app.json "startWidget") ----------------
- * How BMW's widgets work on this firmware (taken from MainApp and the Drive Recorder app):
- * the app ships rhmiDataStartWidget/ (kit/tools/build.py); MainApp finds it, offers the widget
- * in the home screen's widget list and, when one is placed, starts the app (if needed) and hands
- * it the widget's RHMI application (OnlineApp "startWidgetInitialized"). Each widget placed on the
- * home screen is a "spawn" of the one startWidget component: the app writes the layout's cells
- * per spawn (setValue(spawnId, cell, value, type)). widgetSize 1 = small, anything else = big.
- * The HMI's events (placed, removed, resized, shown, tapped) come through MainApp:
- * CREATE_START_WIDGET_RHMI_APP (with the events so far) and SEND_EVENTS later. The SDK the kit is
- * built with only knows the first, so patchStartWidgetEvents() adds the rest.
+/*
+ * app.json 的 startWidget 定义主页组件。
+ * 依据 MainApp 和行车记录仪应用，build.py 随包生成 rhmiDataStartWidget/。MainApp 在主页加入组件选项，放置时必要情况下启动应用，并用 OnlineApp 的 startWidgetInitialized 传给应用。
+ * 同一组件可以有多个 spawn，分别用 spawnId 调用 setValue。widgetSize=1 为小组件，其他值为大组件。
+ * MainApp 通过 CREATE_START_WIDGET_RHMI_APP 和随后 SEND_EVENTS 转发放置、关闭、尺寸、可见性和点击事件。较旧 SDK 仅支持前者，patchStartWidgetEvents() 补上后者。
  */
 function patchStartWidgetEvents(app) {
     const orig = app._createStartWidgetRhmiApplication;
@@ -398,9 +352,9 @@ function patchStartWidgetEvents(app) {
     };
     app._createStartWidgetRhmiApplication = function (raw) {
         let cfg = null;
-        try { cfg = JSON.parse(raw && raw.configData); } catch (e) { /* the SDK reports it */ }
+        try { cfg = JSON.parse(raw && raw.configData); } catch (e) { /* 由 SDK 报告。 */ }
         if (cfg && cfg.command === 'SEND_EVENTS') {
-            // raw RHMI events, as the HMI sent them to MainApp: the component parses them itself
+            // 将 HMI 送给 MainApp 的原始 RHMI 事件直接交给组件解析。
             const sw = this.startWidgetRhmiApplication;
             Object.keys(cfg.rhmiEvents || {}).forEach((id) => {
                 const c = sw && sw.getById(Number(id));
@@ -419,14 +373,14 @@ class Widget {
     constructor(spec) {
         this.spec = spec || {};
         this.comp = null;
-        this.vis = Object.create(null);      // spawnId -> visible (unknown = true)
+        this.vis = Object.create(null);      // spawnId 映射至可见状态，未知时按可见处理。
         this._img = Object.create(null);
         this._change = [];
         this._tap = [];
         this.timing = { png: 0, push: 0 };
     }
     get ready() { return !!this.comp; }
-    /** Placed widgets: [{ spawnId, big, visible }]. */
+    /** 返回已放置组件以及各自的 spawnId、big、visible。 */
     instances() {
         if (!this.comp) return [];
         return Object.keys(this.comp.spawnedInstances || {}).map((k) => {
@@ -434,7 +388,7 @@ class Widget {
             return { spawnId: Number(k), big: i.widgetSize !== 1, size: i.widgetSize, visible: this.vis[k] !== false };
         });
     }
-    /** A widget is on the home screen and showing. */
+    /** 判断主页是否有组件正在显示。 */
     active() { return this.instances().some((i) => i.visible); }
     onChange(fn) { this._change.push(fn); }
     onTap(fn) { this._tap.push(fn); }
@@ -453,17 +407,17 @@ class Widget {
         this._changed('ready');
     }
     _forget(spawnId) { const st = this._img[spawnId]; if (st) st.lastPx = null; }
-    /** a removed widget: its handles and drawn frames go (RAM or resource folder) */
+    /** 移除组件后释放句柄以及 RAM 或资源目录中的图像。 */
     _drop(spawnId) {
         const st = this._img[spawnId];
         delete this._img[spawnId];
         if (st && st.live.length && this.comp) this.comp.getResourceBundle().destroyResourceHandles(st.live).catch(() => {});
         for (let k = 0; k < 4; k++) {
             const f = 'dyn_' + RUN_TAG + '_w' + spawnId + '_' + k + '.png';
-            [FRAME_DIR, RHMI_RES].forEach((d) => { try { fs.unlinkSync(path.join(d, f)); } catch (e) { /* not there */ } });
+            [FRAME_DIR, RHMI_RES].forEach((d) => { try { fs.unlinkSync(path.join(d, f)); } catch (e) { /* 资源已经不存在。 */ } });
         }
     }
-    /** The layout's fixed cells (app.json startWidget.cells), written once per placed widget. */
+    /** app.json 的 startWidget.cells 定义固定单元格，每个放置实例填写一次。 */
     _static(spawnId) {
         const cells = this.spec.cells || {};
         Object.keys(cells).forEach((k) => {
@@ -477,7 +431,7 @@ class Widget {
         return Promise.resolve(this.comp.setValue(Number(spawnId), cell, value, type || 'Text'))
             .catch((e) => log.warn('widget ' + cell + ': ' + e));
     }
-    /** Show a drawn image (canvas.js Canvas) in a placed widget (cell: app.json startWidget.image). */
+    /** 将 Canvas 生成的图送到放置的组件，单元格见 startWidget.image。 */
     image(spawnId, img) {
         const st = this._img[spawnId] || (this._img[spawnId] = { n: 0, live: [], busy: null, next: null });
         if (st.busy) { st.next = img; return st.busy; }
@@ -505,19 +459,18 @@ class Widget {
         return st.busy;
     }
     /**
-     * Run draw(instance) -> Canvas for every widget on screen, about `fps` times a second
-     * (only while one is showing). The images are pushed as they finish; a slow push skips frames.
+     * 至少有一个可见组件时，以约 fps 次每秒对各组件调用 draw(instance)。绘制完成后逐个提交，传输阻塞时可跳帧。
      */
     loop(fps, draw) {
         let frames = 0;
         const tick = async () => {
-            // every placed widget, shown or not: a visibility event the app missed must not leave one blank
+            // 为每个已放置组件绘制，避免遗漏可见性事件时画面长期空白。
             const list = this.instances();
             if (list.length) {
                 for (const i of list) {
                     try { const cv = await draw(i); if (cv) this.image(i.spawnId, cv); } catch (e) { log.error('widget draw', e); }
                 }
-                if (++frames % 3 === 0 && typeof global.gc === 'function') { try { global.gc(); } catch (e) { /* ignore */ } }
+                if (++frames % 3 === 0 && typeof global.gc === 'function') { try { global.gc(); } catch (e) { /* 忽略异常。 */ } }
                 if (frames % 200 === 0) {
                     log.info('widget loop: png ' + Math.round(this.timing.png / 200) + ' ms, hmi ' + Math.round(this.timing.push / 200) + ' ms per frame');
                     this.timing.png = 0; this.timing.push = 0;
@@ -529,46 +482,44 @@ class Widget {
     }
 }
 
-/* ---------------- generic settings screen ---------------- */
-// the app's own rows at the bottom of the settings where the kit draws them (ctx.settingsRow)
+/* 通用设置页面。 */
+// 由 ctx.settingsRow 注册的自定义项出现在 Kit 设置页底部。
 const settingsRows = [];
 function wireSettings(ctx) {
     const { ui, settings } = ctx;
-    // hidden settings (kept by the app itself, never on a screen) have no component to look up
+    // 隐藏设置没有对应页面控件。
     const schema = settings.schema.filter((s) => !s.hidden);
-    // the settings screen, or an app's own menu screen that shows them ("settings": true)
+    // 普通设置页，也可使用应用配置 settings=true 的菜单页。
     if (!schema.length || !schema.some((s) => ui.comp('SET_' + s.key.toUpperCase()))) return;
-    // choice / number settings are drop-downs (kit/tools/build.py): their rows are the values in this order
-    // (iDrive 8 has no drop-downs: there every setting is a row, label | value, a press steps to the next value)
+    // iDrive 7 下拉选项与构建脚本生成的顺序相同。iDrive 8 每个设置占一行，显示标签和值，按下前进到下一选项。
     const values = (s) => (ui.id8 ? null : s.type === 'choice' ? (s.options || []).map((o) => o[0]) : s.type === 'number' ? s.steps || [] : null);
     const refresh = () => Promise.all(schema.map((s) => {
         const comp = 'SET_' + s.key.toUpperCase();
         if (!ui.comp(comp)) return null;
-        // one another setting offers it ("when"): shown or not as that one is
+        // 按 when 依赖的其他设置决定是否显示。
         if (s.when) ui.visible(comp, settings.shown(s));
         if (s.type === 'bool' && !ui.id8) return Promise.all([ui.text(comp, s.label), ui.checked(comp, !!settings.get(s.key))]);
         if (values(s)) return ui.selected(comp, Math.max(0, values(s).indexOf(settings.get(s.key))));
-        // other types: two-row buttons in the wide settings state, label above, value below
+        // 其他类型的宽屏设置按钮分两行显示标签及当前值。
         return ui.cells(comp, 0, { Text1stRow: s.label, Text2ndRow: settings.display(s.key) });
     }));
     schema.forEach((s) => {
         const comp = 'SET_' + s.key.toUpperCase();
         if (values(s)) {
-            // the chosen row of the drop-down (the HMI shows the selection itself)
+            // 选中下拉行后由 HMI 显示当前值。
             ui.onClick(comp, (ev) => {
                 const v = values(s)[ev && ev.row];
                 if (v !== undefined && v !== settings.get(s.key)) settings.set(s.key, v);
             });
         } else ui.onClick(comp, () => { settings.cycle(s.key); return refresh(); });
     });
-    // Settings: drawn over the page by the renderer (sheet.js) where the kit runs the screen,
-    // else the HMI's settings screen. The HMI's screen shows the values chosen in either.
+    // Kit 控屏时用 sheet.js 覆盖页面，否则使用 HMI 原生设置。两种视图共用设置值。
     settings.onChange(() => { if (!ctx.display.sheet) refresh(); });
     if (ui.comp('BTN_SETTINGS')) {
         ui.onClick('BTN_SETTINGS', () => {
             const d = ctx.display;
             if (d.sheet && d.sheet.settings) { d.closeSheet(); return null; }
-            // every app's last row: its log as QR codes (qrlog.js), for an issue sent without SSH
+            // 末行用于二维码日志，便于无法使用 SSH 的用户反馈问题。
             const qrRow = { label: 'QR log', value: 'The app\'s log as codes to photograph', open: () => qrLogSheet({ file: LOG_FILE, app: SPEC.id, version: SPEC.version }) };
             const sh = listSheet(settings, null, { version: SPEC.version, extra: () => settingsRows.concat([qrRow]) });
             sh.settings = true;
@@ -580,17 +531,15 @@ function wireSettings(ctx) {
     return refresh();
 }
 
-// widget text cells: ASCII only, as before the Chinese text support. A widget has its own string
-// bundle, without the app's SID_CN_DYNAMIC slots, so non-ASCII text can't go through StringIds there.
+// 主页组件文字保持 ASCII。它使用独立 StringBundle，缺少应用的 SID_CN_DYNAMIC 槽，不能通过这些 StringId 传 Unicode。
 function widgetText(s) {
     return String(s).replace(/°/g, '').replace(/[^\x20-\x7e]/g, '');
 }
 
-/* ---------------- run ---------------- */
+/* 应用运行入口。 */
 async function run(impl) {
     try { return await runInner(impl); } catch (e) {
-        // log only: no process.exit here. On the car an unexpected exit makes CorruptAppsHandler
-        // wipe the app's data, and a second one uninstalls a custom app.
+        // 记录异常后继续运行。车机 CorruptAppsHandler 在应用意外退出时清除数据，再发生一次可能卸载自定义应用。
         fileLog('FATAL', 'start failed: ' + (e && e.stack || e));
         throw e;
     }
@@ -598,19 +547,17 @@ async function run(impl) {
 async function runInner(impl) {
     const app = new OnlineApp();
     log.info('starting ' + SPEC.id + ' ' + SPEC.version);
-    // interfaces this unit lacks, which the installer left out (app.json "_optional")
+    // 车机缺失的可选接口由安装器根据 app.json 的 _optional 跳过。
     try {
         const missing = JSON.parse(fs.readFileSync(path.join(__dirname, 'missing-interfaces.json'), 'utf8'));
         Object.keys(missing).forEach((i) => log.warn('this unit has no ' + i + ' - running without it: ' + missing[i]));
-    } catch (e) { /* none missing */ }
-    // lifecycle as BMW's M Laptimer does it: report ACTIVE as soon as the app
-    // status channel is up (otherwise MainApp stops the app right after start),
-    // report HMI visibility, and exit when MainApp asks us to shut down
+    } catch (e) { /* 没有缺失接口。 */ }
+    // 参考 BMW M Laptimer 的生命周期。状态通道开启即报告 ACTIVE，否则 MainApp 会停止刚启动的应用。后续上报 HMI 可见性，在 MainApp 要求关闭时退出。
     const active = () => Promise.resolve().then(() => app.registerActive())
         .then(() => log.info('registered active')).catch((e) => log.warn('registerActive: ' + e));
     app.on('appStatusProxyReady', active);
     app.on('shutdown', () => { log.info('shutdown requested by MainApp'); setTimeout(() => process.exit(0), 200); });
-    // home-screen widget: MainApp hands it over (now or whenever one is placed)
+    // MainApp 在当前或之后放置主页组件时将它交给应用。
     const widget = new Widget(SPEC.startWidget);
     if (SPEC.startWidget) {
         patchStartWidgetEvents(app);
@@ -619,9 +566,7 @@ async function runInner(impl) {
     await app.start();
     active();
     const settings = new Settings(SPEC.settings);
-    // impl.background(bg): what the app does with or without its screens (app.json "autostart": true, an app the
-    // platform starts by itself); bg = { app, log, settings, signals, spec, dataDir }. What it returns is
-    // ctx.background for impl.start.
+    // app.json 的 autostart=true 时，平台可直接执行 impl.background(bg)。bg 提供 app、log、settings、signals、spec、dataDir，其返回值作为 impl.start 的 ctx.background。
     let background = null;
     if (impl && impl.background) {
         try {
@@ -630,8 +575,7 @@ async function runInner(impl) {
         if (!app.rhmiApplication) { log.info('no screens for this start: running in the background'); return; }
     }
     if (!app.rhmiApplication) {
-        // The SDK did not create the app's screens: nothing can be shown. Stay up (idle) rather than throw: a
-        // crash makes CorruptAppsHandler wipe the app's data, and a second one uninstalls it (issue #39).
+        // SDK 没有创建页面时保持进程空闲。车机可能在一次崩溃后删除数据，再崩溃时卸载，见问题 #39。
         log.error('the SDK created no RHMI application, so the app has no screens and does not start. ' +
             'Causes: the SDK config has rhmiLoadingEnabled off (an SDK extracted from a newer donor app; build.py ' +
             'turns it on - rebuild the app), a CONFIG_STATE start, or the HMI could not load the app\'s resources ' +
@@ -646,57 +590,44 @@ async function runInner(impl) {
         signals: require('./signals'),
         theme: () => themes.theme(settings.get('theme')),
         /**
-         * controller.grab(true): the iDrive controller's knob, press and tilt go to this app only
-         * (the HMI stops moving its focus or opening its menus); BACK, MENU and the touchscreen
-         * still work. Read the controller with signals (FrontCCU). Only while shown; release with
-         * grab(false). Needs the GPU renderer and mgu-inputgate.so in the HMI (deploy-car.sh).
+         * controller.grab(true) 在页面可见时接管旋钮旋转、按下和倾斜。BACK、MENU 和触摸仍有效。
+         * 通过 FrontCCU 信号读取控制器事件，需要 GPU 和 HMI 中的 mgu-inputgate.so。用 grab(false) 释放。
          */
-        // onInput(fn): while grabbed, fn gets each controller event the HMI didn't (same fields
-        // as FrontCCU.statusRotaryEncoderState, enums as numbers)
+        // 抢占时 onInput(fn) 接收 HMI 未处理的控制器事件，字段同 FrontCCU.statusRotaryEncoderState，枚举以数值传递。
         controller: { grab(on) { display.grab(on); }, onInput(fn) { display.onCcu = fn; } },
         /**
-         * onTab(fn): fn(i) when page tab i is tapped on the touchscreen (renderer with touch
-         * routing), or pressed with the controller after turning onto it. Where the kit runs the
-         * screen, fn(i, true) when that tap or press closed a sheet (Settings) over the page.
+         * 使用触摸或旋钮激活选项卡 i 时调用 onTab 的 fn(i)。Kit 控屏下若同时关闭覆盖面板，则调用 fn(i,true)。
          */
         onTab(fn) { display.onTab = fn; },
-        /** onTap(fn): fn(x, y) for a tap on the page (app drawing px), where the kit runs the screen. */
+        /** Kit 控屏时，onTap(fn) 以应用绘图坐标调用 fn(x,y)。 */
         onTap(fn) { display.onTap = fn; },
         /**
-         * onTouch(fn): fn(phase, x, y) (1 down, 2 move, 3 up; app drawing px) where the kit runs the screen; true on the
-         * down takes the whole gesture (its moves and its up come to fn, no tap or scroll follows), else the kit has it.
+         * Kit 控屏时，onTouch(fn) 传入阶段和绘图坐标。1 按下、2 移动、3 抬起。按下返回 true 时应用接管整次手势，不再触发 Kit 点击或滚动。
          */
         onTouch(fn) { display.onTouch = fn; },
         /**
-         * settingsRow({ label, value, open }): a row of the app's own at the very bottom of Settings, where the kit
-         * draws them (the GPU renderer); value: text or () => text; open(): a sheet (sheet.js) shown in the settings'
-         * place, its Back ('close') back to them. The HMI's own settings screen has no such row.
+         * settingsRow 添加 GPU 设置页底部的自定义项。value 为文字或求值函数，open() 打开 sheet.js 面板，面板返回 close 时回到设置。原生设置页不显示这些项。
          */
         settingsRow(row) { if (row && row.label) settingsRows.push(row); },
-        /** Show a sheet (sheet.js) over the page; false where it can't be (software path, other renderers). */
+        /** 在当前页之上显示 sheet.js 面板。软件等不支持的渲染路径返回 false。 */
         sheet(sh) { return display.openSheet(sh); },
-        /** peekVolume(ms): the HMI's volume bar shows through the page for that long; false where it can't. */
+        /** peekVolume(ms) 让系统音量条透过页面显示指定毫秒数，不支持时返回 false。 */
         peekVolume(ms) { return display.peekVolume(ms); },
-        /** hideButton(id): leave bar button id out where the kit runs the screen (its job is on the page there). */
+        /** Kit 控屏时 hideButton(id) 隐藏已由页面控件代替的按钮。 */
         hideButton(id) { display.hideButton(id); },
         /**
-         * onScroll(fn): fn(dy) scrolls a page drawn with cv.scroll = true by dy px (+ = further down), from a
-         * finger dragged on it or the controller turned while on it; returns false when already at that end.
-         * cv.scroll = { y, bar: { x, y, w, h } } for a list on the page (from y down) with its scroll bar: the
-         * controller goes through the page's targets over y (its buttons) before the list, and shows it is on
-         * the list with the bar in the colour of the selection (no frame round the page).
+         * cv.scroll=true 时，手指拖动或旋钮滚动调用 onScroll 的 fn(dy)，正值向下滚，尽头返回 false。
+         * 若 cv.scroll 提供 y 和 bar 的矩形，焦点先走过 y 上方按钮，再以滚动条高亮标识列表。
          */
         onScroll(fn) { display.onScroll = fn; },
         /**
-         * onLayout(fn): fn() when where the frame goes changed (the renderer came or went, touch routing, the
-         * layout setting): an app that draws only when its data changes draws again then.
+         * GPU 渲染器、触摸路由或布局变化时调用 onLayout 的 fn()，便于只在数据变化时刷新的应用重绘。
          */
         onLayout(fn) { display.onLayout(fn); },
-        /** The surface to draw one frame on (record.js Recorder, reused): pass it to ui.image. */
+        /** 提供画一帧的可复用 Recorder，绘制后传给 ui.image。 */
         canvas(w, h) { return display.canvas(w, h); },
         /**
-         * Run fn while screen `stateName` is visible: once per screen refresh (up to 60 fps)
-         * when the GPU renderer shows it, else about `fps` times a second.
+         * stateName 可见时执行 fn。GPU 路径按刷新率调用，最高 60 帧每秒，软件路径以约 fps 运行。
          */
         loop(stateName, fps, fn) {
             let timer = null, on = false, running = false, frames = 0, spent = 0;
@@ -710,9 +641,8 @@ async function runInner(impl) {
                 running = false;
                 const dt = Date.now() - t0;
                 frames++; spent += dt;
-                // software frames allocate image and PNG buffers; Node 8 frees them lazily, which lets
-                // memory float up to the platform's limit (the app is then killed). Collect regularly.
-                if (!gpuOn() && frames % 3 === 0 && typeof global.gc === 'function') { try { global.gc(); } catch (e) { /* ignore */ } }
+                // 软件帧会分配图像和 PNG 缓冲，Node 8 回收较慢，可能撞到平台内存限制而退出，需要定期回收。
+                if (!gpuOn() && frames % 3 === 0 && typeof global.gc === 'function') { try { global.gc(); } catch (e) { /* 忽略异常。 */ } }
                 if (frames % (gpuOn() ? 600 : 100) === 0) {
                     const n = gpuOn() ? 600 : 100, tm = ui.timing, png = Math.round(tm.png / n), push = Math.round(tm.push / n), all = (spent / n).toFixed(1);
                     log.info('loop ' + stateName + ': ' + all + ' ms per frame in JS' + (gpuOn() ? ' (GPU renderer)' : ' (draw ' + Math.max(0, all - png - push) + ', png ' + png + ', hmi ' + push + '; asked for ' + fps + ' fps)'));
@@ -723,14 +653,12 @@ async function runInner(impl) {
             const schedule = (dt) => {
                 if (!on || timer !== null || running) return;
                 if (gpuOn()) {
-                    // the renderer sends a tick when it can take the next frame; if this frame was
-                    // not sent (unchanged), look again shortly
-                    // (a tick normally follows a sent frame; 250 ms is the safety net if none comes)
+                    // 渲染器能接下一帧时发送 tick。内容没变时不发帧，稍后再试。有帧发出后最多等待 250 毫秒作为保底。
                     timer = setTimeout(tick, display.gpu.waiting ? 250 : 16);
                 } else timer = setTimeout(tick, Math.max(15, 1000 / fps - (dt || 0)));
             };
             display.onTick(() => {
-                // a tick from the renderer, or the renderer went away (then back to the timer)
+                // 等渲染器 tick。渲染器退出时退回定时器。
                 if (!on || running) return;
                 if (timer !== null) { clearTimeout(timer); timer = null; }
                 if (gpuOn()) tick(); else schedule(0);
@@ -749,17 +677,14 @@ async function runInner(impl) {
         },
     };
 
-    // a separate SETTINGS state exists only when no menu screen shows the settings itself
-    // ("settings": true, as in Doom: kit/tools/build.py builds no SETTINGS state then)
+    // 仅当菜单未通过 settings=true 集成设置时才有独立 SETTINGS 状态，例如 Doom 的菜单自带设置。
     const settingsScreen = !!(SPEC.settings && SPEC.settings.length) && !(SPEC.screens || []).some((s) => s.settings === true);
-    // visibility of our states (pauses rendering when the user leaves); the HMI's settings screen too (the
-    // drawn screen gives way to it: display.js)
+    // 跟踪应用各状态和 HMI 设置页的可见性。离开后暂停渲染，打开原生设置时让出当前页面。
     const tracked = (SPEC.screens || []).concat(settingsScreen ? [{ name: 'SETTINGS' }] : []);
     tracked.forEach((s) => {
         const st = ui.comp(s.name);
         if (st && st.on) st.on('visible', (ev) => ui._setVisible(s.name, !!(ev && ev.visible)));
-        // a popup over the screen (options, warnings, calls) takes its focus: the display hides
-        // the GPU overlay meanwhile, so the popup is never covered
+        // HMI 的选项、告警或电话弹窗抢焦点后隐藏 GPU 覆盖层，让弹窗完整显示。
         if (st && st.on) st.on('focus', (ev) => ui._setFocus(s.name, !(ev && ev.focus === false)));
     });
     ui.rhmi.on('applicationStackChanged', (stack) => {
@@ -770,14 +695,12 @@ async function runInner(impl) {
         tracked.forEach((s) => {
             const st = ui.comp(s.name);
             if (st) ui._setVisible(s.name, open.indexOf(st.getId ? st.getId() : -1) >= 0);
-            // back in front (reopened after Home or another app): the HMI does not always say the
-            // screen has its focus again, and without it the drawn screen stayed hidden
+            // 从主页或其他应用回来时，HMI 有时不报告焦点恢复，应用需要恢复画面。
             if (st && shown && ui.isVisible(s.name)) ui._setFocus(s.name, true);
         });
     });
 
-    // entry points (tiles): map them to the main screen once, up front, like
-    // BMW's own apps do; a tap then only opens the mapped state
+    // 应用图块先绑定主页面，和 BMW 自带应用一样，点击时仅打开已映射状态。
     const mainName = (SPEC.screens && SPEC.screens[0] && SPEC.screens[0].name) || 'MAIN';
     let entryUuids = [];
     try {
@@ -790,10 +713,9 @@ async function runInner(impl) {
         .then(() => { mapped[uuid] = true; log.info('mapped entry ' + uuid + ' -> ' + mainName); })
         .catch((e) => log.error('map entry state', e))));
     let opening = null;
-    // tries: right after a tap started the app the HMI can still refuse the state (INVALID_UUID /
-    // INVALID_COMPONENTID) - then it is asked again, 0.8 s apart, instead of needing a second tap
+    // 点击刚启动应用时 HMI 可能返回 INVALID_UUID 或 INVALID_COMPONENTID。每隔 0.8 秒重试，使用户无需第二次点击。
     const openEntry = (uuid, tries) => {
-        if (opening) return opening;   // MainApp can send the same tap twice
+        if (opening) return opening;   // MainApp 可能重复发送相同的点击。
         let again = false;
         const map = mapped[uuid] ? Promise.resolve() : ui.rhmi.mapEntryState(uuid, mainState).then(() => { mapped[uuid] = true; });
         opening = map
@@ -810,15 +732,14 @@ async function runInner(impl) {
             });
         return opening;
     };
-    // a tap on the home-screen widget opens the app
+    // 点击主页组件时打开应用。
     widget.onTap(() => { if (entryUuids[0]) openEntry(entryUuids[0]); });
     app.on('entryPointExecute', (uuid, reason, name) => {
         log.info('entry point ' + name + ' (' + reason + ')');
         openEntry(uuid);
     });
 
-    // never let a UI call that the HMI does not answer block the app start:
-    // MainApp shows "loading app" until initialized() is called
+    // 给 HMI 的界面调用无响应时不能阻塞启动，MainApp 会一直显示加载状态直到 initialized() 被调用。
     const step = (what, p, ms) => {
         let timer;
         return Promise.race([
@@ -826,11 +747,7 @@ async function runInner(impl) {
             new Promise((res) => { timer = setTimeout(() => { log.warn(what + ' still pending after ' + ms + ' ms, continuing'); res(); }, ms); }),
         ]).catch((e) => log.error(what, e)).then(() => clearTimeout(timer));
     };
-    // push every screen's rows to the HMI once (BMW apps do this via
-    // updateResources before opening a state); until then the HMI has no rows
-    // and lists render empty
-    // (menu screens only: doing it on a canvas screen before its first image
-    // makes every later createResourceHandles fail with INVALID_VALUE)
+    // 菜单首次打开前向 HMI 提交各行，否则列表为空。BMW 自带应用在打开状态前经 updateResources 做这一步。画布页跳过，否则后续 createResourceHandles 可能返回 INVALID_VALUE。
     await step('screen resources', Promise.all((SPEC.screens || []).filter((s) => s.kind !== 'canvas')
         .concat(settingsScreen ? [{ name: 'SETTINGS' }] : [])
         .map((s) => ui.comp(s.name)).filter((st) => st && st.updateResources)
@@ -839,8 +756,7 @@ async function runInner(impl) {
     if (impl && impl.start) await step('app start', Promise.resolve().then(() => impl.start(ctx)), 5000);
     await app.initialized();
     log.info('initialized (start reason ' + app.startReason + ')');
-    // launched by a tile tap / bookmark: the execute event came before we
-    // listened, so open the screen ourselves (M Laptimer does the same)
+    // 图块或收藏入口可能在安装监听前就发送执行通知，此时像 M Laptimer 一样主动打开页面。
     const lastEntry = app.getLastExecutedEntryPointUuid && app.getLastExecutedEntryPointUuid();
     if (lastEntry && ['ENTRY_POINT', 'BOOKMARK', 'LUM'].indexOf(String(app.startReason)) >= 0) openEntry(lastEntry, 6);
     process.on('unhandledRejection', (e) => log.error('unhandled', e));

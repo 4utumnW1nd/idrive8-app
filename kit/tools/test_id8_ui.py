@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""build.py's iDrive 8 screen description (uiDescriptions/ID8), for every app: the same state ids and component
-names as the iDrive 7 one, only the widgets the MGU Store's own app runs with on Hmi8, no ParentState (Hmi8
-refuses a parent with a parent), the hidden KIT_HMI_ID8 label in the first state, every string id in the text
-files, buttons with iDrive 8's cells; the iDrive 7 description as it was.
-    python3 kit/tools/test_id8_ui.py
+"""
+检查 build.py 为各应用生成的 iDrive 8 界面描述，包括与 iDrive 7 共有的状态 ID 和组件名、商店在 Hmi8 支持的控件、空的 ParentState、首个状态的隐藏 KIT_HMI_ID8 标签、字符串引用、按钮单元格，以及 iDrive 7 描述兼容性。
+运行 python3 kit/tools/test_id8_ui.py。
 """
 import glob, json, os, re, sys
 
@@ -46,7 +44,7 @@ for path in sorted(glob.glob(os.path.join(build.APPS, '*', 'app.json'))):
                 r = c['rows'][0]
                 ok('PrimaryText' in r and 'FrequencyVisible' in r and not ({'Text', 'Text1stRow', 'Text2ndRow'} & set(r)),
                    app + ': ' + c['name'] + ' has iDrive 8 button cells: %s' % sorted(r))
-    # every StringId resolves, after the Unicode pass (as build() does it: each description its own slot names)
+    # 按构建顺序执行 Unicode 转换后，确保每个 StringId 都能找到值，各界面描述使用自己的槽名。
     unicode_resources(ui7, s7)
     unicode_resources(ui8, s8, prefix='SID_CN_STATIC8_')
     strings = dict(s7, **s8)

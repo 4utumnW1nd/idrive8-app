@@ -1,4 +1,4 @@
-# Unix line endings in the working tree on every OS: the scripts run on the head unit
+# 工作树统一使用 Unix 换行符，供车机运行脚本。
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.png binary

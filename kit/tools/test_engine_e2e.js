@@ -1,15 +1,8 @@
 'use strict';
 /**
- * Sound Drive – Ende-zu-Ende-Test des Audio-Dienstes (engine.js) mit echtem Kindprozess.
- *
- *   node kit/tools/test_engine_e2e.js
- *
- * engine.js startet wie im Auto "python alsa_play.py play <SmartX-Kanal> 24000 <Puffer> 1". Hier ersetzt ein
- * kleines Python-Skript die Soundkarte: Es "spielt" in Echtzeit ab (24 kHz, Puffer wie angefragt), blockiert bei
- * vollem Puffer, meldet Aussetzer wie ALSA und gibt "P <gespielte Frames>" zurück – genau wie alsa_play.py.
- * Geprüft: Ton startet, Format 24 kHz mono, Verzögerung (anstehender Ton) bleibt beim Vorlauf, kaum Aussetzer,
- * Stumm/Datenende geben das Gerät frei, Rechenzeit des Dienstes.
- * Braucht Python 3 (ICONIX_PYTHON oder python3/python im PATH).
+ * 音频服务 engine.js 的端到端测试，需 Python 3，可由 ICONIX_PYTHON 或 PATH 指定。运行 node kit/tools/test_engine_e2e.js。
+ * 使用实际子进程模拟车机上的 python alsa_play.py play <SmartX 通道> 24000 <缓冲> 1。替身按实时速度以请求的缓冲播放，模拟缓冲满时阻塞、ALSA 欠载及 P <已播放帧数> 回报。
+ * 验证 24 kHz 单声道输出、待播量、欠载、静音或数据中断后释放设备及合成耗时。
  */
 const fs = require('fs');
 const os = require('os');
@@ -63,7 +56,7 @@ while True:
 function findPython() {
   if (process.env.ICONIX_PYTHON) return process.env.ICONIX_PYTHON;
   for (const n of ['python3', 'python']) {
-    try { if (/Python 3/.test(cp.execFileSync(n, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))) return n; } catch (e) { /* weiter */ }
+    try { if (/Python 3/.test(cp.execFileSync(n, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))) return n; } catch (e) { /* 继续查找。 */ }
   }
   return null;
 }
@@ -71,7 +64,7 @@ const py = findPython();
 if (!py) { console.log('übersprungen: kein Python 3'); process.exit(0); }
 process.env.ICONIX_PYTHON = py;
 process.env.FAKE_LOG = LOG;
-process.env.ICONIX_IDLE_STOP_MS = '3000';   // im Auto 30 s, hier kürzer
+process.env.ICONIX_IDLE_STOP_MS = '3000';   // 实车为 30 秒，测试缩短等待。
 
 const E = require(path.join(dir, 'engine.js'));
 const logs = [];
@@ -82,7 +75,7 @@ eng.start();
 const t0 = Date.now(), cpu0 = process.cpuUsage();
 let fails = 0;
 const ok = (cond, msg) => { console.log((cond ? 'ok   ' : 'FAIL ') + msg); if (!cond) fails++; };
-// Verzögerung von der Synthese bis zum Lautsprecher = geschrieben, aber noch nicht gespielt (Leitung + Puffer)
+// 合成至扬声器的延迟以尚未播放的已写数据计算，包含管道和设备缓冲。
 const delays = [];
 const probe = setInterval(() => {
   const o = eng.out;
@@ -94,7 +87,7 @@ const feed = setInterval(() => {
 }, 40);
 
 setTimeout(() => {
-  // während der Fahrt
+  // 模拟车辆行驶期间。
   const st = eng.status();
   ok(st.playing && /^smartx:/.test(st.device || ''), 'Ton läuft über den SmartX-Player (' + st.device + ')');
   ok(st.outRate === 24000, 'Format 24 kHz');
@@ -108,7 +101,7 @@ setTimeout(() => {
   const rows = fs.readFileSync(LOG, 'utf8').trim().split('\n').filter(Boolean).map((l) => l.split(' ').map(Number));
   if (process.env.E2E_DEBUG) { console.log(rows.length + ' Zeilen', rows.slice(0, 3), rows.slice(-3)); console.log(logs.join('\n')); }
   const tStart = rows.length ? rows[0][0] : 0;
-  const q = rows.filter((r) => r[0] - tStart > 2).map((r) => (r[1] - r[2]) / 24);  // ms anstehend nach dem Schreiben
+  const q = rows.filter((r) => r[0] - tStart > 2).map((r) => (r[1] - r[2]) / 24);  // 写入后待播音频的毫秒数。
   q.sort((a, b) => a - b);
   const p50 = q[Math.floor(q.length * 0.5)], p95 = q[Math.floor(q.length * 0.95)], max = q[q.length - 1];
   const lead = eng.fbLead || E.FB_LEAD_START;
@@ -125,13 +118,13 @@ setTimeout(() => {
   ok(ms < 150, 'Rechenzeit im Rahmen (PC)');
 }, 8000);
 
-// nach dem Ende der Daten: ausblenden und Gerät nach IDLE_STOP freigeben
+// 数据停止后淡出，并在 IDLE_STOP 达到后释放设备。
 setTimeout(() => {
   const st = eng.status();
   ok(!st.wants, 'ohne Fahrzeugdaten kein Ton mehr gewünscht');
   ok(!st.playing, 'Player nach der Stille beendet (Gerät frei)');
   eng.stop();
-  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* egal */ }
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* 忽略异常。 */ }
   console.log(fails ? fails + ' Test(s) fehlgeschlagen' : 'Alle Ende-zu-Ende-Tests bestanden');
   process.exit(fails ? 1 : 0);
 }, 19500);

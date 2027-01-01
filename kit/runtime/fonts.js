@@ -1,7 +1,6 @@
 'use strict';
 /**
- * fonts.js - loads the pre-baked glyph atlases (kit/runtime/fonts/*.json,
- * made by kit/tools/bake_fonts.py) and picks the best size for a request.
+ * 加载 kit/runtime/fonts 的预生成字形图集，生成工具为 kit/tools/bake_fonts.py，并为请求选择合适字号。
  */
 const fs = require('fs');
 const path = require('path');
@@ -24,9 +23,9 @@ function family(name) {
     return fam;
 }
 
-/** Smallest baked size >= requested (downscaling looks better), else largest. */
+/** 选不小于请求值的最小字号，缩小字形通常更好看。没有时用最大字号。 */
 function get(name, size, text) {
-    // Shared supplemental atlases avoid duplicating glyphs in every numeric size.
+    // 共用补充图集，避免每个数字字号重复存放字形。
     if (text && /[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7ff]/.test(text)) name = 'korean';
     else if (text && /[\u3000-\u9fff\uff00-\uffef]/.test(text)) name = 'cjk';
     else if (text && /[\u0400-\u04ff]/.test(text)) name = 'cyrillic';
@@ -40,21 +39,16 @@ function get(name, size, text) {
 }
 
 /*
- * GPU pieces of a tall atlas. The renderer keeps every app's atlases in one shared texture of two
- * 1024 x 4096 columns, first come first served, until it restarts. The Korean atlas (1024 x 2976)
- * needs one stretch of 2976 rows; once the English atlases of the apps running before it (HUD,
- * cluster, numbers) took more than 1120 rows of each column, it no longer fitted and every app's
- * Hangul was blank ("glyph atlas texture full") while Latin text still showed. Pieces of at most
- * PIECE_H rows fit in the gaps. Each piece is its own atlas (its own id, the same for every app
- * with this font file); the software path and measuring keep the whole atlas.
+ * GPU 将所有应用的图集装进共享纹理的两列，每列 1024 × 4096，按请求顺序分配，重启渲染器后释放。
+ * 韩文图集高 2976 行，若其他应用在两列各占超过 1120 行，整张图集即无法载入，韩文会空白。按 PIECE_H 切块后可以填入空隙。
+ * 每块使用单独的图集标识，同一字体资源在各应用间复用。软件渲染和测量保留完整图集。
  */
 const PIECE_H = 512;
 
 function pieces(f) {
     if (f._pieces !== undefined) return f._pieces;
     if (f.split) {
-        // letters added later (kit/tools/bake_german.py) in rows of their own: the first piece is the atlas as every
-        // other app has it (the same id, so the renderer holds it once), the second one only the new rows
+        // kit/tools/bake_german.py 把新增字形放在独立行。第一块和原图集共用标识，第二块只包含新增的行。
         if (!f.alpha) f.alpha = zlib.inflateSync(Buffer.from(f._alpha, 'base64'));
         f._pieceOf = Object.create(null);
         Object.keys(f.glyphs).forEach((k) => { f._pieceOf[k] = f.glyphs[k][1] >= f.split ? 1 : 0; });
@@ -79,13 +73,13 @@ function pieces(f) {
     f._pieces = list.map((p, i) => ({
         size: f.size, ascent: f.ascent, descent: f.descent, atlasW: f.atlasW, atlasH: p.y1 - p.y0,
         glyphs: f.glyphs, alpha: f.alpha.subarray(p.y0 * f.atlasW, p.y1 * f.atlasW), family: f.family,
-        // the index before other characters: atlasId() sets the lowest bit, so keys ending in .0 / .1 met
+        // 在其他字符前记录索引。atlasId() 使用最低位，末尾为 .0 和 .1 的键保持成对。
         cacheKey: (f.cacheKey || '') + '/piece' + i + 'of' + list.length + 'x' + PIECE_H, y0: p.y0,
     }));
     return f._pieces;
 }
 
-/** The piece of f's atlas with glyph cp (f itself when f is short enough); its rows start at .y0. */
+/** 返回字体 f 中包含码位 cp 的图集块，短图集直接返回 f。块起始行为 .y0。 */
 function piece(f, cp) {
     const p = pieces(f);
     if (!p) return f;
@@ -93,7 +87,7 @@ function piece(f, cp) {
     return i === undefined ? f : p[i];
 }
 
-/** Whether a family's atlas is there (get() falls back to 'label' for one that isn't). */
+/** 检查字体家族是否存在。get() 找不到时回退到 label。 */
 function has(name) { return !!family(name); }
 
 function measure(f, s) {

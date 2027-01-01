@@ -1,10 +1,7 @@
 """
-Test für tools/iconix-audiod/alsa_play.py ohne Head Unit: eine simulierte Soundkarte (libasound-Ersatz) und ein
-simuliertes select(). Prüft die Wiedergabe-Schleife "play":
-  - alle Daten von stdin landen vollständig und in der richtigen Reihenfolge im Gerät
-  - zu Beginn 20 ms Stille, Rückmeldungen "P <Frames>" auf stdout, steigend
-  - stockt der Dienst, legt der Player Stille nach (statt leerzulaufen) und meldet "underrun"
-Aufruf:  python kit/tools/test_alsa_play.py
+使用模拟的声卡和 select() 测试 tools/iconix-audiod/alsa_play.py。
+play 循环必须完整并按顺序传递 stdin 数据，开头写入 20 毫秒静音，标准输出的 P <帧数> 单调递增。服务卡顿时补入静音并上报欠载。
+运行 python kit/tools/test_alsa_play.py。
 """
 import array
 import importlib.util
@@ -21,15 +18,15 @@ ap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ap)
 
 RATE = 24000
-BUF = 960  # 40 ms
+BUF = 960  # 40 毫秒。
 
 
 class FakePcm:
-    """Gerät mit 40-ms-Puffer, das in simulierter Zeit abspielt (Zeit läuft in select() und beim blockierenden Schreiben)."""
+    """模拟带 40 毫秒缓冲的声卡。select() 或阻塞写入会推进模拟时间。"""
 
     def __init__(self):
-        self.t = 0.0          # simulierte Sekunden
-        self.fill = 0         # Frames im Puffer
+        self.t = 0.0          # 模拟时间，单位为秒。
+        self.fill = 0         # 缓冲区现有帧数。
         self.running = False
         self.out = bytearray()
         self.played_at = 0.0
@@ -57,7 +54,7 @@ def make_lib(pcm):
         n = int(n)
         room = BUF - pcm.fill
         if room <= 0:
-            # blockiert, bis Platz ist: Zeit läuft weiter
+            # 阻塞等待空余位置时继续推进时间。
             if not pcm.running:
                 pcm.running = True
             pcm.advance(0.005)
@@ -85,7 +82,7 @@ def make_lib(pcm):
 
 
 def run(payload, stall_reads):
-    """payload: Bytes auf stdin; stall_reads: Menge von select()-Aufrufnummern, bei denen 'nichts da' simuliert wird."""
+    """payload 为标准输入的字节。stall_reads 指定哪些 select() 调用模拟暂时没有数据。"""
     pcm = FakePcm()
     lib = make_lib(pcm)
     ap.load_alsa = lambda: lib
@@ -130,7 +127,7 @@ def run(payload, stall_reads):
 
 
 def ring_bytes(per=256, num=4, ch=2, fmt=2, off=840, base=1024, name=b'x_ringBufferReal'):
-    """Ringpuffer-Datei wie von SmartX (Intel IasAudioRingBufferReal)."""
+    """模拟 SmartX 的环形缓冲区文件布局（Intel IasAudioRingBufferReal）。"""
     ss = 2 if fmt == 2 else 4
     b = bytearray(base + per * num * ch * ss + 256)
     b[100:100 + len(name)] = name
@@ -139,7 +136,7 @@ def ring_bytes(per=256, num=4, ch=2, fmt=2, off=840, base=1024, name=b'x_ringBuf
 
 
 def test_mix():
-    """Mischen in den Musikstrom: Aufbau prüfen, addieren, begrenzen; unter Linux auch die ganze Schleife."""
+    """检查混音的结构识别、相加和限幅。在 Linux 上还测试完整循环。"""
     fails = 0
     tmp = tempfile.mkdtemp()
     path = os.path.join(tmp, 'smartx_T_p_ringbuffer')
@@ -173,13 +170,13 @@ def test_mix():
                 for i in range(1024):
                     v = (1000 if c == 0 else -2000) * unit
                     r.planes[c][i] = v if fmt == 1 else int(v)
-            # über das Ende des Ringpuffers hinweg
+            # 跨过环形缓冲尾部。
             m.add(900, array.array('h', [300, 70] * 256).tobytes())
             L, R = [v / unit for v in r.planes[0]], [v / unit for v in r.planes[1]]
             hit = set(range(900, 1024)) | set(range(0, 132))
             ok = all(abs(L[i] - (1300 if i in hit else 1000)) < 0.6 and abs(R[i] - (-1930 if i in hit else -2000)) < 0.6 for i in range(1024))
             check(ok, 'addiert genau (Format %d%s), auch über das Ende, sonst unberührt' % (fmt, ', ohne audioop' if mode else ''))
-            # laut + laut: nichts läuft über, kein Vorzeichenwechsel, danach wieder volle Musik
+            # 两个高电平信号叠加时不能溢出或符号反转。音效结束后恢复原音乐音量。
             big = {2: 31000, 3: 31000 * 65536, 1: 31000 / 32768.0}[fmt]
             worst = 0
             for k in range(12):
@@ -215,7 +212,7 @@ def test_mix():
     if not hasattr(os, 'set_blocking') or sys.platform == 'win32':
         print('     (Schleife: nur unter Linux)')
         return fails
-    # ganze Schleife: "CarPlay" schreibt, "SmartX" liest, der Dienst schickt einen Ton
+    # 完整循环中 CarPlay 写入，SmartX 读取，声浪服务发送混合数据。
     import mmap
     import subprocess
     import threading
@@ -226,7 +223,7 @@ def test_mix():
     mm = mmap.mmap(f.fileno(), 0)
     mv = memoryview(mm)[1024:1024 + 8192].cast('h')
     ctl_r, ctl_w = os.pipe()
-    while ctl_w <= 3 or ctl_r <= 3:        # 3 wird im Kind ersetzt
+    while ctl_w <= 3 or ctl_r <= 3:        # 子进程会替换文件描述符 3。
         ctl_r, ctl_w = os.dup(ctl_r), os.dup(ctl_w)
     p = subprocess.Popen([sys.executable, os.path.join(ROOT, 'tools', 'iconix-audiod', 'alsa_play.py'), 'mix', 'T', '24000'],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, ICONIX_SHM_DIR=tmp, ICONIX_CTL='1'),
@@ -248,7 +245,7 @@ def test_mix():
                 lvl += 256
                 put(20, w)
                 put(32, lvl)
-            t += 256 / 48000.0 * 4        # viermal langsamer als echt: auch auf einem lahmen Prüfrechner sicher
+            t += 256 / 48000.0 * 4        # 模拟时钟按真实速度的四分之一推进，给慢速测试机留出余量。
             time.sleep(max(0, t - time.monotonic()))
             heard.extend(mv[r:r + 256].tolist())
             r = (r + 256) % 1024
@@ -267,7 +264,7 @@ def test_mix():
         time.sleep(0.01)
     n = len(heard)
     n0 = len(heard)
-    # leiser stellen, während der Ton schon im Vorlauf wartet: wirkt sofort
+    # 使用播放器的输出端增益调低已在缓冲区等待的音频，立即生效。
     os.write(ctl_w, b'G 0.5\n')
     time.sleep(0.45)
     check(abs(heard[-1] - 5000) <= 12 or abs(heard[-1] - 4000) <= 2, 'Pegel vom Dienst wirkt (%d)' % heard[-1])
@@ -291,10 +288,10 @@ def test_mix():
 
 def main():
     fails = 0
-    # 0,5 s Rampe als Mono-S16LE
+    # 生成半秒单声道 S16LE 斜坡。
     frames = RATE // 2
     payload = b''.join(int((i % 3000) - 1500).to_bytes(2, 'little', signed=True) for i in range(frames))
-    pre = 2 * (RATE * 10 // 1000)  # 20 ms Stille zu Beginn
+    pre = 2 * (RATE * 10 // 1000)  # 开头 20 毫秒静音。
 
     rc, pcm, rep, err = run(payload, stall_reads=set())
     ok = rc == 0 and bytes(pcm.out[pre * 2:]) == payload and bytes(pcm.out[:pre * 2]) == bytes(pre * 2)
@@ -307,31 +304,30 @@ def main():
 
     rc, pcm, rep, err = run(payload, stall_reads=set(range(5, 40)))
     zeros_inside = len(pcm.out) - len(payload) - pre * 2
-    # Daten müssen vollständig enthalten sein, Stille nur dazwischen
+    # 数据必须完整。静音只能插在中间。
     data = bytes(pcm.out)
     ok = rc == 0 and zeros_inside > 0 and 'underrun' in err and len(data) == len(payload) + pre * 2 + zeros_inside
     print(('ok  ' if ok else 'FAIL') + ' stockender Dienst: Stille nachgelegt (%d ms), als underrun gemeldet' % (zeros_inside // 2 * 1000 // RATE))
     fails += not ok
-    # Rückmeldung zählt nur Frames des Dienstes: nachgelegte Stille darf nicht als gespielt gelten (sonst schreibt der
-    # Dienst danach zu viel vor und die Verzögerung wächst mit jedem Stocken)
+    # 回报帧数不得包含自行补入的静音。否则服务会多写音频，延迟随每次中断增长。
     vals = [int(l[2:]) for l in rep.split('\n') if l.startswith('P ')]
     ok = bool(vals) and max(vals) <= frames
     print(('ok  ' if ok else 'FAIL') + ' Rückmeldung ohne nachgelegte Stille (höchstens %d, gemeldet %d)' % (frames, max(vals or [0])))
     fails += not ok
-    # kein Knacken: an den Rändern des Stockens keine Sprünge (leiser Sinus, größter Schritt zwischen zwei Samples)
+    # 检查恢复与中断边界的最大采样差，避免低音量正弦波出现爆音。
     sine = b''.join(int(9000 * math.sin(2 * math.pi * 90 * i / RATE)).to_bytes(2, 'little', signed=True) for i in range(frames))
     rc, pcm, rep, err = run(sine, stall_reads=set(range(5, 40)))
     x = array.array('h', bytes(pcm.out))
     step = max(abs(x[i] - x[i - 1]) for i in range(pre + 50, len(x)))
-    ok = rc == 0 and 'underrun' in err and step < 700   # 90 Hz: normal 212 je Sample; harte Stille spränge um bis zu 9000
+    ok = rc == 0 and 'underrun' in err and step < 700   # 90 Hz 每个采样正常相差约 212，直接插入静音可能突变 9000。
     print(('ok  ' if ok else 'FAIL') + ' Stocken ohne Knacken (größter Sprung %d)' % step)
     fails += not ok
-    # Stocken in der Stille hört man nicht: nicht als Aussetzer zählen
+    # 静音期间停顿不可听，无需计为欠载。
     rc, pcm, rep, err = run(bytes(frames * 2), stall_reads=set(range(5, 40)))
     ok = rc == 0 and 'underrun' not in err
     print(('ok  ' if ok else 'FAIL') + ' Stocken in der Stille zählt nicht')
     fails += not ok
-    # zwei getrennte Hänger -> genau zwei Meldungen (je Stocken eine), Daten trotzdem vollständig
+    # 两次独立停顿应分别报告，并保持所有原数据完整。
     rc, pcm, rep, err = run(payload, stall_reads=set(range(4, 9)) | set(range(14, 19)))
     n = err.count('underrun')
     data = bytes(pcm.out)

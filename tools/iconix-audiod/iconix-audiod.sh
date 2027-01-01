@@ -1,6 +1,6 @@
 #!/bin/sh
-# Startet den Audio-Dienst von Sound Drive mit dem Node des Head Units.
-# (BusyBox-sh-kompatibel; Datei muss LF-Zeilenenden haben.)
+# 使用车机自带的 Node 启动模拟声浪音频服务。
+# 兼容 BusyBox sh，文件须使用 LF 换行。
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 NODE="$(command -v node 2>/dev/null)"

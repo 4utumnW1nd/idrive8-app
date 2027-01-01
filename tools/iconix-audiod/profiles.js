@@ -1,29 +1,13 @@
 /*
- * Sound Drive – Sound-Profile (für synth.js Version 2)
- *
- * Gemeinsame Datei für App und Audio-Dienst (Node 8): hier für die Synthese, in der App für Namen und Auswahl. Nur ES2017-Syntax.
- *
- * Felder eines Profils:
- *   layout       Zündereignisse [Kurbelwinkel im 720°-Zyklus, Bank 0/1] in Zündfolge
- *   displacement Hubraum in Litern (Impulsgröße, Klangfülle)
- *   idleRpm / maxRpm  virtueller Drehzahlbereich; echte Leerlauf- bis Abregeldrehzahl wird darauf
- *                abgebildet. Bewusst nur leicht gestreckt: zu hohe virtuelle Drehzahl = zu hoher Ton.
- *   blowdown     Vorauslass-Fenster in Grad (Benziner ~62): bestimmt die Impulsbreite
- *   flowExp      wie stark der Impuls mit der Drehzahl lauter wird (0.4 sanft … 1 physikalisch)
- *   headerM / headerRatio / headerSpread  Krümmerlänge (m), Verhältnis Bank 2, Streuung je Zylinder (m)
- *   pipeM / pipeFb / pipeLp   Hauptrohr: Länge (m), Reflexion am offenen Ende, Dämpfung (Hz)
- *   chamberM / chamberFb      Schalldämpferkammer
- *   mufflerHz / mufflerQ      Tiefpass des Schalldämpfers (öffnet mit Last etwas, wie eine Klappe)
- *   rasp        Rauschanteil im Impuls unter Last (nur ein Hauch Textur, sonst klingt es nach Rauschen)
- *   unev        Zylinder-Ungleichheit unter Last (Halbordnungen, "Brummen")
- *   variance    Zyklus-Streuung (Leerlauf-Lebendigkeit)
- *   cabinHz / boomHz / boomDb / midDb  Innenraum: Tiefpass, Dröhn-Anhebung, Mitten
- *   drive       weiche Sättigung
- *   exhaust / bark / vib / vibHz  Innenraum-Mischung: Auspuffanteil, dessen "Bellen" (Ableitung),
- *               Körperschall (tiefpassgefilterte Zündimpulse über Motorlager und Karosserie) und dessen Grenzfrequenz
- *   topDb       so viel kräftiger wird der Ton (200–600 Hz) zur Höchstdrehzahl hin (Standard 3 dB)
- *   levelDb     Pegel des Profils in der Pegelkarte (dB, Standard 0): Power Four klingt mit viel Bass sonst leiser als die anderen
- *   Die Kennungen (id) bleiben bei Umbenennungen gleich: Sie stehen in den gespeicherten Einstellungen.
+ * 应用和音频服务共用的 ES2017 声浪预设。
+ * layout 是 720° 周期的点火角和缸列。displacement 单位为升，idleRpm 和 maxRpm 用于映射虚拟转速。
+ * blowdown 是决定脉冲宽度的提前排气角，flowExp 控制转速增益。
+ * headerM、headerRatio、headerSpread 分别表示歧管长度、缸列比例和各缸差异。
+ * pipeM、pipeFb、pipeLp 分别表示主管长度、反射和低通。chamberM 和 chamberFb 描述消声腔。
+ * mufflerHz 和 mufflerQ 控制随负载变化的消声滤波，rasp、unev、variance 控制噪声、各缸差异和循环波动。
+ * cabinHz、boomHz、boomDb、midDb 控制车厢滤波，drive 为软饱和。
+ * exhaust、bark、vib、vibHz 控制排气、起音和车身振动，topDb 和 levelDb 分别控制高转中低频提升与预设增益。
+ * 预设 id 已写入配置，修改显示名时保留。
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -31,22 +15,20 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  // Zündfolgen (Kurbelwinkel im 720°-Zyklus, Bank für die Krümmergruppe)
-  var I6 = [[0, 0], [120, 1], [240, 0], [360, 1], [480, 0], [600, 1]];            // 1-5-3-6-2-4, Krümmer 1-3 / 4-6
-  var I4 = [[0, 0], [180, 1], [360, 0], [540, 1]];                                // 1-3-4-2, 4-2-1-Krümmer
-  var V8X = [[0, 0], [90, 1], [180, 1], [270, 0], [360, 1], [450, 0], [540, 0], [630, 1]]; // Cross-Plane 1-8-4-3-6-5-7-2
+  // 点火顺序，数组记录 720° 周期的曲轴角和所属歧管组。
+  var I6 = [[0, 0], [120, 1], [240, 0], [360, 1], [480, 0], [600, 1]];            // 点火顺序 1-5-3-6-2-4；歧管按 1–3 和 4–6 分组。
+  var I4 = [[0, 0], [180, 1], [360, 0], [540, 1]];                                // 点火顺序 1-3-4-2；采用 4-2-1 歧管。
+  var V8X = [[0, 0], [90, 1], [180, 1], [270, 0], [360, 1], [450, 0], [540, 0], [630, 1]]; // 十字曲轴，点火顺序 1-8-4-3-6-5-7-2。
   var V10 = [[0, 0], [72, 1], [144, 0], [216, 1], [288, 0], [360, 1], [432, 0], [504, 1], [576, 0], [648, 1]];
 
-  var I5 = [[0, 0], [144, 1], [288, 0], [432, 1], [576, 0]];                    // 1-2-4-5-3, 144° Abstand
-  var F6 = [[0, 0], [120, 1], [240, 0], [360, 1], [480, 0], [600, 1]];            // Boxer 1-6-2-4-3-5, Bänke im Wechsel
-  var V12 = [0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660].map(function (w, i) { return [w, i % 2]; }); // 1-12-5-8-3-10-6-7-2-11-4-9
-  var B4 = [[0, 0], [180, 1], [360, 1], [540, 0]];                                // Boxer 1-3-2-4, ungleiche Krümmer je Seite
+  var I5 = [[0, 0], [144, 1], [288, 0], [432, 1], [576, 0]];                    // 点火顺序 1-2-4-5-3；间隔 144°。
+  var F6 = [[0, 0], [120, 1], [240, 0], [360, 1], [480, 0], [600, 1]];            // 水平对置，点火顺序 1-6-2-4-3-5，缸列交替。
+  var V12 = [0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660].map(function (w, i) { return [w, i % 2]; }); // 点火顺序 1-12-5-8-3-10-6-7-2-11-4-9。
+  var B4 = [[0, 0], [180, 1], [360, 1], [540, 0]];                                // 水平对置，点火顺序 1-3-2-4；两侧使用不等长歧管。
 
   var LIST = [
     {
-      // Der eine Vierzylinder (statt vorher drei ähnlicher), auf das schmale Drehzahlband eines Diesels abgestimmt: oben
-      // kräftig statt dünn – tiefere Tonlage bei Höchstdrehzahl, ungleiche Krümmer und Zylinder (Halbordnungen füllen
-      // den Ton unter der Zündfrequenz), mehr Hubraum, Körperschall und Bass
+      // 四缸针对柴油机较窄的转速带调校，靠不等长歧管、各缸差异、排量和车身振动增强高转厚度。
       id: 'turbo4', name: 'Power Four', desc: 'Kräftiger Vierzylinder, oben satt statt dünn',
       layout: I4, displacement: 2.6, idleRpm: 800, maxRpm: 5600, blowdown: 64, flowExp: 0.8,
       headerM: 0.9, headerRatio: 1.5, headerSpread: 0.22,
@@ -55,7 +37,7 @@
       boomHz: 80, drive: 1.6, rasp: 0.012, pipeFb: 0.26, chamberFb: 0.24, cabinHz: 1550, boomDb: 5.5, midDb: -2.5, exhaust: 0.8, bark: 0.52, vib: 0.65, vibHz: 125, topDb: 6, levelDb: 2
     },
     {
-      // Reihensechser: glatt und rauchig, dreht frei hoch
+      // 直六平顺、略带沙哑，升转舒展。
       id: 'supra', name: 'Supra', desc: 'Reihensechser: seidig, rauchig, dreht frei hoch',
       layout: I6, displacement: 3.0, idleRpm: 800, maxRpm: 6500, blowdown: 64, flowExp: 0.6,
       headerM: 0.68, headerRatio: 1.04, headerSpread: 0.05,
@@ -64,7 +46,7 @@
       boomHz: 85, drive: 1.6, rasp: 0.013, pipeFb: 0.25, chamberFb: 0.18, cabinHz: 1950, boomDb: 4.5, midDb: -2, exhaust: 0.85, bark: 0.75, vib: 0.5, vibHz: 140
     },
     {
-      // Vierzylinder-Boxer: ungleich lange Krümmer je Zylinderbank = das bekannte Grummeln
+      // 水平对置四缸的不等长歧管让低频节律更明显。
       id: 'boxer', name: 'Flat Four', desc: 'Grummelnd, ungleiche Krümmer',
       layout: B4, displacement: 2.2, idleRpm: 800, maxRpm: 6200, blowdown: 62, flowExp: 0.55,
       headerM: 0.7, headerRatio: 1.35, headerSpread: 0.15,
@@ -73,8 +55,7 @@
       boomHz: 75, drive: 1.5, rasp: 0.015, pipeFb: 0.24, chamberFb: 0.24, cabinHz: 1600, boomDb: 5.5, midDb: -2.5, exhaust: 0.75, bark: 0.5, vib: 0.6, vibHz: 120
     },
     {
-      // Sechszylinder-Boxer: je Bank gleichmäßig (240°), beide Bänke hörbar verschieden (ungleiche Krümmer, Motor hinten =
-      // kurze Anlage): kehlig und sonor, dreht heiser hoch
+      // 水平对置六缸每列间隔 240°、两侧歧管不同；短排气带来低沉而略沙哑的听感。
       id: 'boxer6', name: 'Flat Six', desc: 'Sechszylinder-Boxer: kehlig, sonor, dreht frei hoch',
       layout: F6, displacement: 3.6, idleRpm: 750, maxRpm: 6500, blowdown: 62, flowExp: 0.55,
       headerM: 0.62, headerRatio: 1.3, headerSpread: 0.13,
@@ -83,7 +64,7 @@
       boomHz: 80, drive: 1.55, rasp: 0.014, pipeFb: 0.26, chamberFb: 0.22, cabinHz: 1700, boomDb: 5, midDb: -2.5, exhaust: 0.8, bark: 0.6, vib: 0.6, vibHz: 130
     },
     {
-      // Fünfzylinder: die ungerade Zündfolge (144°) gibt das typische Trällern, rau und kehlig
+      // 五缸的 144° 点火节奏产生粗犷的颤音。
       id: 'turbo5', name: 'Rally Five', desc: 'Fünfzylinder: trällernd, rau und kehlig',
       layout: I5, displacement: 2.5, idleRpm: 800, maxRpm: 6500, blowdown: 64, flowExp: 0.6,
       headerM: 0.66, headerRatio: 1.12, headerSpread: 0.14,
@@ -92,7 +73,7 @@
       boomHz: 85, drive: 1.65, rasp: 0.015, pipeFb: 0.26, chamberFb: 0.18, cabinHz: 1850, boomDb: 5, midDb: -2, exhaust: 0.85, bark: 0.75, vib: 0.55, vibHz: 135
     },
     {
-      // Cross-Plane-V8: ungleichmäßige Impulsfolge je Bank = das typische Blubbern
+      // 十字曲轴 V8 每列的脉冲间隔不均，产生低沉的排气节律。
       id: 'v8', name: 'Muscle V8', desc: 'Tiefes Blubbern, Bariton',
       layout: V8X, displacement: 4.4, idleRpm: 650, maxRpm: 5800, blowdown: 62, flowExp: 0.5,
       headerM: 0.8, headerRatio: 1.08, headerSpread: 0.12,
@@ -101,7 +82,7 @@
       boomHz: 70, drive: 1.6, rasp: 0.015, pipeFb: 0.25, chamberFb: 0.24, cabinHz: 1500, boomDb: 6, midDb: -3, exhaust: 0.8, bark: 0.6, vib: 0.7, vibHz: 110
     },
     {
-      // V10 mit Bank-Unterschieden: Halbordnungen machen ihn voll statt schrill; begrenztes Drehzahlband
+      // V10 通过缸列差异增加半阶成分，使音色饱满，并限制虚拟转速范围。
       id: 'v10', name: 'Track V10', desc: 'Voll und dicht, Rennsound',
       layout: V10, displacement: 5.0, idleRpm: 900, maxRpm: 6800, blowdown: 64, flowExp: 0.5,
       headerM: 0.65, headerRatio: 1.1, headerSpread: 0.1,
@@ -110,8 +91,7 @@
       boomHz: 90, drive: 1.5, rasp: 0.012, pipeFb: 0.26, chamberFb: 0.16, cabinHz: 1900, boomDb: 4, midDb: -3, exhaust: 0.8, bark: 0.7, vib: 0.55, vibHz: 150
     },
     {
-      // V12: zwei Reihensechser auf einer Kurbelwelle, gleichmäßig alle 60°. Deutliche Bank-Unterschiede geben ihm die
-      // 3. Ordnung als Grundton (sonst bliebe nur ein hoher, dünner Ton); begrenztes Drehzahlband
+      // V12 等间隔 60° 点火。两缸列差异突出三阶成分，并限制虚拟转速范围。
       id: 'v12', name: 'Grand V12', desc: 'Seidig und mächtig, singt oben heraus',
       layout: V12, displacement: 6.0, idleRpm: 700, maxRpm: 6000, blowdown: 64, flowExp: 0.5,
       headerM: 0.7, headerRatio: 1.16, headerSpread: 0.1,

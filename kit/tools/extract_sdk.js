@@ -1,24 +1,10 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * extract_sdk.js - rebuild BMW's oap-sdk from an app on YOUR OWN head unit.
- *
- * BMW does not ship oap-sdk as a separate module: it is browserified into every
- * app's javascript/app.js. This tool takes one of those bundles and writes:
- *
- *   <out>/index.js       require('oap-sdk') - the SDK's public API (OnlineApp,
- *                        someipBuilders, RhmiApplication, ...) backed by the bundle
- *   <out>/package.json
- *   <out>/source/        every oap-sdk module as a readable file at its real path
- *                        (source/src/core/OnlineApp.js, ...) - for reading, not loading
- *
- *   node kit/tools/extract_sdk.js <path/to/app.js> [out_dir=oap-sdk]
- *
- * Good sources on the unit (any BMW OAP app works, x_call is always there):
- *   /var/opt/public/oap/oap_12204/source/javascript/app.js     (x_call)
- *   /usr/lib/oap-mainapp/preinstalled_apps/x_call@*.tgz        (javascript/app.js inside)
- *
- * Only the bundle's module table is built; no module code runs during extraction.
+ * 从自己车机上的 BMW 应用中提取 oap-sdk。SDK 随各应用用 Browserify 打包在 javascript/app.js 中。
+ * 输出 index.js 和 package.json，提供 OnlineApp、someipBuilders、RhmiApplication 等公开接口。source/ 按原目录存放可查阅的模块文件。
+ * 运行 node kit/tools/extract_sdk.js <app.js 路径> [输出目录，默认 oap-sdk]。可从车机的 /var/opt/public/oap/oap_12204/source/javascript/app.js 或 /usr/lib/oap-mainapp/preinstalled_apps/x_call@*.tgz 内取得 x_call 的 app.js。
+ * 提取时只构建模块表，不执行模块内容。
  */
 const fs = require('fs');
 const path = require('path');
@@ -27,7 +13,7 @@ const [src, outDir = path.join(__dirname, '..', '..', 'oap-sdk')] = process.argv
 if (!src) { console.error('usage: extract_sdk.js <app.js> [out_dir]'); process.exit(2); }
 const text = fs.readFileSync(src, 'utf8');
 
-// Public API name -> file inside oap-sdk
+// SDK 公开接口映射到文件路径。
 const API = {
     OnlineApp: 'src/core/OnlineApp.js',
     NsmProxy: 'src/core/NsmProxy.js',
@@ -48,18 +34,18 @@ const API = {
     poi: 'src/navigation/poi/poi.js',
 };
 
-// Browserify bundle: (function(){function r(e,n,t){...}return r})()({modules},{},[entry]);
+// Browserify 打包格式示例：(function(){function r(e,n,t){...}return r})()({modules},{},[entry])。
 const prelude = '(function(){function r(e,n,t){';
 const tail = /,\{\},\[[\d,]*\]\)\s*;?\s*$/;
 if (!text.startsWith(prelude) || !tail.test(text)) { console.error('not a browserify bundle'); process.exit(1); }
-const body = text.replace(tail, ',{},[])');          // drop the entry so nothing app-specific runs
+const body = text.replace(tail, ',{},[])');          // 移除入口以避免执行应用自身逻辑。
 
-// Module table: id -> [factory, {requireName: id}]
+// 模块表以 id 映射到工厂函数和依赖名到 id 的字典。
 let mods;
 // eslint-disable-next-line no-new-func
 new Function('__cap', prelude + '__cap(e);' + body.slice(prelude.length))((e) => { mods = e; });
 
-// Give every oap-sdk module its path: start at the "oap-sdk/..." requires, then follow relative ones.
+// 从 oap-sdk/ 导入项开始跟踪相对导入，解析各 SDK 模块路径。
 const norm = (p) => path.posix.normalize(p).replace(/\.js$/, '') + '.js';
 const name = {};
 const queue = [];
@@ -74,7 +60,7 @@ while (queue.length) {
     for (const [k, v] of Object.entries(mods[id][1])) {
         if (!k.startsWith('.') || typeof v !== 'number' || name[v]) continue;
         const p = norm(path.posix.join(here, k));
-        if (p.startsWith('..')) continue;                   // left the SDK (app or joynr code)
+        if (p.startsWith('..')) continue;                   // 已离开 SDK，进入应用或 joynr 模块。
         name[v] = p;
         queue.push(v);
     }
@@ -88,18 +74,18 @@ if (ids.OnlineApp === undefined || ids.someipBuilders === undefined) {
     process.exit(1);
 }
 
-// SDK version: the app's package.json (next to javascript/) names the oap-sdk it was built with
+// 从 javascript/ 旁的 package.json 获取应用使用的 oap-sdk 版本。
 const appDir = path.dirname(path.dirname(path.resolve(src)));
 let version = '0.0.0-extracted';
 try {
     const pkg = JSON.parse(fs.readFileSync(path.join(appDir, 'package.json'), 'utf8'));
     const v = (pkg.dependencies || {})['oap-sdk'];
     if (v) version = v.replace(/^[^\d]*/, '');
-} catch (e) { /* no package.json next to the bundle */ }
+} catch (e) { /* 打包脚本旁没有 package.json。 */ }
 
-// Keep only what the public API needs (the SDK plus the lodash/joynr/... it uses), not the app itself.
+// 保留 SDK 公开 API 所需的模块和 lodash、joynr 等依赖。
 const keep = new Set();
-const todo = Object.keys(name).map(Number);           // every SDK module, reachable from the API or not
+const todo = Object.keys(name).map(Number);           // 导出所有 SDK 模块，包括无法从公开接口到达的文件。
 while (todo.length) {
     const id = todo.pop();
     if (keep.has(id) || !mods[id]) continue;
@@ -128,7 +114,7 @@ fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({
     description: 'Extracted locally from an OAP app bundle by extract_sdk.js',
 }, null, 2) + '\n');
 
-// Readable source tree
+// 生成供阅读的源码目录。
 const srcDir = path.join(outDir, 'source');
 fs.rmSync(srcDir, { recursive: true, force: true });
 for (const [id, p] of Object.entries(name)) {

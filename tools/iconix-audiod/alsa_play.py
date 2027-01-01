@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-Sound Drive – ALSA-Wiedergabe ohne aplay: Python + ctypes direkt gegen libasound.so.2.
-
-Das Head Unit hat libasound und Python 3.12 (mgu-python), aber kein aplay. Dieses Skript ersetzt aplay:
-
-  alsa_play.py play <gerät> <rate> [puffer_us] [kanäle]
-                                     liest S16LE (Stereo oder Mono) von stdin und spielt es auf <gerät> ab
-  alsa_play.py mix <Kanal> [rate]    mischt S16LE Stereo von stdin in den Musikstrom eines SmartX-Kanals (z. B. CarPlay)
-  alsa_play.py rings                 gibt JSON aus: die Ringpuffer der SmartX-/AVB-Kanäle
-
-Ausgaben auf stderr in Zeilen wie aplay (z. B. "underrun!!!"), damit engine.js sie zählt.
+通过 Python 和 ctypes 直接使用 libasound.so.2 播放。车机已带 libasound 和 mgu-python（Python 3.12）。
+alsa_play.py play <设备> <采样率> [缓冲微秒] [声道数] 从标准输入读取单声道或立体声 S16LE 并播放。
+alsa_play.py mix <通道> [采样率] 将立体声 S16LE 混入 SmartX 音乐流，例如 CarPlay。
+alsa_play.py rings 以 JSON 输出 SmartX 和 AVB 环形缓冲区。
+标准错误使用与 aplay 一致的格式，例如 underrun!!!，由 engine.js 统计。
 """
 import array
 import ctypes
@@ -29,7 +24,7 @@ import warnings
 try:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        import audioop          # bis Python 3.12 dabei: rechnet Blöcke in C (spart etwa 4/5 der Rechenzeit beim Mischen)
+        import audioop          # Python 3.12 及以下提供 audioop，分块用 C 计算可减少约五分之四的混音计算时间。
 except ImportError:
     audioop = None
 
@@ -50,7 +45,7 @@ def load_alsa():
         except OSError as e:
             last = e
     if lib is None:
-        # find_library ruft ldconfig/gcc auf – auf dem Head Unit (BusyBox) langsam oder nicht vorhanden, daher zuletzt
+        # find_library 会调用 ldconfig 或 gcc，车机 BusyBox 上可能耗时较长或没有这些命令，留作最后尝试。
         try:
             n = ctypes.util.find_library('asound')
             lib = ctypes.CDLL(n) if n else None
@@ -82,10 +77,10 @@ def err(lib, code):
 
 
 def smartx_lock(dev):
-    """SmartX legt beim Öffnen /run/smartx/smartx_<Kanal>_p.lock an. Gehört sie root (dieser Dienst), kommen
-    BMWs eigene Prozesse (ent_alsa, Gruppe mgu_alsa) nicht mehr an den Kanal und z. B. CarPlay bleibt bis zum
-    Neustart stumm. Daher vorher selbst anlegen: Besitzer und Gruppe wie der Ordner /run/smartx selbst (das Konto heißt
-    ent_alsaroutingadapters; "ent_alsa" ist nur die von ls gekürzte Anzeige), 0660."""
+    """
+    SmartX 打开时在 /run/smartx 建立锁文件。若归 root 所有，BMW 音频进程无法访问，CarPlay 等可能持续静音至重启。
+    先创建锁文件，沿用 /run/smartx 的所有者 ent_alsaroutingadapters（ls 可能缩写为 ent_alsa）和 mgu_alsa 组，权限 0660。
+    """
     i = dev.find('smartx:')
     if i < 0 or not os.path.isdir('/run/smartx'):
         return
@@ -116,9 +111,9 @@ def open_pcm(lib, dev, rate, latency_us, channels=2):
 
 
 def realtime():
-    """Echtzeit-Priorität (SCHED_RR) für den Player: Auf einem ausgelasteten Head Unit (Kamera beim Parken, viele
-    Apps) kam er sonst zu spät an die Reihe -> Aussetzer, die als Knistern/Fehlgeräusch zu hören sind. Der Dienst
-    läuft als root und darf das. Gibt 'ja' oder den Grund zurück."""
+    """
+    给播放器设置 SCHED_RR 实时优先级，减少车机繁忙时（例如泊车摄像头运行）播放任务被延迟造成的杂音。服务以 root 运行，返回 ja 或失败原因。
+    """
     try:
         os.sched_setscheduler(0, os.SCHED_RR, os.sched_param(5))
         return 'ja'
@@ -127,10 +122,10 @@ def realtime():
 
 
 def realtime_parent():
-    """Auch der Dienst (Node, erzeugt den Ton) bekommt Echtzeit-Priorität, unter der des Players: Kommt er auf einem
-    ausgelasteten Head Unit zu spät dran, läuft der Puffer leer (Aussetzer). Nur der Hauptthread, und Kindprozesse
-    erben sie nicht (RESET_ON_FORK). Nur wenn der Dienst es verlangt (ICONIX_RT_PARENT); scheitert es, bleibt alles
-    wie es ist."""
+    """
+    若设置 ICONIX_RT_PARENT，给 Node 服务的主线程设置低于播放器的实时优先级，减少音频欠载。
+    RESET_ON_FORK 阻止子进程继承实时优先级。设置失败时尝试普通调度优先级。
+    """
     if os.environ.get('ICONIX_RT_PARENT') != '1':
         return None
     try:
@@ -140,7 +135,7 @@ def realtime_parent():
         os.sched_setscheduler(pid, os.SCHED_RR | os.SCHED_RESET_ON_FORK, os.sched_param(2))
         return 'ja'
     except Exception as e:
-        # ohne Echtzeit wenigstens vor den anderen normalen Prozessen (Player und Dienst)
+        # 实时调度不可用时，提高播放器和服务的普通进程优先级。
         for p in (0, pid):
             try:
                 os.setpriority(os.PRIO_PROCESS, p, -10)
@@ -150,7 +145,7 @@ def realtime_parent():
 
 
 def release_parent(rp, gain):
-    """Kein Ton mehr: Der Dienst läuft wieder wie jeder andere – außer ein anderer Player übernimmt gerade."""
+    """停止播放后恢复服务的普通调度，除非另一个播放器即将接手。"""
     gain.poll()
     if rp == 'ja' and not gain.keep_rt:
         try:
@@ -160,13 +155,14 @@ def release_parent(rp, gain):
 
 
 def on_sigterm(_sig, _frame):
-    raise KeyboardInterrupt()       # wie ein normales Ende: aufräumen statt sofort weg
+    raise KeyboardInterrupt()       # 当作正常结束，先做清理。
 
 
 class Conceal:
-    """Überbrückt ein Stocken des Dienstes ohne Knacken: Harte Stille mitten im Ton hört man als Kratzen. Stattdessen
-    wird der zuletzt gespielte Ton rückwärts (nahtlos am letzten Wert) fortgesetzt und über FADE_MS ausgeblendet; geht
-    es weiter, blenden die neuen Daten über RESUME_MS ein."""
+    """
+    短暂欠载时从最后一个值向后播放近期缓冲并在 FADE_MS 内淡出，减轻直接插入静音产生的刺耳声。
+    新数据到达后在 RESUME_MS 内淡入。
+    """
     FADE_MS, RESUME_MS = 30, 6
 
     def __init__(self, rate, channels):
@@ -192,7 +188,7 @@ class Conceal:
             self.active, self.pos = True, 0
 
     def fill(self, n):
-        """n Frames Fortsetzung (Hin- und Herlaufen im letzten Stück Ton, leiser werdend)."""
+        """来回读取最近一段音频并衰减，生成 n 帧续接数据。"""
         ch, t = self.ch, self.tail
         m = len(t) // ch
         out = array.array('h', bytes(2 * n * ch))
@@ -213,7 +209,7 @@ class Conceal:
         return out
 
     def join(self, data):
-        """Erste neue Daten nach dem Stocken einblenden (über die auslaufende Fortsetzung)."""
+        """将中断后的第一批新数据淡入到续接尾音。"""
         if not self.active or not data:
             return data
         ch = self.ch
@@ -231,10 +227,10 @@ class Conceal:
 
 
 class Gain:
-    """Ausgangspegel, vom Dienst über einen eigenen Kanal (fd 3, Zeilen "G <Faktor>") gestellt. Er wirkt erst hier, ganz am Ende:
-    Ton, der schon im Vorlauf wartet, bekommt den neuen Pegel auch. So bleibt der Motorsound beim Drehen am
-    Lautstärkeknopf gleich laut, statt dem Knopf um den Vorlauf hinterherzuhinken. Änderungen laufen über ~15 ms, und
-    was über TOP ginge, wird leiser geregelt statt abgeschnitten."""
+    """
+    从 fd 3 接收服务传来的 G <系数>，在输出末端设置增益。
+    更新覆盖已经预写的音频，避免增益变化落后于旋钮操作。约 15 毫秒内平滑变化，可能超过 TOP 时降低增益以避免削波。
+    """
     TOP, PART = 31000.0, 64
 
     def __init__(self, rate, channels):
@@ -243,8 +239,8 @@ class Gain:
         self.back = self.PART / (rate * 0.4)
         self.g, self.want, self.lim = 1.0, 1.0, 1.0
         self.buf = b''
-        self.fresh = True       # noch nichts gespielt: den ersten Pegel ohne Übergang nehmen
-        self.keep_rt = False    # gleich folgt ein anderer Player: dem Dienst die Echtzeit-Priorität lassen
+        self.fresh = True       # 首次播放直接应用初值。
+        self.keep_rt = False    # 即将切换播放器时让服务保留实时优先级。
         self.fds = []
         if os.environ.get('ICONIX_CTL') == '1':
             try:
@@ -305,7 +301,7 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
     smartx_lock(dev)
     h, e = open_pcm(lib, dev, rate, latency_us, channels=channels)
     if not h and latency_us > 30000:
-        # Kanal nimmt den größeren Puffer nicht: mit dem kleinen
+        # 通道不接受较大缓冲，退回较小缓冲。
         h, e = open_pcm(lib, dev, rate, 30000, channels=channels)
     if not h:
         sys.stderr.write('alsa_play: %s (%s)\n' % (e, dev))
@@ -323,17 +319,14 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
     frame_bytes = 2 * channels
     chunk = 1024 * frame_bytes
     pending = b''
-    # Rückmeldung an engine.js: "P <gespielte Frames>" auf stdout. Damit schreibt der Dienst nur so viel vor,
-    # wie wirklich fehlt – ohne sie staute sich Ton in der Pipe (bis ~1 s Verzögerung).
-    # Gemeldet werden nur Frames des Dienstes: Die Stille, die dieses Skript selbst nachlegt (Start, Stocken), zählt
-    # nicht mit. Sonst hielte der Dienst jede nachgelegte Stille für gespielten eigenen Ton, schriebe entsprechend mehr
-    # nach – und die Verzögerung wüchse mit jedem Stocken um mindestens 10 ms, bis der Player neu startet.
+    # 通过标准输出向 engine.js 回报 P <已播放帧数>，让服务只补足所需数据。没有反馈时管道中可能积压约 1 秒的音频。
+    # 只计服务提供的帧，启动或欠载时脚本补入的静音不计。否则服务会多写音频，每次欠载使延迟增加至少 10 毫秒，直到播放器重新启动。
     total = 0
-    own = 0      # selbst nachgelegte Stille (Frames)
+    own = 0      # 脚本自行补入的静音帧数。
     delay = ctypes.c_long(0)
 
     def report():
-        # ALSA startet sonst erst bei vollem Puffer; ist der größer als der Vorlauf des Dienstes, bliebe es still
+        # ALSA 默认等待缓冲填满才启动。若缓冲大于服务预写量，会一直静音。
         if total > 0 and lib.snd_pcm_state(h) == SND_PCM_STATE_PREPARED:
             lib.snd_pcm_start(h)
         if lib.snd_pcm_delay(h, ctypes.byref(delay)) < 0:
@@ -342,18 +335,17 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
             os.write(1, ('P %d\n' % max(0, total - own - max(0, delay.value))).encode())
         except OSError:
             pass
-    # Schutz gegen Leerlaufen: Stockt der Dienst (Head Unit beim Hochfahren ausgelastet), spielt SmartX sonst den
-    # alten Inhalt seines Ringpuffers in Schleife ab - klingt wie ein Quietschen. Darum hier kurz vorher selbst
-    # Stille nachlegen. Wird als "underrun" gemeldet, damit der Dienst seinen Vorlauf vergrößert.
-    guard = max(1, rate * 12 // 1000)          # weniger als 12 ms im Puffer -> Stille nachlegen
-    fill_n = max(1, rate * 10 // 1000)         # je 10 ms
+    # 服务卡顿时，在缓冲读完前补入静音。否则 SmartX 会循环播放旧内容并产生尖叫声。
+    # 通过 underrun 告知服务加大预写量。
+    guard = max(1, rate * 12 // 1000)          # 缓冲剩余不足 12 毫秒就补入静音。
+    fill_n = max(1, rate * 10 // 1000)         # 每次补 10 毫秒。
     zeros = bytes(fill_n * frame_bytes)
     conceal = Conceal(rate, channels)
     gain = Gain(rate, channels)
     fd = sys.stdin.fileno()
     fills = 0
     stalled = False
-    # mit 20 ms Stille beginnen: SmartX hat dann sofort frische Daten statt alter Reste im Ringpuffer
+    # 首先写入 20 毫秒静音，避免读到 SmartX 环形缓冲中的旧数据。
     for _ in range(2):
         w = lib.snd_pcm_writei(h, zeros, fill_n)
         if w > 0:
@@ -380,9 +372,7 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
                         if w > 0:
                             total += w
                             own += w
-                            # je Stocken EINE Meldung (beim ersten Nachlegen), damit der Dienst jedes Mal
-                            # mitzählt und seinen Vorlauf vergrößert – auch nach vielen Aussetzern. War ohnehin
-                            # Stille (Motor aus, stummgeschaltet), hört man nichts: keine Meldung.
+                            # 每次卡顿只在第一次补帧时通知服务，以便累计欠载并增加预写量。发动机关闭或静音时无需上报。
                             if not stalled and conceal.audible():
                                 fills += 1
                                 sys.stderr.write('underrun!!! (Stille nachgelegt, #%d)\n' % fills)
@@ -414,7 +404,7 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
                         sys.stderr.write('alsa_play: write: %s\n' % err(lib, r))
                         sys.stderr.flush()
                         return 3
-                    # der Ton war weg: den Rest weich einblenden statt mit einem Sprung
+                    # 输出暂时中断后淡入余下内容，避免出现电平跳变。
                     conceal.start()
                     conceal.pos = conceal.fade
                     buf = buf[:off * frame_bytes] + conceal.join(buf[off * frame_bytes:])
@@ -436,13 +426,11 @@ class RingError(Exception):
 
 
 class Ring:
-    """Ringpuffer eines SmartX-Kanals im gemeinsamen Speicher (/dev/shm/smartx_<Kanal>_p_ringbuffer).
-
-    Aufbau laut Intels Quelltext (intel/AVB-AudioModules, IasAudioRingBufferReal.hpp): neun 32-Bit-Werte – Periode,
-    Perioden, Kanäle, (0), Lese-, Schreibposition, Format, Bytes je Wert, Füllstand –, vier Schalter und ein Zeiger auf die
-    Daten (relativ zu sich selbst). Die Kanäle liegen hintereinander (nicht verschachtelt).
-    Wo der Kopf in der Datei liegt, steht nirgends fest; er wird gesucht und nur genommen, wenn ALLES zusammenpasst
-    (und nur eine Stelle passt). Sonst fasst dieses Programm den Speicher nicht an."""
+    """
+    SmartX 通道在共享内存中的环形缓冲区（/dev/shm/smartx_<通道>_p_ringbuffer）。
+    Intel AVB-AudioModules 的 IasAudioRingBufferReal.hpp 定义了 9 个 32 位字段：周期大小、周期数、声道数、零值、读写位置、格式、采样字节数和填充量。另有 4 个标志位和相对数据指针。各声道连续存放。
+    缓冲头的位置不固定。只有唯一位置的全部字段均匹配才访问共享内存。
+    """
     HEAD = struct.Struct('<9I4Bq')
     FORMATS = {1: ('f', 4), 2: ('h', 2), 3: ('i', 4)}
 
@@ -491,7 +479,7 @@ class Ring:
             raise RingError('Name fehlt')
         out = []
         for off in range(0, self.size - self.HEAD.size, 8):
-            # schnell vorsortieren: die beiden Schalter "gemeinsam" und "fertig" stehen auf 1
+            # 先检查共享标志和就绪标志是否都为 1。
             if data[off + 36] != 1 or data[off + 37] != 1:
                 continue
             h = self.HEAD.unpack_from(data, off)
@@ -500,12 +488,12 @@ class Ring:
         return out
 
     def state(self):
-        """(lesen, schreiben, Füllstand) – oder RingError, wenn der Kopf nicht mehr stimmt (Kanal neu angelegt)."""
+        """返回读位置、写位置和填充量。通道重建导致缓冲头不匹配时抛出 RingError。"""
         for _ in range(8):
             h = self.HEAD.unpack_from(self.mm, self.off)
             if (h[0], h[1], h[2], h[6], h[7]) != self.static or h[4] >= self.frames or h[5] >= self.frames or h[8] > self.frames:
                 raise RingError('Kopf geändert')
-            # mitten in einer Änderung gelesen (Position schon neu, Füllstand noch alt)? noch einmal
+            # 位置和填充量可能在两次写入之间暂时不匹配，重新读取。
             if (h[5] - h[4] - h[8]) % self.frames == 0:
                 break
         return h[4], h[5], h[8]
@@ -527,9 +515,10 @@ class Ring:
 
 
 class Mixer:
-    """Addiert den Motorsound auf die Musik im Ringpuffer. Reicht der Platz nach oben nicht, gibt zuerst die Musik etwas
-    nach (höchstens auf DUCK_MIN), dann wird die Summe leiser geregelt – nichts wird abgeschnitten (das klänge wie Kratzen).
-    Alle Regler sind Verläufe über den Block und gelten für beide Seiten gleich."""
+    """
+    将声浪加入音乐缓冲。若混合后剩余幅度不足，先将音乐降至最多 DUCK_MIN，再降低混合信号以免削波。
+    增益按音频块平滑调整，左右声道使用同一增益。
+    """
     GAIN, TOP, DUCK_MIN, PARTS = 1.0, 30500.0, 0.75, 8
 
     def __init__(self, ring):
@@ -550,18 +539,18 @@ class Mixer:
             p[0:n - a] = src[a:]
 
     def _ramp(self, g0, g1):
-        """Verläufe je Teilstück: nach unten in den ersten beiden, nach oben über den ganzen Block."""
+        """分块构造增益曲线，前两段完成衰减，恢复则覆盖整块。"""
         k = self.PARTS
         if g1 < g0:
             return [(g0 + g1) * 0.5] + [g1] * (k - 1)
         return [g0 + (g1 - g0) * (i + 1) / k for i in range(k)]
 
     def _next(self, old, want, n, low):
-        # zurück in ~0,4 s
+        # 约 0.4 秒后恢复。
         return want if want < old else min(want, old + (1.0 - low) * n / 19200.0)
 
     def add(self, pos, stereo):
-        """stereo: Motorsound ab Frame pos des Ringpuffers (S16LE Stereo, 48 kHz)."""
+        """处理从环形缓冲帧 pos 开始的声浪，格式为 48 kHz 双声道 S16LE。"""
         n = len(stereo) // 4
         if not n:
             return
@@ -594,7 +583,7 @@ class Mixer:
             m4 = m if w == 4 else audioop.lin2lin(m, 2, 4)
             e4 = audioop.mul(audioop.lin2lin(e, 2, 4), 4, 0.5)
             m4 = b''.join(audioop.mul(m4[a * 4:b * 4], 4, 0.5 * g) for (a, b), g in zip(cuts, dg))
-            half.append(audioop.add(m4, e4, 4))          # halbe Höhe: kann nicht überlaufen
+            half.append(audioop.add(m4, e4, 4))          # 混合时保持一半幅度，避免溢出。
         peak = max(audioop.max(x, 4) for x in half) / 32768.0
         l0, l1 = self.lim, self._next(self.lim, min(1.0, self.TOP / peak) if peak > 0 else 1.0, n, 0.5)
         lg = self._ramp(l0, l1)
@@ -645,7 +634,7 @@ class Mixer:
 
 
 class Upsample:
-    """24 -> 48 kHz, S16LE Stereo: in C (audioop.ratecv), ohne audioop Zwischenwerte mit vier Punkten (-1, 9, 9, -1)/16."""
+    """将双声道 S16LE 从 24 kHz 转成 48 kHz。优先用 audioop.ratecv，否则用四点权重 (-1, 9, 9, -1) / 16 插值。"""
 
     def __init__(self, gain):
         self.gain, self.state, self.hist = gain, None, [[0.0] * 3, [0.0] * 3]
@@ -666,11 +655,11 @@ class Upsample:
 
 
 def cmd_mix(channel, rate=24000):
-    """Motorsound (S16LE Stereo, rate Hz, von stdin) in den Musikstrom eines SmartX-Kanals (48 kHz) mischen.
-
-    Dieses Programm öffnet den Kanal nicht: Der Besitzer (CarPlay) schreibt weiter seine Musik. Jede Musik, die neu
-    im Puffer steht, bekommt hier den Motorsound dazu, bevor SmartX sie liest (10 bis 20 ms später). Es braucht keine
-    Verbindung im Audiomanager – der Knopf bleibt bei der Musik, nichts wird abgesenkt oder unterbrochen."""
+    """
+    将标准输入的双声道 S16LE 声浪混入 48 kHz SmartX 音乐流。
+    由 CarPlay 等原进程继续写入音乐。脚本在 SmartX 读取新音乐前约 10～20 毫秒混入声浪。
+    该路径无需申请音频管理器连接，仍由旋钮控制音乐，音乐音量和播放状态不变。
+    """
     path = os.path.join(os.environ.get('ICONIX_SHM_DIR', '/dev/shm'), 'smartx_%s_p_ringbuffer' % channel)
     if rate != 24000:
         sys.stderr.write('alsa_play: mix: Rate %d\n' % rate)
@@ -690,11 +679,11 @@ def cmd_mix(channel, rate=24000):
     sys.stderr.flush()
     fd = sys.stdin.fileno()
     os.set_blocking(fd, False)
-    # Datenstrom vom Dienst (24 kHz): queue ab qpos; done = davon verbrauchte Frames
+    # 服务的 24 kHz 数据从队列的 qpos 读取，done 是累计消耗的帧数。
     queue, qpos, done, eof = bytearray(), 0, 0, False
     mixer, conceal, gain = Mixer(ring), Conceal(rate, 2), Gain(rate, 2)
     up = Upsample(mixer.GAIN)
-    ready = bytearray()             # schon mit 48 kHz, noch nicht gemischt (höchstens ein paar Frames)
+    ready = bytearray()             # 已转换成 48 kHz 但尚未混入的少量帧。
     wlast, moved, live = None, 0.0, False
     idle_at, replaced_at, reported = time.monotonic(), 0.0, -1
     fills, stalled, lates, closing = 0, False, 0, 0.0
@@ -711,7 +700,7 @@ def cmd_mix(channel, rate=24000):
             qpos = 0
 
     def take(k):
-        """k Frames des Dienstes; fehlen welche, weich überbrücken (Conceal) statt Stille mitten im Ton."""
+        """取服务的 k 帧。缺帧时由 Conceal 平滑续接，避免突然静音。"""
         nonlocal fills, stalled
         n = min(k, have())
         data = bytes(queue[qpos:qpos + n * 4])
@@ -731,7 +720,7 @@ def cmd_mix(channel, rate=24000):
         return gain.run(data)
 
     def frames48(n):
-        """n Frames mit 48 kHz (S16LE Stereo)."""
+        """返回 n 帧 48 kHz 双声道 S16LE。"""
         while len(ready) < n * 4:
             ready.extend(up.run(take((n * 4 - len(ready) + 7) // 8)))
         out = bytes(ready[:n * 4])
@@ -739,12 +728,12 @@ def cmd_mix(channel, rate=24000):
         return out
 
     first = False
-    # SmartX liest eine Periode (auch eine größere als die des Kanals) am Stück und rückt die Leseposition erst danach weiter
+    # SmartX 整批读取一个周期后才更新读位置，读取周期可能大于通道周期。
     guard = min(max(ring.period, 512), ring.frames // 2)
     poll = min(0.004, ring.period / 48000.0 / 2.0)
     try:
         while True:
-            # 1) was der Dienst geschickt hat
+            # 读取服务提交的音频。
             gain.poll()
             while not eof:
                 try:
@@ -757,12 +746,12 @@ def cmd_mix(channel, rate=24000):
                 queue += d
             now = time.monotonic()
             if eof:
-                # zu Ende: den Rest noch spielen und weich ausblenden, dann aufhören
+                # 结束前播放余下音频并淡出。
                 if not closing:
                     closing = now + 1.0
                 if not live or now > closing or (not have() and conceal.active and conceal.pos >= conceal.fade):
                     break
-            # 2) neue Musik im Puffer?
+            # 检查缓冲区是否有新的音乐。
             try:
                 r, w, lvl = ring.state()
                 if now - replaced_at > 0.5:
@@ -779,7 +768,7 @@ def cmd_mix(channel, rate=24000):
             if new:
                 if not live:
                     live = True
-                    # alter Ton von vor der Pause: verwerfen, mit dem neuesten weitermachen und einblenden
+                    # 丢弃暂停前残余音频，从最新数据开始淡入。
                     drop(max(0, have() - rate // 20 - ring.frames // 2))
                     del ready[:]
                     conceal.start()
@@ -787,15 +776,15 @@ def cmd_mix(channel, rate=24000):
                     stalled, first = True, True
                 moved, start = now, wlast
                 wlast = w
-                valid = min(new, lvl)                    # nur was noch ungelesen ist (nach einem Zurücksetzen auch weniger)
-                safe = max(0, lvl - guard)               # die vordersten Frames liest SmartX vielleicht gerade
+                valid = min(new, lvl)                    # 只混入尚未被读取的帧，缓冲重置后可能更少。
+                safe = max(0, lvl - guard)               # 队首帧可能正在被 SmartX 读取，预留保护区。
                 use = min(valid, safe)
                 lost = new - use
                 if lost:
-                    # zu spät dran: dieser Teil der Musik ist schon durch; den Motorsound dafür überspringen
+                    # 该段音乐已被读取，跳过对应的声浪。
                     if not first and valid == new:
                         frames48(lost)
-                        # danach weich einblenden
+                        # 恢复时平滑淡入。
                         conceal.start()
                         conceal.pos = conceal.fade
                     if not first and conceal.audible():
@@ -811,7 +800,7 @@ def cmd_mix(channel, rate=24000):
             elif live and now - moved > 0.3:
                 live = False
                 idle_at = now
-            # 3) Musik steht: den Ton des Dienstes in Echtzeit verwerfen, damit er weiterläuft und beim nächsten Stück frisch ist
+            # 音乐暂停时实时丢弃服务音频，使合成继续运行并在恢复时使用新鲜数据。
             if not live:
                 n = min(have(), int((now - idle_at) * rate))
                 if n > 0:
@@ -820,8 +809,7 @@ def cmd_mix(channel, rate=24000):
                 if now - idle_at > 0.5:
                     idle_at = now - 0.5
                 conceal.tail = array.array('h')
-            # 4) Rückmeldung: verbraucht, abzüglich was im Ringpuffer noch vor dem Lautsprecher steht (höchstens 20 ms: in
-            #    einem großen Puffer bliebe dem Dienst sonst kein Vorlauf mehr)
+            # 回报已消耗的帧数，扣除缓冲中待扬声器播放的部分。最多扣除 20 毫秒，避免大缓冲耗尽服务的预写余量。
             p = max(0, done - (min(lvl, 960) // 2 if live else 0))
             if p != reported:
                 reported = p
@@ -839,7 +827,7 @@ def cmd_mix(channel, rate=24000):
 
 
 def cmd_rings():
-    """Alle SmartX-/AVB-Ringpuffer: Aufbau und ob sich gerade etwas bewegt (nur lesen; für die Audio-Diagnose)."""
+    """只读列出 SmartX 和 AVB 环形缓冲结构及活动状态，供音频诊断使用。"""
     d = os.environ.get('ICONIX_SHM_DIR', '/dev/shm')
     out, open_ = [], []
     for n in sorted(os.listdir(d)):

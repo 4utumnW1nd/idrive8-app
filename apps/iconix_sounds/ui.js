@@ -4,7 +4,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  // 1600 × 520. The top 38 pixels belong to the kit, split view ends at x=1140.
+  // 画布为 1600 × 520，顶部 38 像素供运行库使用，分屏区域右界为 x=1140。
   const W = 1600, H = 520, OUTPUT_WINDOW_MS = 15000;
   const C = {
     bg:'#060e19', bg2:'#0a1320', panel:'#101e30', edge:'#27394e', text:'#f4f8fc',
@@ -22,10 +22,10 @@
 
   function box(key, act, arg, x, y, w, h) { return { key, act, arg, x, y, w, h, r: 9 }; }
 
-  // Home drawing, controller targets and the drag track use the same coordinates.
+  // 首页绘制、控制器目标和滑块拖动共用坐标。
   function homeBounds(place) {
     if (!place || !place.id8 || !place.full || !(place.scale > 0)) return null;
-    // Coordinates are relative to the existing logical origin, also used for touch.
+    // 以逻辑原点为基准，触摸坐标也采用同一原点。
     const min = Math.ceil((32 - place.ox) / place.scale);
     const max = Math.floor((place.w - 32 - place.ox) / place.scale);
     return max - min >= 1900 ? { min, max } : null;
@@ -253,7 +253,7 @@
     }
   }
 
-  var DIAG_LINES = 12;   // 126 + 11 * 27 = 423: über den Knöpfen (458)
+  var DIAG_LINES = 12;   // 第 11 行到 y=423，位于 y=458 的按钮上方。
   function hitsDiag(wide, details) {
     if (wide !== undefined) setWide(wide);
     var out = [{ key: 'diag-mode', act: 'diagMode', arg: null, x: X0, y: 458, w: 220, h: 46, r: 6 }];
@@ -274,7 +274,7 @@
   function translated(g, text) { return g.translate ? g.translate(text) : text; }
   var LIGHT = { ok: C.ok, wait: C.warn, bad: C.crit };
 
-  // s.diag = { model: diagnose.build(...), details: bool, lines: [...], page: 0 }
+  // 诊断对象包含诊断模型、详情开关、文本行和页码。
   function drawDiag(g, s) {
     var d = s.diag, b = hitsDiag(undefined, d.details), i;
     tile(g, X0 - 20, 46, X1 - X0 + 40, 468, 8, C.panel, C.edge);
@@ -289,7 +289,7 @@
     }
   }
 
-  // Übersicht: ein Satz zum Gesamtzustand, darunter sechs Karten (Ampelpunkt, Titel, Zustand, Tipp)
+  // 先显示整体状态，再显示六张含状态、标题和提示的卡片。
   function drawDiagCards(g, s, m) {
     var w = (X1 - X0 - 16) / 2, h = 92, y0 = 154, max = s.wide ? 50 : 28, i;
     g.rrect(X0, 110, X1 - X0, 36, 6, LIGHT[m.state]);
@@ -317,7 +317,7 @@
     var pages = Math.max(1, Math.ceil(d.lines.length / DIAG_LINES));
     var page = ((d.page || 0) % pages + pages) % pages;
     g.text('Seite ' + (page + 1) + '/' + pages, X1, 84, 20, C.dim, 'right', 'light');
-    var ls = d.lines.slice(page * DIAG_LINES, page * DIAG_LINES + DIAG_LINES), maxL = s.wide ? 102 : 66;   // passend zum Umbruch in main.js
+    var ls = d.lines.slice(page * DIAG_LINES, page * DIAG_LINES + DIAG_LINES), maxL = s.wide ? 102 : 66;   // 与 main.js 的换行规则配套。
     for (var i = 0; i < ls.length; i++) g.text(fit(g, cut(translated(g, ls[i]), maxL), 19, X1 - X0), X0, 126 + i * 27, 19, C.dim, 'left', 'light');
   }
 

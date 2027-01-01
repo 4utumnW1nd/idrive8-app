@@ -16,7 +16,7 @@ function kitGfx(c) {
     text: (s, x, y, size, col, align, weight) => c.text(t(s), x, y, size, col, { align: align || 'left', font: weight === 'light' ? 'light' : (weight ? 'bold' : 'label'), literal: true }),
     line: (xa, ya, xb, yb, w, col) => c.line(xa, ya, xb, yb, w, col),
     arc: (cx, cy, r, th, a0, a1, col) => {
-      // ui.js: Radiant ab 3 Uhr -> Kit: Grad ab 12 Uhr; über 360° hinaus in zwei Stücke teilen
+      // 将从三点钟起算的弧度转成从十二点钟起算的角度，越过 360° 时拆成两段。
       let d0 = a0 * RAD2DEG + 90, d1 = a1 * RAD2DEG + 90;
       while (d0 >= 360) { d0 -= 360; d1 -= 360; }
       if (d1 <= 360) c.arc(cx, cy, r - th, r, d0, d1, col);

@@ -1,13 +1,7 @@
 'use strict';
 /**
- * Sound Drive – Test des ganzen Audio-Dienstes (iconix-audiod.js) als eigener Prozess, über seinen Socket wie die App.
- *
- *   node kit/tools/test_daemon.js
- *
- * Der Dienst läuft in einem Temp-Ordner mit einem Python-Ersatz für alsa_play.py (spielt in Echtzeit ab, meldet
- * Frames). Geprüft: startet schnell, meldet Status, nimmt
- * Einstellungen und Fahrzeugdaten an, spielt, Testsound, Diagnose, kaputte Nachrichten
- * stören nicht, beendet sich sauber.
+ * 以独立进程运行 iconix-audiod.js，通过应用使用的 Socket 测试服务。运行 node kit/tools/test_daemon.js。
+ * 在临时目录中用可按实时速度回报帧数的 Python 脚本替代 alsa_play.py。验证启动、状态、接收设置和车况、播放、试听、诊断、忽略异常消息及正常退出。
  */
 const fs = require('fs');
 const os = require('os');
@@ -50,7 +44,7 @@ while True:
 function findPython() {
   if (process.env.ICONIX_PYTHON) return process.env.ICONIX_PYTHON;
   for (const n of ['python3', 'python']) {
-    try { if (/Python 3/.test(cp.execFileSync(n, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))) return n; } catch (e) { /* weiter */ }
+    try { if (/Python 3/.test(cp.execFileSync(n, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))) return n; } catch (e) { /* 继续查找。 */ }
   }
   return null;
 }
@@ -73,7 +67,7 @@ let client = null, rx = '';
 const send = (m) => client.write(JSON.stringify(m) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const last = () => statuses[statuses.length - 1] || {};
-// warten, bis cond() gilt (höchstens ms): der Python-Player startet je nach Rechner in 1-3 s
+// 等到 cond() 为真，至多 ms 毫秒。Python 播放器可能需 1～3 秒启动。
 async function waitFor(cond, ms) {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (cond()) return true; await sleep(50); }
@@ -102,7 +96,7 @@ async function connect() {
     rx += s; let i;
     while ((i = rx.indexOf('\n')) >= 0) {
       const line = rx.slice(0, i); rx = rx.slice(i + 1);
-      try { const m = JSON.parse(line); if (m.op === 'status') statuses.push(m); else if (m.op === 'diag') diags.push(m); } catch (e) { /* egal */ }
+      try { const m = JSON.parse(line); if (m.op === 'status') statuses.push(m); else if (m.op === 'diag') diags.push(m); } catch (e) { /* 忽略异常。 */ }
     }
   });
   await sleep(300);
@@ -111,7 +105,7 @@ async function connect() {
   ok(fs.existsSync(statusFile), 'Statusdatei geschrieben');
 
   send({ op: 'hello', id: 'test', version: '1' });
-  client.write('das ist kein JSON\n{"op":\n');           // kaputte Nachrichten
+  client.write('das ist kein JSON\n{"op":\n');           // 发送格式异常的消息。
   send({ op: 'config', cfg: { profile: 'turbo5', volume: 0.6, enabled: true, device: 'smartx:Media_Overlay_Converter_Source_CF_24_MONO' } });
   const feed = setInterval(() => send({ op: 'params', rpm: 2200, load: 0.4, speed: 70, overrun: false }), 40);
   await waitFor(() => last().playing && last().profile === 'turbo5' && last().outRate === 24000 && last().rt === 'ja', 8000);
@@ -135,7 +129,7 @@ async function connect() {
   ok(Date.now() - tKill < 3000, 'beendet sich sauber');
   ok(!/Fehler:|TypeError|ReferenceError/.test(out), 'keine Fehler im Protokoll');
   if (fails) console.log(out.split('\n').slice(-25).join('\n'));
-  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* egal */ }
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* 忽略异常。 */ }
   console.log(fails ? fails + ' Test(s) fehlgeschlagen' : 'Alle Dienst-Tests bestanden');
   process.exit(fails ? 1 : 0);
 })();

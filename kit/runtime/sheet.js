@@ -1,21 +1,9 @@
 'use strict';
 /**
- * sheet.js - pages the kit draws over an app's own page with the GPU renderer (full-screen
- * layout, mgu-render/1): the settings and cards such as the Service app's item details.
- *
- * A sheet is driven by the display (display.js openSheet):
- *   draw(r, t)  draw on r (a 1600 x 520 Recorder, the app's page coordinates); returns the touch
- *               targets [{ x, y, w, h, act }] (act(): what a tap does; 'close' closes the sheet)
- *   move(d)     controller knob: d clicks (+ = clockwise)
- *   press()     controller press; back(): tilt left. Both return 'close' to close the sheet.
- *   top()       (optional) the controller is at the sheet's top: pushed up, it goes to the header's tabs
- *   title       the header's text
- *
- *   listSheet(settings)     the app's settings: a row per setting, a list of values to pick from; opts.extra: the
- *                           app's own rows at the very bottom ({ label, value, open() -> a sheet shown in its place,
- *                           its Back / 'close' back to the settings })
- *   cardSheet(spec)         a card: title, rows of label and value, action buttons
- *   list(), pill()          the settings' scrolling rows and round buttons, for an app's own sheets
+ * Kit 通过 mgu-render/1 在全屏应用上方绘制设置和详情面板。
+ * display.js 的 openSheet 驱动面板。draw(r,t) 在 1600 × 520 逻辑坐标的 Recorder 上绘制，并返回 { x, y, w, h, act } 触摸目标，act() 返回 close 时关闭面板。
+ * move(d) 接收旋钮步数，顺时针为正。press() 按下，back() 向左，返回 close 即关闭。top() 可选，在焦点位于顶部时向上进入顶栏。title 为顶栏标题。
+ * listSheet 每个设置占一行，可提供 opts.extra 作为列表末尾的自定义项，open() 打开子面板，关闭后返回设置。cardSheet 显示标题、键值项和操作按钮。list()、pill() 可用于应用自定义面板。
  */
 const { withAlpha } = require('./canvas');
 const G = require('./gauges');
@@ -24,7 +12,7 @@ const { t: translate } = require('./i18n');
 const W = 1600, TOP = 46, BOTTOM = 512;
 const ROW_H = 66, GAP = 8;
 
-/* ---------------- drawing helpers ---------------- */
+/* 绘图辅助。 */
 function pill(r, t, x, y, w, h, label, on, opts) {
     const o = opts || {}, S = t.sel || t.accent;
     const c = o.color || S;
@@ -49,16 +37,14 @@ function fit(r, s, size, w, font) {
 }
 
 /**
- * A scrolling list of rows: rows = [{ label, value, kind: 'toggle'|'more'|'radio', on }].
- * Draws them from y0, keeps row `focus` in view (smooth), returns the rows' rects.
+ * 绘制可滚动的列表。行含 label、value、kind（toggle、more 或 radio）和 on，从 y0 开始，平滑滚动使焦点可见并返回各行矩形。
  */
 function list(r, t, key, rows, focus, y0, controller) {
-    // (r.extra: the page reaches lower on screen, display.js)
+    // r.extra 为 display.js 提供的额外可绘制高度。
     const S = t.sel || t.accent, bottom = BOTTOM + (r.extra || 0), H = bottom - y0;
     const total = rows.length * (ROW_H + GAP) - GAP;
     const fy = focus * (ROW_H + GAP);
-    // st.y: where the list should be; st.show: where it is drawn (glides there, follows a finger at once).
-    // The focused row is brought into view when the focus moves, so a finger can scroll it away.
+    // st.y 为目标滚动位置，st.show 为绘制位置。触摸立即跟随，焦点变化时平滑移入视野，手指可继续滚到焦点外。
     const st = list.scroll[key] || (list.scroll[key] = { y: 0, show: 0, focus: -1, drag: false });
     if (st.focus !== focus) {
         st.focus = focus;
@@ -90,7 +76,7 @@ function list(r, t, key, rows, focus, y0, controller) {
     });
     r.noclip();
     if (total > H) {
-        // scroll position
+        // 滚动位置。
         const bh = Math.max(40, H * H / total), by = y0 + (H - bh) * (sy / (total - H));
         r.roundRect(W - 22, by, 6, bh, 3, withAlpha('#ffffff', 0.3));
     }
@@ -98,11 +84,11 @@ function list(r, t, key, rows, focus, y0, controller) {
 }
 list.scroll = {};
 
-/* ---------------- settings ---------------- */
+/* 设置面板。 */
 function values(s, settings) {
     if (s.type === 'choice') return (s.options || []).map((o) => [o[0], o[1]]);
     if (s.type === 'number') {
-        // a value's text in the unit chosen (mgu.js Settings.numberText: "labels", "unitBy")
+        // 按所选单位显示数值，见 mgu.js Settings.numberText 的 labels 和 unitBy。
         const text = (v) => (settings && settings.numberText ? settings.numberText(s, v)
             : s.labels && s.labels[String(v)] !== undefined ? s.labels[String(v)] : String(v) + (s.unit ? ' ' + s.unit : ''));
         return (s.steps || []).map((v) => [v, text(v) + (s.markDefault && v === s.default ? ' (default)' : '')]);
@@ -110,14 +96,13 @@ function values(s, settings) {
     return null;
 }
 
-/** opts: { version (the app's, shown at the settings' top), extra (() => the app's own rows at the bottom) } */
+/** opts.version 为顶部显示的应用版本，opts.extra() 提供自定义行。 */
 function listSheet(settings, title, opts) {
     const version = opts && opts.version;
-    // the app's own rows after its settings (top level only): [{ label, value (text or () => text), open() }]
+    // 顶层设置之后追加自定义行，包含 label、value（文字或函数）和 open()。
     const extra = () => { try { return (opts && opts.extra && opts.extra()) || []; } catch (e) { return []; } };
     const valueOf = (x) => (typeof x.value === 'function' ? x.value() : x.value);
-    // the settings offered now (settings.shown: "hidden", "when"); those with one "group" are one row that
-    // opens their own list ({ group, items })
+    // settings.shown 按 hidden 和 when 决定当前条目，同一个 group 折叠成一行，打开后列出其中的 items。
     const offered = () => (settings.shown ? settings.schema.filter((s) => settings.shown(s)) : settings.schema.filter((s) => !s.hidden));
     const entries = (group) => {
         const out = [];
@@ -131,10 +116,10 @@ function listSheet(settings, title, opts) {
     };
     const sh = {
         title: title || 'Settings',
-        focus: 0, open: null, sub: 0,        // open: the setting whose values are listed
-        group: null, gfocus: 0,              // group: the group whose settings are listed (focus kept in gfocus)
-        controller: false,                  // the controller was used: show where it is
-        child: null,                         // an extra row's own sheet, shown in the settings' place
+        focus: 0, open: null, sub: 0,        // 当前正在显示候选值的设置。
+        group: null, gfocus: 0,              // 当前打开的设置组，组内焦点由 gfocus 保存。
+        controller: false,                  // 旋钮操作后显示焦点。
+        child: null,                         // 自定义项打开的子面板替代当前设置页。
         rows() {
             if (this.open) {
                 const cur = settings.get(this.open.key);
@@ -146,23 +131,21 @@ function listSheet(settings, title, opts) {
                     : { label: s.label, value: settings.display(s.key), kind: values(s) ? 'more' : null }));
         },
         draw(r, t) {
-            // (its taps through fromChild too, so its Back / 'close' comes back here)
-            // (a child that fails to draw is dropped, and the error goes to display.js's log: the settings come
-            // back on the next frame rather than a blank sheet)
+            // 子面板的触摸和关闭经 fromChild 返回。绘制出错时丢弃子面板并写 display.js 日志，下一帧回到设置。
             if (this.child) {
                 try { return (this.child.draw(r, t) || []).map((q) => Object.assign({}, q, { act: () => this.fromChild(q.act && q.act()) })); } catch (e) { this.child = null; throw e; }
             }
             r.clear(t.bg);
             const rows = this.rows();
-            // a switch that hid settings below the focus ("when"): the focus stays on the list
+            // 开关隐藏了焦点之后的选项时，把焦点留在列表有效范围内。
             if (!this.open) this.focus = Math.min(this.focus, rows.length - 1);
-            // the header's tab names the sheet; a value list names its setting here
+            // 顶栏显示面板名，候选值列表额外显示其设置名。
             if (this.open || this.group) r.text(this.open ? this.open.label : this.group, 44, TOP + 40, 32, t.text, { font: 'bold' });
             else if (version) r.text('Version ' + version, 44, TOP + 38, 24, t.dim);
             const targets = [];
-            // Back (a value list) / Done (the settings): top right
+            // 右上角在值列表中为返回，在设置页为完成。
             const bw = 150, bx = W - 40 - bw, by = TOP + 8;
-            // (the controller reaches it turning up from the first row: place -1)
+            // 从第一行向上转可到达该按钮，索引为 -1。
             pill(r, t, bx, by, bw, 46, this.open || this.group ? 'Back' : 'Done', this.controller && (this.open ? this.sub : this.focus) === -1);
             targets.push({ x: bx - 10, y: by - 6, w: bw + 20, h: 58, act: () => this.back() });
             const rects = list(r, t, this.key(), rows, this.open ? this.sub : this.focus, TOP + 74, this.controller);
@@ -170,16 +153,16 @@ function listSheet(settings, title, opts) {
             return targets;
         },
         key() { return this.open ? 'v_' + this.open.key : this.group ? 'g_' + this.group : 'settings'; },
-        /** the controller is on Done / Back: pushed up from here it goes to the header's tabs */
+        /** 旋钮位于完成或返回时，向上推进入顶栏选项卡。 */
         top() { if (this.child) return this.child.top ? this.child.top() : false; return (this.open ? this.sub : this.focus) === -1; },
-        /** touch: the list moved by dy (px, + = further down the list) while the finger is on it */
+        /** 手指在列表上移动 dy 像素，正值使列表滚向下方内容。 */
         scroll(dy) {
             if (this.child) { if (this.child.scroll) this.child.scroll(dy); return; }
             const st = list.scroll[this.key()];
             if (st) { st.y += dy; st.drag = true; }
         },
         release() { if (this.child) { if (this.child.release) this.child.release(); return; } const st = list.scroll[this.key()]; if (st) st.drag = false; },
-        /** what the child sheet's press / back / tap returned: its 'close' brings the settings back */
+        /** 子面板 press、back 或触摸返回 close 时回到设置。 */
         fromChild(res) { return Promise.resolve(res).then((v) => { if (v === 'close') this.child = null; return null; }); },
         move(d) {
             if (this.child) { this.child.move(d); return; }
@@ -203,7 +186,7 @@ function listSheet(settings, title, opts) {
             }
             const s = entries(this.group)[this.focus];
             if (!s) return null;
-            // (an open() that throws leaves the settings as they are; display.js logs it)
+            // open() 抛错时继续显示现有设置，由 display.js 记录错误。
             if (s.extra) { const c = s.extra.open && s.extra.open(); if (c) this.child = c; return null; }
             if (s.group && !s.key) { this.group = s.group; this.gfocus = this.focus; this.focus = 0; return null; }
             if (s.type === 'bool') settings.set(s.key, !settings.get(s.key));
@@ -223,11 +206,9 @@ function listSheet(settings, title, opts) {
     return sh;
 }
 
-/* ---------------- card ---------------- */
+/* 卡片面板。 */
 /**
- * spec: { title, heading, subtitle, color, rows: [[label, value]], note, actions: [{ label, run, color, primary }] }
- * (rows / note / actions may be functions, read on each frame). An action's run() may return
- * 'close' (or a promise of it).
+ * spec 含 title、heading、subtitle、color、rows、note 和 actions。rows、note、actions 可为每帧调用的函数。操作的 run() 可同步或异步返回 close。
  */
 function cardSheet(spec) {
     const get = (k) => (typeof spec[k] === 'function' ? spec[k]() : spec[k]);
@@ -246,11 +227,11 @@ function cardSheet(spec) {
             r.text(fit(r, get('heading') || '', 40, w - 260, 'bold'), x + 44, y + 64, 40, t.text, { font: 'bold' });
             const sub = get('subtitle');
             if (sub) r.text(fit(r, sub, 24, w - 90), x + 44, y + 102, 24, accent);
-            // close: top right
+            // 右上角的关闭按钮。
             const cw = 150, cx = x + w - cw - 24, cy = y + 24;
             pill(r, t, cx, cy, cw, 46, 'Close', this.controller && this.focus === -1);
             targets.push({ x: cx - 10, y: cy - 6, w: cw + 20, h: 58, act: () => 'close' });
-            // label / value tiles
+            // 标签和值的卡片。
             const rows = (get('rows') || []).filter(Boolean);
             const tw = (w - 88 - (rows.length - 1) * 20) / Math.max(1, rows.length), ty = y + 136, th = 132;
             rows.forEach((rw, i) => {
@@ -261,13 +242,13 @@ function cardSheet(spec) {
             });
             const note = get('note');
             if (note) r.text(fit(r, note, 24, w - 88), x + 44, ty + th + 50, 24, t.dim);
-            // actions: bottom right
+            // 右下方的操作按钮。
             let ax = x + w - 24;
             const ay = y + h - 24 - 58;
             for (let i = actions.length - 1; i >= 0; i--) {
                 const a = actions[i], aw = Math.max(200, r.textWidth(a.label, 24, { font: 'bold' }) + 80);
                 ax -= aw;
-                pill(r, t, ax, ay, aw, 58, a.label, this.controller ? i === this.focus : !!a.primary, { color: a.color });   // (-1: Close)
+                pill(r, t, ax, ay, aw, 58, a.label, this.controller ? i === this.focus : !!a.primary, { color: a.color });   // 索引 -1 表示关闭。
                 targets.push({ x: ax, y: ay, w: aw, h: 58, act: () => a.run && a.run() });
                 ax -= 20;
             }
@@ -276,7 +257,7 @@ function cardSheet(spec) {
         move(d) {
             this.controller = true;
             const n = (get('actions') || []).length;
-            this.focus = Math.max(-1, Math.min(n - 1, this.focus + d));     // -1: Close
+            this.focus = Math.max(-1, Math.min(n - 1, this.focus + d));     // 索引 -1 表示关闭。
         },
         press() {
             this.controller = true;
@@ -285,7 +266,7 @@ function cardSheet(spec) {
             return a && a.run ? a.run() : null;
         },
         back() { return 'close'; },
-        /** on Close: pushed up, the controller goes to the header's tabs */
+        /** 焦点在关闭按钮时，上推旋钮进入顶栏选项卡。 */
         top() { return this.focus === -1; },
     };
     return sh;

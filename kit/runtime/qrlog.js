@@ -1,18 +1,8 @@
 'use strict';
 /**
- * qrlog.js - Settings > QR log: the app's recent log as QR codes on screen, for a phone photo. Someone without
- * SSH can send the photos with an issue; kit/tools/qrlog_decode.py turns them back into the log.
- *
- * A code: a text line "MGULOG2 d<dictionary> <app> <version> <page>/<pages>" and a newline, then that page's lines
- * compressed (raw deflate with a preset dictionary of the apps' log words, qrlog-dict-<n>.txt). In a page a line's
- * time is "+<seconds> " after the line before (the first keeps hh:mm:ss). Each page compressed on its own: any photo
- * reads without the others. A phone's QR reader shows the first line, then gibberish.
- *
- *   pages(text, size, head)  the log cut into codes' worth of whole lines, the newest on page 1: [Buffer]
- *   logText(file)            the log made short: times without the date, stack lines left out, a VIN masked
- *   qrLogSheet(opts)         the sheet (sheet.js): { file, app, version } -> a page with the code, page and size buttons
- *
- * Sizes: the same version for every page of one size, so the code stays the same size while paging.
+ * 在设置中用二维码显示最近日志。没有 SSH 的用户可拍照，kit/tools/qrlog_decode.py 可将照片还原成日志。
+ * 每页先写 MGULOG2 d<字典> <应用> <版本> <当前页>/<总页数>，换行后是使用 qrlog-dict-<n>.txt 的原始 DEFLATE 数据。首行保留完整时间，后续行用 +秒数 表示相对时间。每页独立压缩，可单独扫描。
+ * pages 返回从最新日志切出的 Buffer 数组，logText 缩短日志并遮盖 VIN，qrLogSheet 构造浏览页面。同一选定大小的各页使用相同二维码版本。
  */
 const fs = require('fs');
 const path = require('path');
@@ -21,26 +11,23 @@ const qr = require('./qr');
 const { pill, TOP } = require('./sheet');
 
 const SIZES = {
-    // (on the car's 1920 x 720 screen: about 6, 5 and 3 screen pixels a module; version 23 is left out, a common
-    // reader library reads it wrong)
-    large: { version: 15, label: 'Large' },           // 77 modules: easiest to scan, least text per code
-    medium: { version: 20, label: 'Medium' },         // 97
-    small: { version: 30, label: 'Small' },           // 137: the most text, needs a steady photo
+    // 在 1920 × 720 车机上，模块约为 6、5、3 个像素。跳过常用扫码库会误读的版本 23。
+    large: { version: 15, label: 'Large' },           // 77 模块，最容易扫描但容量最少。
+    medium: { version: 20, label: 'Medium' },         // 97 模块。
+    small: { version: 30, label: 'Small' },           // 137 模块，容量最多，拍照需清晰稳定。
 };
 const ORDER = ['large', 'medium', 'small'];
-// the compression dictionary (kit/tools/qrlog_dict.js); a published one never changes, a new one gets the next number
+// 压缩字典由 kit/tools/qrlog_dict.js 生成。已发布字典保持稳定，新字典使用下一个编号。
 const DICT = 1;
 let dict = null;
 function dictionary() {
     if (dict === null) { try { dict = fs.readFileSync(path.join(__dirname, 'qrlog-dict-' + DICT + '.txt')); } catch (e) { dict = false; } }
     return dict || null;
 }
-// TAIL_BYTES: how much of the file's end is read. 128 kB was too little: BMW's SDK writes long dumps over many lines
-// with some errors (left out here) that filled the end, and the codes kept only a few lines (m_cluster 1.9.0: 17 lines,
-// one page). Still at most MAX_PAGES pages.
+// TAIL_BYTES 指定读取文件末尾的字节数。128 kB 曾被 BMW SDK 多行转储占满，m_cluster 1.9.0 因此只保留 17 行。页数仍受 MAX_PAGES 限制。
 const MAX_PAGES = 8, LINE_MAX = 300, SDK_MAX = 160, TAIL_BYTES = 512 * 1024;
 
-/** The log made short for the codes: the last TAIL_BYTES, times as hh:mm:ss, stack and noise lines left out. */
+/** 截取末尾 TAIL_BYTES，保留时分秒，去除堆栈和噪声行。 */
 function logText(file) {
     let raw = '';
     try {
@@ -48,28 +35,27 @@ function logText(file) {
         fs.readSync(fd, buf, 0, n, st.size - n);
         fs.closeSync(fd);
         raw = buf.toString('utf8');
-        if (n < st.size) raw = raw.slice(raw.indexOf('\n') + 1);          // a whole first line
+        if (n < st.size) raw = raw.slice(raw.indexOf('\n') + 1);          // 跳到首个完整行。
     } catch (e) { return ''; }
     let day = '', last = null;
     const out = [];
     raw.split('\n').forEach((l) => {
         const m = /^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)\.\d+Z (\w+) (.*)$/.exec(l);
-        if (!m) return;                                    // stack lines and wrapped SDK dumps
-        if (/^(loop MAIN|display: \d)/.test(m[4])) return; // frame-rate lines
-        // BMW's SDK: its errors only, cut short (they run to whole stack dumps); its warnings and info left out
+        if (!m) return;                                    // 堆栈行或 SDK 转储续行。
+        if (/^(loop MAIN|display: \d)/.test(m[4])) return; // 过滤帧率记录。截短 BMW SDK 错误转储，忽略警告和信息。
         if (/^SDK_/.test(m[3]) && m[3] !== 'SDK_ERROR') return;
         const msg = m[4].slice(0, m[3] === 'SDK_ERROR' ? SDK_MAX : LINE_MAX);
-        if (msg === last) return;                          // the same line again
+        if (msg === last) return;                          // 跳过重复行。
         last = msg;
         if (m[1] !== day) { day = m[1]; out.push('-- ' + day + ' (UTC)'); }
         const lvl = m[3] === 'INFO' ? '' : m[3] + ' ';
         out.push(m[2] + ' ' + lvl + msg);
     });
-    // a VIN (17 characters, no I O Q) is not needed to read a log
+    // VIN 为 17 字符且不含 I、O、Q，读日志无需真实 VIN。
     return out.join('\n').replace(/\b[A-HJ-NPR-Z0-9]{17}\b/g, '<VIN>');
 }
 
-/** A page's lines with each time after the first as "+<seconds>" since the line before (a step back: the time again). */
+/** 使用上一个时间和当前的差值表示相对秒数，遇时间回拨时重新输出完整时间。 */
 function relTimes(lines) {
     let last = null;
     return lines.map((l) => {
@@ -84,29 +70,27 @@ const pack = (lines) => {
     const d = dictionary(), o = d ? { level: 9, dictionary: d } : { level: 9 };
     return zlib.deflateRawSync(Buffer.from(relTimes(lines).join('\n'), 'utf8'), o);
 };
-// (no dictionary file: "d0", plain deflate, still read by the decoder)
+// 无字典文件时用 d0 和普通 DEFLATE，解码器也支持。
 const magic = () => 'MGULOG2 d' + (dictionary() ? DICT : 0);
 
 /**
- * The log cut into pages, each the most whole lines whose compressed size fits the size's code, from the newest back:
- * page 1 has the newest lines (oldest first within a page), and the oldest are left out when they don't all fit in
- * MAX_PAGES. -> [Buffer] (header line + deflate)
+ * 从最新内容开始按压缩后容量切分完整日志行。第一页最新，页内按时间正序，超出 MAX_PAGES 时丢弃最旧数据。返回带标头和 DEFLATE 的 Buffer 数组。
  */
 function pages(text, size, head) {
     const cap = qr.capacity(SIZES[size].version, 'L');
     const top = (n, of) => magic() + ' ' + String(head || 'app').replace(/\s+/g, ' ').trim() + ' ' + n + '/' + of + '\n';
     const room = cap - Buffer.byteLength(top(MAX_PAGES, MAX_PAGES));
     const lines = String(text || '').split('\n').filter((l) => l.length);
-    // each page starts with its day (the "-- date" line before its first line), so every page reads alone
+    // 每页添加首条日志之前的日期行，方便独立读取。
     const days = [];
     lines.forEach((l, i) => { days[i] = /^-- /.test(l) ? null : (i && (/^-- /.test(lines[i - 1]) ? lines[i - 1] : days[i - 1])) || null; });
     const part = (a, b) => (days[a] ? [days[a]] : []).concat(lines.slice(a, b));
     const rev = [];
     let end = lines.length;
     while (end > 0 && rev.length < MAX_PAGES) {
-        // the most lines ending at `end` that fit (binary search: compressed size grows with the lines)
+        // 用二分搜索寻找以 end 为末尾且压缩后能放进当前页的最多行数。
         let lo = 1, hi = end;
-        if (pack(part(end - 1, end)).length > room) { end--; continue; }   // one line too long alone: left out
+        if (pack(part(end - 1, end)).length > room) { end--; continue; }   // 跳过单独占一页也超长的行。
         while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
             if (pack(part(end - mid, end)).length <= room) lo = mid; else hi = mid - 1;
@@ -119,16 +103,16 @@ function pages(text, size, head) {
     return list.map((z, i) => Buffer.concat([Buffer.from(top(i + 1, list.length), 'utf8'), z]));
 }
 
-/** The settings' QR log sheet. opts: { file (the app's log), app (its id), version, settings (for the size) } */
+/** 设置中的 QR 日志面板接收日志文件、应用标识、版本和保存尺寸所用的 settings。 */
 function qrLogSheet(opts) {
     const o = opts || {};
-    const st = { size: 'medium', page: 0, list: null, codes: {} };      // Medium each time it opens
+    const st = { size: 'medium', page: 0, list: null, codes: {} };      // 每次打开时默认使用中等尺寸。
     const load = () => {
         st.list = pages(logText(o.file), st.size, (o.app || 'app') + ' ' + (o.version || ''));
         st.page = Math.min(st.page, st.list.length - 1);
         st.codes = {};
     };
-    // the buttons, in the controller's order: turning moves along them, pressing uses one (Next first)
+    // 按旋钮焦点顺序存放按钮。旋转切换，按下使用，默认先选下一页。
     const BUTTONS = [
         { id: 'prev', label: () => 'Previous', run: () => { turn(-1); return null; } },
         { id: 'next', label: () => 'Next', run: () => { turn(1); return null; } },
@@ -149,12 +133,11 @@ function qrLogSheet(opts) {
         draw(r, t) {
             r.clear(t.bg);
             const targets = [], bottom = 512 + (r.extra || 0) - 6;
-            // the code: as big as the page allows, black on white with its quiet zone (4 modules). Each module a whole
-            // number of screen pixels (sc: screen pixels a page pixel), so no seams between the rows to trip a reader.
+            // 尽量画大二维码，黑字白底并留四个模块的静区。每个模块取整数屏幕像素避免细缝影响识别。
             const q = code(st.page), box = bottom - (TOP + 4), sc = r.textScale || 1, n = q.size + 8;
             const dev = Math.max(1, Math.floor(box * sc / n)), side = dev * n / sc;
             const ox = Math.round((40 + (box - side) / 2) * sc), oy = Math.round((TOP + 4 + (box - side) / 2) * sc);
-            const at = (o, k) => (o + k * dev) / sc;       // module edge k (with the quiet zone) in page pixels
+            const at = (o, k) => (o + k * dev) / sc;       // 含静区的模块边缘 k，单位为页面像素。
             const x0 = 40;
             r.fillRect(at(ox, 0), at(oy, 0), side, side, '#ffffff');
             for (let y = 0; y < q.size; y++) {
@@ -166,14 +149,14 @@ function qrLogSheet(opts) {
                     x = e;
                 }
             }
-            // the text and the buttons on the right
+            // 右侧的文字和按钮。
             const tx = x0 + box + 50, tw = 1600 - 40 - tx;
             r.text('QR log', tx, TOP + 46, 34, t.text, { font: 'bold' });
             r.text('Page ' + (st.page + 1) + ' of ' + st.list.length, tx, TOP + 92, 26, t.text);
             const help = ['Take a photo of every page and add', 'the photos to your issue on GitHub.', 'The newest lines are on page 1.'];
-            // (a phone's QR reader shows gibberish after the first line: the log is compressed, we decode the photos)
+            // 扫码应用可读首行，剩余压缩数据须由日志解码器解析。
             help.forEach((h, i) => r.text(h, tx, TOP + 138 + i * 32, 22, t.dim));
-            // the buttons: the controller's one lit (Next until the controller moves it)
+            // 高亮旋钮当前按钮，移动前默认选中下一页。
             const by = TOP + 250, bw = Math.floor((tw - 16) / 2), sy = by + 68, ky = sy + 68;
             const place = { prev: [tx, by, bw], next: [tx + bw + 16, by, bw], size: [tx, sy, bw], refresh: [tx + bw + 16, sy, bw], back: [tx, ky, tw] };
             BUTTONS.forEach((b, i) => {
@@ -185,8 +168,7 @@ function qrLogSheet(opts) {
                 tx, Math.min(bottom - 8, ky + 92), 20, t.dim);
             return targets;
         },
-        // the controller: turning (or pushing up / down) moves along the buttons, pressing uses the lit one, left goes
-        // back; pushed up from the first button: the header's tabs
+        // 转动或向上下推旋钮可切换，按下使用，向左返回。在首个按钮向上推可进入顶栏。
         move(d) { st.focus = Math.max(0, Math.min(BUTTONS.length - 1, st.focus + (d > 0 ? 1 : -1))); },
         press() { return BUTTONS[st.focus].run(); },
         back() { return 'close'; },

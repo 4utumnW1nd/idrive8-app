@@ -1,38 +1,9 @@
 'use strict';
 /**
- * gauges.js - render templates for kit dashboards. Every template draws onto a frame surface
- * (ctx.canvas(), a record.js Recorder) with a theme from themes.js; the frame then goes to
- * the GPU renderer (60 fps) or, without it, to the software canvas.
- *
- *   panel      OEM (G20 / MGU7) widget chrome: tricolour stripe, title
- *   radial     270-degree dial with ticks, numbers, value arc, peak marker, digital value
- *   needle     classic analogue dial with a needle
- *   ring       progress ring with a value in the middle
- *   bar        OEM bar gauge: slanted track, fill, peak hold, scale
- *   segBar     segmented tach bar (Redline style) in a panel
- *   stat       stat tile: big value, unit, history trace
- *   readout    label + big value + unit (no panel)
- *   shiftLights  row of shift lights filling towards the shift point, strobing above it
- *   gear       big gear / selector indicator
- *   chart      axes, grid, labels and line series (with optional fill)
- *   table      header row + rows of columns
- *   pill       rounded status label
- *   tyres      top-down tyre map
- *   gmeter     friction circle with a fading trail
- *   frame      the page tabs (G20 style): on the full-screen layout they move up into the
- *              header in the HMI's title strip, otherwise a slim tab bar along the top
- *   header     full-screen header: app name, page tabs, badges (drawn by the display)
- *   menuBar    the button bar: 'slim' (full-screen layout, 48 px) or 'standard' (HMI size)
- *
- * Value objects: { value, min, max, label, unit, decimals, peak, zones }
- *   zones = [{ from, to, color: 'warn'|'crit'|'cold'|'#hex' }] colour the live arc/bar when the
- *   value is inside them; tintOnly: true only marks the zone on the gauge rim. g.color = base
- *   colour (theme key or #hex). value === null/undefined renders as "--" (no data).
- *
- * Smooth motion: dials, bars and the g-meter glide to new values (critically damped spring,
- * evaluated every frame) instead of jumping at the rate the car sends data. Digital numbers
- * show the real value. g.smooth = false turns it off; a number sets the response (default 16:
- * ~0.3 s to settle). Apps can use smooth(key, value) for their own drawings.
+ * Kit 仪表页绘制模板。应用用 ctx.canvas() 的 Recorder 和 themes.js 的主题画一帧，送 GPU 或软件画布。
+ * panel：原厂 G20/MGU7 风格卡片。radial：270° 刻度环、数值弧和峰值。needle：指针表。ring：进度环。bar：倾斜条形仪表。segBar：分段转速条。stat 和 readout：数值卡片和纯文字读数。shiftLights：换挡灯。gear：挡位。chart、table、pill：图表、表格和状态。tyres、gmeter：轮胎图和加速度圆。frame、header、menuBar：页面选项卡、顶栏和按钮栏。
+ * 值对象包含 value、min、max、label、unit、decimals、peak、zones。zones 用 from、to、color 定义数值区间，tintOnly 只给边缘着色。g.color 可用主题键或十六进制颜色。无值显示 --。
+ * 表盘、进度条和加速度点以临界阻尼弹簧逐帧平滑，数字保留实测值。g.smooth=false 关闭，数值可调响应，默认 16，约 0.3 秒稳定。自定义绘制可调用 smooth(key,value)。
  */
 const { mix, ramp, withAlpha } = require('./canvas');
 const { makeLayer, dropLayer } = require('./record');
@@ -43,11 +14,10 @@ const isNum = (x) => typeof x === 'number' && isFinite(x);
 const fmt = (v, d) => (isNum(v) ? v.toFixed(d || 0) : '--');
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
-/* ---------------- smoothing ---------------- */
+/* 平滑处理。 */
 const springs = new Map();
 /**
- * Value of `key` gliding towards `target` (critically damped spring). w = response (1/s).
- * Returns target itself for null / non-numbers and after a pause of over 0.5 s.
+ * 以临界阻尼弹簧将 key 对应的值移至 target。w 为每秒响应速率。空值、非数字或中断超过 0.5 秒时直接返回 target。
  */
 function smooth(key, target, w) {
     if (!isNum(target)) { springs.delete(key); return target; }
@@ -67,9 +37,7 @@ function smooth(key, target, w) {
     return s.x;
 }
 /**
- * A readout that changes at most every `ms` (default 200 = 5 times a second, like the OEM
- * cluster's speed): the value of `key` sampled then and held in between. At 60 fps a number
- * that follows every sample flickers.
+ * 读数每 ms 毫秒最多更新一次，默认 200 毫秒。两次采样间保持值，避免 60 帧每秒时数字闪动。
  */
 const holds = new Map();
 function hold(key, value, ms) {
@@ -81,14 +49,12 @@ function hold(key, value, ms) {
 }
 const sm = (g, key, v) => (g.smooth === false ? v : smooth(key, v, typeof g.smooth === 'number' ? g.smooth : 16));
 
-/* ---------------- layer cache ---------------- */
+/* 图层缓存。 */
 /*
- * Static parts of a widget (card, dial track / ticks / numbers) are recorded once as a layer;
- * the renderer draws a layer into a texture once and then reuses it every frame. Least
- * recently used layers are dropped beyond 120.
+ * 控件静态部分录制到图层，渲染成纹理后逐帧复用。超过 120 个时淘汰最近最少使用的层。
  */
 const layers = new Map();
-let layerDrop = null;                 // set by the display: tell the renderer a layer is gone
+let layerDrop = null;                 // 由显示模块通知渲染器某图层已清除。
 function layer(key, w, h, draw, textScale) {
     key = key + '|' + (textScale || 1) + '|' + getLanguage();
     let L = layers.get(key);
@@ -104,7 +70,7 @@ function layer(key, w, h, draw, textScale) {
 }
 function onLayerDrop(fn) { layerDrop = fn; }
 
-/** Colour of value v: the zone it falls in, else `base` (default accent). */
+/** 按 v 所处区间取色，其他情况用 base，默认强调色。 */
 function zoneColor(t, g, v, base) {
     let c = base || t.accent;
     for (const z of g.zones || []) {
@@ -114,12 +80,11 @@ function zoneColor(t, g, v, base) {
 }
 const col = (t, c, dflt) => (c ? t[c] || c : dflt);
 
-/* ---------------- panel ---------------- */
-/** Widget chrome in the OEM (G20 / MGU7) style; cached as a layer. Returns the rect drawn: { x, y, w, h }. */
+/* 仪表卡片。 */
+/** 缓存 G20/MGU7 风格控件外观，返回绘制位置 x、y、w、h。 */
 function panel(cv, t, x, y, w, h, title) { return box(cv, t, x, y, w, stretch(cv, y, h), title); }
 /**
- * Height of a panel at y: one down to the page's bottom goes on down to the screen's where there is room
- * (cv.extra: display.js). (read only then: a page whose panels all end higher up is centred in the room instead)
+ * 位于页面底部的卡片可按 cv.extra 延伸到屏幕底部。若卡片都较高，则内容在可用范围内居中。
  */
 function stretch(cv, y, h) { return y + h >= 500 && cv.extra ? h + cv.extra : h; }
 function box(cv, t, x, y, w, h, title) {
@@ -128,12 +93,10 @@ function box(cv, t, x, y, w, h, title) {
     cv.blit(L, x, y);
     return { x, y, w, h };
 }
-/** px between a panel's bottom and its last line (the lowest drawn pixel): the same in every panel. */
+/** 卡片底边到最后一行绘制像素的距离，各卡片一致。 */
 const MARGIN = 22;
 function drawPanel(cv, t, x, y, w, h, title) {
-    // flat light grey overlay; top: a short bold bar in the theme's stripe colours (M tricolour:
-    // light blue, dark blue, red; the last part with an angled end), then a thin white line;
-    // large white title in normal case
+    // 浅灰色底。顶部是主题宽色条，M 三色由浅蓝、深蓝、红组成，末端倾斜。其后接白色细线和大号白色标题。
     cv.fillRect(x, y, w, h, withAlpha('#b4bccc', 0.07));
     const st = t.stripes || [t.accent], BW = 78, gap = 3, sw = (BW - gap * (st.length - 1)) / st.length;
     st.forEach((c, i) => {
@@ -145,8 +108,8 @@ function drawPanel(cv, t, x, y, w, h, title) {
     if (title) cv.text(String(title), x + 18, y + 42, 26, t.text, { font: 'bold' });
 }
 
-/* ---------------- radial dial ---------------- */
-/** 270-degree radial gauge centred at (cx, cy). */
+/* 弧形仪表。 */
+/** 以 (cx, cy) 为中心画 270° 仪表。 */
 function radial(cv, t, cx, cy, r, g) {
     const min = g.min || 0, max = g.max == null ? 100 : g.max;
     const v = g.value, sv = sm(g, 'radial|' + cx + '|' + cy, v);
@@ -181,7 +144,7 @@ function radialStatic(cv, t, cx, cy, r, g, min, max, thick) {
 }
 function radialLive(cv, t, cx, cy, r, g, min, max, thick, v, sv, f) {
     const a0 = -135, a1 = 135;
-    // live arc: the hot ramp (theme colour -> red at the limit), or a zone's colour inside one
+    // 数值弧用主题至红色的热区渐变，落入指定区间时用区间颜色。
     let c = zoneColor(t, g, sv, g.color ? t[g.color] || g.color : undefined);
     const hot = g.hot !== false && (t.hotRamp || t.ramp);
     const limA = a0 + clamp(((g.limit == null ? max : g.limit) - min) / (max - min), 0.05, 1) * 270;
@@ -204,10 +167,9 @@ function radialLive(cv, t, cx, cy, r, g, min, max, thick, v, sv, f) {
     if (isNum(g.peak) && g.showPeak !== false) cv.text('PEAK ' + fmt(g.peak, g.decimals), cx, cy + r * 0.82 + 32, 22, t.accent2, { align: 'center', font: 'label', spacing: 1 });
 }
 
-/* ---------------- needle dial ---------------- */
+/* 指针仪表。 */
 /**
- * Analogue dial with a needle (240 degrees). g = value object + { redFrom } (red scale from
- * there), { div } for the numbers (1000 for rpm x1000).
+ * 240° 传统指针表。redFrom 指定红区起点，div 控制刻度除数，转速千转单位时为 1000。
  */
 function needle(cv, t, cx, cy, r, g) {
     const min = g.min || 0, max = g.max == null ? 100 : g.max, A0 = -120, SPAN = 240;
@@ -241,8 +203,8 @@ function needle(cv, t, cx, cy, r, g) {
     if (g.unit) cv.text(g.unit, cx, cy + r * 0.72 + 26, 20, t.dim, { align: 'center' });
 }
 
-/* ---------------- ring ---------------- */
-/** Progress ring: g = { value, min, max, label, unit, decimals, color, text (instead of the value) }. */
+/* 进度环。 */
+/** 进度环接收 value、min、max、label、unit、decimals、color，也可用 text 替代数值。 */
 function ring(cv, t, cx, cy, r, g) {
     const min = g.min || 0, max = g.max == null ? 100 : g.max, v = g.value, sv = sm(g, 'ring|' + cx + '|' + cy, v);
     const th = g.thick || Math.max(8, r * 0.14), c = zoneColor(t, g, sv, col(t, g.color, t.sel || t.accent));
@@ -254,40 +216,32 @@ function ring(cv, t, cx, cy, r, g) {
     if (g.label) cv.text(upperText(g.label), cx, cy + r + 30, 18, t.dim, { align: 'center', font: 'bold', spacing: 2 });
 }
 
-/* ---------------- bars ---------------- */
-/** Nice scale step (1, 2, 2.5, 5 x 10^n) for about n divisions of max. */
+/* 条形仪表。 */
+/** 从 1、2、2.5、5 乘 10 的幂中选取接近 n 等分的间隔。 */
 function niceStep(max, n) {
     const raw = max / n, e = Math.pow(10, Math.floor(Math.log10(raw)));
     return [1, 2, 2.5, 5, 10].map((m) => m * e).find((v) => v >= raw * 0.999) || raw;
 }
-/** Slanted slab (OEM bar shape): x0..x1 measured on the bottom edge, top edge shifted right by sl. */
+/** 横向倾斜条的底边范围为 x0 到 x1，顶边向右移 sl。 */
 function slab(cv, x0, x1, y, h, sl, c) {
     if (x1 - x0 <= 0) return;
     cv.quad([[x0 + sl, y], [x1 + sl, y], [x1, y + h], [x0, y + h]], c);
 }
 
-/** Slanted slab filled with a colour ramp along x (ramp spans spanX..spanX+spanW). */
+/** 使用 spanX 至 spanX+spanW 的横向色阶填充倾斜条。 */
 function rampSlab(cv, x0, x1, y, h, sl, stops, spanX, spanW) {
     if (x1 - x0 <= 0 || h <= 0) return;
     const at = (x) => ramp(stops, clamp((x - spanX) / spanW, 0, 1));
     if (x1 - x0 <= sl) { slab(cv, x0, x1, y, h, sl, at((x0 + x1) / 2 + sl / 2)); return; }
-    cv.rampRect(x0 + sl, y, x1 - x0 - sl, h, 0, stops, spanX, spanW);       // the upright middle
-    cv.quad([[x0 + sl, y], [x0 + sl, y], [x0 + sl, y + h], [x0, y + h]], at(x0 + sl / 2));   // left end
-    cv.quad([[x1, y], [x1 + sl, y], [x1, y + h], [x1, y + h]], at(x1 + sl / 2));             // right end
+    cv.rampRect(x0 + sl, y, x1 - x0 - sl, h, 0, stops, spanX, spanW);       // 中间直段。
+    cv.quad([[x0 + sl, y], [x0 + sl, y], [x0 + sl, y + h], [x0, y + h]], at(x0 + sl / 2));   // 左端。
+    cv.quad([[x1, y], [x1 + sl, y], [x1, y + h], [x1, y + h]], at(x1 + sl / 2));             // 右端。
 }
 
 /**
- * Bar gauge in the OEM (G20 sport display) style: label / value header, a slanted grey track,
- * the fill in the theme's bar colour (lighter upper part) ending in a white stripe, a white
- * scale line under it with numbers, and the peak ("hang") along the top edge.
- * g.niceMax: extend the scale to the next round number; g.ramp = 'hot': tach colours along
- * the scale; g.color: fill colour (theme key or #hex).
- * g.origin: the fill runs from this value to the value, both ways (regen / use), with a white mark
- * on it; below it in g.negColor. g.head: false leaves out the label / value row (the bar at y).
- * g.track: the empty track's colour. g.ticks: the values marked on the scale line; g.labels:
- * [{ value, text, color, align }] in place of its numbers. g.text / g.valueColor: the value row's text and colour
- * in place of the formatted value. g.peakText: the peak as a number too ("PEAK 312"), small, after the label
- * (left out where the label and the value leave no room for it).
+ * G20 运动仪表条形样式，顶部显示标题和数值，灰色倾斜轨道上填入主题色，亮色上半区，末端白线，下置白色刻度，顶边保留峰值。
+ * niceMax 扩至下一整数档，ramp=hot 使用转速色阶，color 指定填充。origin 从指定原点双向填充，左侧用 negColor。head=false 隐藏标题和数值，track 改轨道色。
+ * ticks 指定刻度，labels 可用 value、text、color、align 自定义。text 和 valueColor 替代格式化数值及颜色。peakText 在空间足够时将峰值附在标签之后。
  */
 function bar(cv, t, x, y, w, h, g) {
     const min = g.min || 0, v = g.value;
@@ -317,7 +271,7 @@ function bar(cv, t, x, y, w, h, g) {
     if (isNum(sv) && sv > o && X(sv) > xo) {
         const xe = X(sv), span = x + bw + SL - xo;
         if (stops) {
-            // colour of its position on the scale; the upper part lighter
+            // 采用刻度位置对应的颜色，上部提亮。
             const lite = stops.map((s) => mix(s, '#ffffff', 0.28));
             rampSlab(cv, xo, xe, by + top, bh - top, oT, stops, xo, span);
             rampSlab(cv, xo + oT, xe + oT, by, top, SL - oT, lite, xo, span);
@@ -327,7 +281,7 @@ function bar(cv, t, x, y, w, h, g) {
         }
         if (xe - xo > cap + 4) { slab(cv, xe - cap - 3, xe - cap, by, bh, SL, t.bg); slab(cv, xe - cap, xe, by, bh, SL, '#ffffff'); }
     } else if (isNum(sv) && sv < o && X(sv) < xo) {
-        // below the origin: the fill runs left, its white stripe at the left end
+        // 小于原点时向左填充，白色标记放在左端。
         const xe = X(sv), nc = g.negColor ? t[g.negColor] || g.negColor : c;
         slab(cv, xe, xo, by, bh, SL, nc);
         cv.quad([[xe + SL, by], [xo + SL, by], [xo + oT, by + top], [xe + oT, by + top]], mix(nc, '#ffffff', 0.28));
@@ -355,14 +309,11 @@ function bar(cv, t, x, y, w, h, g) {
 }
 
 /**
- * Tach bar widget (the Redline rev bar as a widget): digital value top right, a slanted bar
- * filling left to right in segments, scale below. g = { label, value, unit, decimals, min, max,
- * step (segment size), scale: { every, div, decimals }, peak, marks: [{ value, color }],
- * ramp: 'hot' (theme hot ramp to red at g.limit, solid red above) or zones / g.color per segment }.
- * g.panel = false: no panel / title (just the bar in x, y, w, h).
+ * 分段转速条。右上为数字，斜条按 step 从左到右填充，下方 scale 控制刻度频率、除数和小数位。
+ * peak 和 marks 指定峰值及标记。ramp=hot 时过 limit 为红色，也可按 zones 或 color 着色。panel=false 仅绘制条形。
  */
 function segBar(cv, t, x, y, w, h, g) {
-    if (g.panel !== false) { h = stretch(cv, y, h); box(cv, t, x, y, w, h, g.label); }   // (the bar grows with its panel)
+    if (g.panel !== false) { h = stretch(cv, y, h); box(cv, t, x, y, w, h, g.label); }   // 条形随卡片增高。
     const min = g.min || 0, max = g.max, v = g.value, sv = sm(g, 'seg|' + x + '|' + y, v), step = g.step || (max - min) / 16, SL = 18;
     const hot = g.ramp === 'hot', lim = g.limit == null ? max : g.limit, over = hot && isNum(v) && v >= lim;
     const base = g.color ? t[g.color] || g.color : t.accent;
@@ -373,7 +324,7 @@ function segBar(cv, t, x, y, w, h, g) {
         if (g.unit) cv.text(' ' + g.unit, x + w - 24, y + 60, 26, t.dim, { align: 'right' });
     }
     const bx = x + (g.panel !== false ? 24 : 0), bw = w - (g.panel !== false ? 48 : 0) - SL;
-    // (in a panel: the scale's labels end ~20 px over its bottom, as other panels' last lines do)
+    // 卡片内刻度标签底部距面板底部约 20 像素。
     const y0 = g.panel !== false ? y + 80 : y, y1 = g.panel !== false ? y + Math.max(130, h - 64) : y + h;
     const X = (val) => bx + clamp((val - min) / (max - min), 0, 1) * bw;
     const band = (a, b, c, pad) => {
@@ -407,17 +358,17 @@ function segBar(cv, t, x, y, w, h, g) {
     }
 }
 
-/* ---------------- tiles / readouts ---------------- */
-/** Stat tile: label, big value + unit, optional history trace. */
+/* 数值卡片和读数。 */
+/** 显示标题、大号数值、单位和可选的历史曲线。 */
 function stat(cv, t, x, y, w, h, g) {
-    // the trace and the sub line follow a stretched panel's bottom (hb); sizes keep to the tile's own h
+    // 曲线和副标题跟随拉伸卡片的底边，字号按原始 h 计算。
     const hb = stretch(cv, y, h);
     box(cv, t, x, y, w, hb, g.label);
     const v = g.value, c = zoneColor(t, g, v, g.color ? t[g.color] || g.color : t.accent);
     const vcol = zoneColor(t, g, v, g.valueColor ? t[g.valueColor] || g.valueColor : t.text);
     const hist = (g.history || []).filter(isNum), size = g.size || Math.min(96, h * 0.42), vy = y + 52 + size * 0.78;
     if (hist.length > 2 && h > 150) {
-        // (the trace stays under the value: at most up to 8 px under its baseline)
+        // 曲线在数值下方，最多延伸到数值基线下 8 像素的位置。
         const hx = x + 18, hw = w - 36, hy = y + hb - (g.sub ? MARGIN + 28 : MARGIN), hh = Math.min(60, h * 0.25, hy - vy - 8);
         let lo = Math.min.apply(null, hist), hi = Math.max.apply(null, hist);
         if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
@@ -433,9 +384,7 @@ function stat(cv, t, x, y, w, h, g) {
 }
 
 /**
- * Label + big value + unit, no panel. (x, y) = top left (align 'left'), top right ('right')
- * or top centre ('center'). g = { label, value, text (instead of value), unit, decimals, size,
- * color, zones, labelSize }. Returns the drawn height.
+ * 绘制标题、大号数值和单位，无边框。坐标 (x,y) 对应 align 指定的顶部左、右或居中位置。返回绘制高度。
  */
 function readout(cv, t, x, y, g) {
     const al = g.align || 'left', size = g.size || 64, ls = g.labelSize || 18;
@@ -453,8 +402,7 @@ function readout(cv, t, x, y, g) {
 }
 
 /**
- * Shift lights: n lights over w, lit from (shift - range) to shift; all strobe at / above
- * shift. g = { rpm, shift, range (2000), n (12), style: 'gyr' | 'f1' | 'mono', blink (phase) }.
+ * 在 w 范围内绘制 n 个换挡灯，从 shift-range 到 shift 依次点亮，达到 shift 时全灯闪烁。默认 12 个灯和 2000 rpm 范围，可选 gyr、f1、mono。
  */
 function shiftLights(cv, t, x, y, w, h, g) {
     const n = g.n || 12, range = g.range || 2000, gap = g.gap || 10, lw = (w - gap * (n - 1)) / n;
@@ -471,7 +419,7 @@ function shiftLights(cv, t, x, y, w, h, g) {
     for (let i = 0; i < n; i++) {
         const lx = x + i * (lw + gap);
         let c = withAlpha(cols[i], 0.12);
-        const part = clamp(lit - i, 0, 1);                  // a light fades in as rpm crosses it
+        const part = clamp(lit - i, 0, 1);                  // 转速越过阈值时逐渐点亮。
         if (strobe) c = g.blink ? (g.style === 'f1' ? BLUE : RED) : withAlpha(RED, 0.15);
         if ((strobe && g.blink) || (!strobe && part > 0)) cv.roundRect(lx - 4, y - 4, lw + 8, h + 8, 10, withAlpha(strobe ? c : cols[i], 0.25 * (strobe ? 1 : part)));
         cv.roundRect(lx, y, lw, h, 7, c);
@@ -480,7 +428,7 @@ function shiftLights(cv, t, x, y, w, h, g) {
     return strobe;
 }
 
-/** Big gear / selector: g = { gear (number, -1 R, 0 N), stage ('P','R','N','D'), size, color, guessed }. */
+/** 大号挡位显示，gear=-1 表示 R，gear=0 表示 N。stage 为 P、R、N、D，guessed 表示推算挡位。 */
 function gear(cv, t, cx, baseY, g) {
     const gr = g.gear, st = g.stage;
     const s = st === 'P' || st === 'R' || st === 'N' ? st : gr === -1 ? 'R' : isNum(gr) && gr > 0 ? String(gr) : st === 'D' ? 'D' : gr === 0 ? 'N' : '-';
@@ -490,11 +438,9 @@ function gear(cv, t, cx, baseY, g) {
     return s;
 }
 
-/* ---------------- chart / table / pill ---------------- */
+/* 曲线、表格和状态标签。 */
 /**
- * Line chart: axes, grid and labels, then series. g = { xMin, xMax, yMin, yMax, xStep, yStep,
- * xFmt(v), yFmt(v), xUnit, yUnit, series: [{ pts: [[x, y], ...], color, width, fill, dash }],
- * marks: [{ y, color, label }], empty (text when there are no points) }.
+ * 折线图按顺序绘制坐标轴、网格、标签和序列。xMin 等设范围，xStep、yStep 设步长，xFmt、yFmt 格式化。序列可用 color、width、fill、dash，marks 可画水平标记，empty 为空状态文本。
  */
 function chart(cv, t, x, y, w, h, g) {
     const x0 = g.xMin || 0, x1 = g.xMax == null ? 1 : g.xMax, y0 = g.yMin || 0, y1 = g.yMax == null ? 1 : g.yMax;
@@ -534,10 +480,7 @@ function chart(cv, t, x, y, w, h, g) {
 }
 
 /**
- * Table: cols = [{ label, w, align, color, font, size }], rows = [[cell, ...], ...] where a cell
- * is text or { text, color }. g = { rowH (40), headerSize (16), size (24), empty, stripe, middle }.
- * A row's text sits at 0.68 of its height (level with the kit's 40 px rows); with middle, in its
- * middle, for taller rows.
+ * cols 指定列宽、对齐、字号、字体等。每个单元格为文字或 { text, color }。默认行高 40、表头 16、正文 24。文字基线默认在行高的 0.68 位置，较高行可用 middle 居中。
  */
 function table(cv, t, x, y, w, cols, rows, g) {
     g = g || {};
@@ -563,7 +506,7 @@ function table(cv, t, x, y, w, cols, rows, g) {
     });
 }
 
-/** Rounded status label: g = { color, filled (alpha), size, spacing }. Returns its width. */
+/** 绘制圆角状态标签，接受 color、filled 透明度、size、spacing，返回宽度。 */
 function pill(cv, t, x, y, w, h, text, g) {
     g = g || {};
     const c = col(t, g.color, t.accent);
@@ -572,8 +515,8 @@ function pill(cv, t, x, y, w, h, text, g) {
     return w;
 }
 
-/* ---------------- tyres / g-meter ---------------- */
-/** Top-down tyre map: four tyres coloured by temperature or pressure. */
+/* 轮胎与加速度。 */
+/** 绘制俯视的四轮示意，按温度或胎压着色。 */
 function tyres(cv, t, x, y, w, h, g) {
     panel(cv, t, x, y, w, h, g.label || 'Tyres');
     const cx = x + w / 2, top = y + 64, bh = h - 90;
@@ -609,12 +552,11 @@ function tyres(cv, t, x, y, w, h, g) {
 }
 
 /**
- * Friction circle: lateral (x) / longitudinal (y) acceleration in g, with a fading trail.
- * g = { lat, long, trail: [[lat,long],...], max }. The dot glides (smoothing).
+ * 横轴为横向加速度，纵轴为纵向加速度，单位 g。轨迹随时间淡出，当前点平滑移动。
  */
 function gmeter(cv, t, cx, cy, r, g) {
     const max = g.max || 1.5;
-    const flip = !!g.flipLong;                  // brake on top, accel at the bottom (issue #72)
+    const flip = !!g.flipLong;                  // 制动在上，加速在下，见问题 #72。
     const key = ['gmeter', r, max, t.name, flip].join('|'), S = Math.ceil(r + 4);
     cv.blit(layer(key, 2 * S + 80, 2 * S, (c) => {
         const x = S, y = S;
@@ -648,18 +590,13 @@ function gmeter(cv, t, cx, cy, r, g) {
     }
 }
 
-/* ---------------- frame / header / menu bar ---------------- */
+/* 选项卡、顶栏和按钮栏。 */
 /*
- * Page tabs. Pages draw their content from G.TOP to G.BOTTOM; badges = [{ text, color }].
- * On the full-screen layout (GPU renderer) the frame surface carries a `chrome` object: the
- * tabs go there and the display draws them in the header up in the HMI's title strip, so the
- * page content gets the whole screen below it. Otherwise a slim tab bar (BAR_H) along the top.
- * Each drawn tab is left in cv.tabRects ({ i, x, y, w, h }), so a touch on it can open that page.
+ * 页面内容在 G.TOP 至 G.BOTTOM 之间，badges 提供文字和颜色。GPU 全屏时把选项卡保存在 Recorder 的 chrome 供顶栏绘制，其余情况使用顶部窄条。cv.tabRects 保存逻辑坐标和页索引以处理触摸。
  */
 const BAR_H = 36, TOP = 44, BOTTOM = 512;
 /**
- * Tab widths: each name's width plus `pad`, at least `min`; when that doesn't fit in `room` the
- * padding shrinks (down to `pad0`) and the minimum goes, so many tabs still show side by side.
+ * 选项卡宽度按标签宽加 pad，至少为 min。如果超出 room 则缩到 pad0 并取消最小限制。
  */
 function tabWidths(cv, names, size, opt, min, pad, room, pad0) {
     const tw = names.map((n) => cv.textWidth(n, size, opt));
@@ -695,7 +632,7 @@ function frame(cv, t, tabs, sel, badges) {
     badgeRow(cv, t, W - 16, 6, 24, 18, (badges || []).filter(Boolean));
 }
 
-/** Badges right-aligned at xr (right edge), top y, height h, text size. Returns the left edge. */
+/** 在 xr 左侧右对齐状态标签。给定 y、高度和字号，返回最左边位置。 */
 function badgeRow(cv, t, xr, y, h, size, badges) {
     const opt = { align: 'center', font: 'bold', spacing: 1.5 };
     let bx = xr;
@@ -709,18 +646,13 @@ function badgeRow(cv, t, xr, y, h, size, badges) {
 }
 
 /**
- * Full-screen header in screen pixels (x, y, w, h): the app's name, its page tabs (selected
- * one lit, with an underline) and badges on the right. Tabs that don't fit drop the name.
- * flat: no sheen (plain t.bg).
- * compact: smaller text, badges right after the tabs and only as wide as that content, so the
- * HMI's own status strip (radio station, phone signal, icons) can show to the right of it.
- * Returns the x where the header's content ends.
+ * 全屏标题以屏幕像素绘制名称、带下划线的选中页和右侧状态。空间不足时省略应用名。flat 使用背景纯色。compact 缩小文字并让标签紧跟选项卡，给系统状态留空间。返回内容右边缘。
  */
 function header(cv, t, x, y, w, h, title, tabs, sel, badges, flat, compact) {
     if (compact) return headerCompact(cv, t, x, y, w, h, title, tabs, sel, badges);
     const S = t.sel || t.accent, opt = { align: 'center', font: 'bold', spacing: 2 };
     cv.fillRect(x, y, w, h, t.bg);
-    // flat: plain, to match the HMI's own black strip next to it
+    // 使用与 HMI 状态条一致的纯底色。
     if (!flat) cv.gradientRect(x, y, w, h, [[0, withAlpha('#ffffff', 0.02)], [1, withAlpha('#ffffff', 0.08)]]);
     cv.fillRect(x, y + h - 2, w, 2, withAlpha('#ffffff', 0.22));
     const right = badgeRow(cv, t, x + w - 16, y + (h - 30) / 2, 30, 18, badges || []);
@@ -759,9 +691,9 @@ function headerCompact(cv, t, x, y, w, h, title, tabs, sel, badges) {
     const room = w - 20 - (badgesW ? badgesW + 12 : 0);
     const tw = tabWidths(cv, names, 18, opt, 132, 44, room - 20, 20);
     const tabsW = tw.reduce((a, b) => a + b, 0);
-    // the tabs start 20 px in: the name shows only where every tab still fits after it (else the last tab, Settings, drops)
+    // 选项卡从左侧 20 像素处开始，只有所有选项卡都放得下时才保留名称，避免遮住设置。
     const showTitle = title && 20 + titleW + 32 + tabsW <= room;
-    // only as wide as the content: the rest of the strip stays the HMI's
+    // 只占用自身内容宽度，剩余露出 HMI 原始内容。
     let end = x + 20 + (showTitle ? titleW + 32 : 0);
     names.forEach((n, i) => { if (end + tw[i] <= x + room) end += tw[i]; });
     end = Math.min(x + w, end + (badgesW ? 12 + badgesW : 0) + 16);
@@ -790,9 +722,7 @@ function headerCompact(cv, t, x, y, w, h, title, tabs, sel, badges) {
 }
 
 /**
- * Button bar: buttons = [{ label, x, w }] (x, w of each button), focus = index of the button
- * the iDrive controller is on (-1: none), flash = index of a just-pressed one.
- * variant: 'slim' (the full-screen layout's bar, any height, e.g. 48) or 'standard' (120).
+ * buttons 传标签和 x、w，focus 为旋钮焦点（-1 表示无），flash 为刚按下的项。slim 可用任意窄栏高度，standard 为 120。
  */
 function menuBar(cv, t, x, y, w, h, buttons, focus, variant, flash) {
     const std = variant === 'standard', u = h / (std ? 120 : 48);
@@ -815,19 +745,16 @@ function menuBar(cv, t, x, y, w, h, buttons, focus, variant, flash) {
 }
 
 /**
- * A button on the page: a pill with its label, pressed by a tap or the controller (cv.target). Drawn
- * only where the kit runs the screen (display.js: the app's bar button then leaves the bar, hideButton).
- * opts: { key (default: the label), color (a warning colour, for resets), primary (filled), busy (drawn
- * dimmed, nothing to press), confirm (a reset: the first press asks, Confirm pressed within 5 s runs it) }.
- * Returns the button's width.
+ * Kit 控屏时在页面画可触摸或经 cv.target 选取的胶囊按钮，并用 hideButton 隐藏底栏原按钮。
+ * opts 可指定 key、color、primary、busy、confirm。confirm 首次按下后需在 5 秒内确认才执行。返回按钮宽度。
  */
-const armed = new Map();                // confirm buttons pressed once: key -> when
+const armed = new Map();                // 等待二次确认的按钮，以 key 映射触发时间。
 let onArmed = null;
-/** fn() when a confirm button is armed or runs out (display.js: the app draws its next frame). */
+/** 进入确认或确认过期时通知 display.js 触发重绘。 */
 function onConfirm(fn) { onArmed = fn; }
 function button(cv, t, x, y, w, h, label, run, opts) {
     let o = opts || {};
-    if (!cv.own) return 0;              // elsewhere the HMI's bar has the button
+    if (!cv.own) return 0;              // 其他显示方式在 HMI 按钮栏中提供操作。
     if (o.confirm && run) {
         const key = o.key || label, act = run, live = () => armed.has(key) && Date.now() - armed.get(key) < 5000;
         if (live()) { label = 'Confirm'; o = Object.assign({}, o, { color: t.crit, primary: true }); }
@@ -848,7 +775,7 @@ function button(cv, t, x, y, w, h, label, run, opts) {
     return w;
 }
 
-/** Accent stripes (M-style) under a header. */
+/** 在标题下方绘制 M 风格强调色条。 */
 function stripes(cv, t, x, y, w) {
     const s = t.stripes || [t.accent];
     const sw = w / s.length;

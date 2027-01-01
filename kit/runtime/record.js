@@ -1,15 +1,8 @@
 'use strict';
 /**
- * record.js - the drawing surface apps draw on: same methods as canvas.js, but every call is
- * recorded as a compact command (32-bit words, see kit/renderd/src/proto.h) instead of being
- * rasterised in JavaScript.
- *
- * A recording is then either
- *   - sent to mgu-renderd, which draws it on the GPU straight onto the screen (60 fps), or
- *   - played back into a canvas.js Canvas (play()) and handed to the HMI as a PNG - the
- *     fallback when the renderer is not running, and what the PC preview uses.
- *
- * Recording a whole frame costs well under a millisecond; nothing here touches pixels.
+ * 应用绘制接口与 canvas.js 一致，将调用编码为紧凑的 32 位字命令，格式见 kit/renderd/src/proto.h。
+ * 将记录交给 mgu-renderd 在 GPU 上直接绘制，可达 60 帧每秒。渲染器不可用或电脑预览时，通过 play() 重放到 canvas.js 并以 PNG 提交 HMI。
+ * 记录整帧耗时远低于 1 毫秒，不处理单个像素。
  */
 const { Canvas, rgba } = require('./canvas');
 const fonts = require('./fonts');
@@ -20,7 +13,7 @@ const OP = {
     TRIS: 10, GLYPHS: 11, LAYER: 12, CLIP: 13, NOCLIP: 14, QUAD: 15, ALPHA: 16, XF: 17, IMAGE: 18,
 };
 
-/* ---------- colours: 0xRRGGBBAA ---------- */
+/* 颜色格式为 0xRRGGBBAA。 */
 const packCache = new Map();
 function pack(c) {
     if (typeof c === 'number') return c >>> 0;
@@ -34,8 +27,8 @@ function pack(c) {
 }
 function unpack(v) { return [v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]; }
 
-/* ---------- registries shared by recorders and the transports ---------- */
-// colour ramps: stops array -> id
+/* 所有记录器和传输方式共用的注册表。 */
+// 色阶的色标数组映射到标识。
 const rampIds = new Map(), rampList = [];
 function rampId(stops) {
     const key = stops.join(',');
@@ -43,12 +36,12 @@ function rampId(stops) {
     if (id === undefined) { id = rampList.length + 1; rampIds.set(key, id); rampList[id] = stops.map((s) => (typeof s === 'string' ? s : rgba(s))); }
     return id;
 }
-// glyph atlases: font object (family+size) -> id
+// 字形图集按字体家族和字号映射到标识。
 const atlasIds = new Map(), atlasList = [];
 function atlasId(f, family) {
     let id = atlasIds.get(f);
     if (id === undefined) {
-        // stable across runs and apps (the daemon shares atlases by id): family + size
+        // 图集标识跨运行和应用保持稳定，供渲染器复用。
         id = 0;
         const k = family + '@' + f.size + (f.cacheKey ? '#' + f.cacheKey : '');
         for (let i = 0; i < k.length; i++) id = (Math.imul(id, 31) + k.charCodeAt(i)) >>> 0;
@@ -59,8 +52,7 @@ function atlasId(f, family) {
 }
 function atlasById(id) { const a = atlasList.find((x) => x.id === id); return a ? a.f : null; }
 
-// pixel images (e.g. a game's frame): id -> { w, h, data (RGBA bytes), ver }. setImage() bumps ver;
-// a frame records id + ver, so a changed picture is a changed frame, and the transport uploads it
+// 像素图像按标识保存宽高、RGBA 数据和版本。setImage() 递增版本，帧记录图像标识和版本，改变后由传输端重新上传。
 const imageById = new Map();
 function setImage(id, w, h, data) {
     const im = imageById.get(id) || { ver: 0 };
@@ -69,14 +61,13 @@ function setImage(id, w, h, data) {
     return im;
 }
 
-// cached layers (static parts of widgets): drawn once, used by id
+// 静态控件图层绘制一次，凭标识取用。
 let layerSeq = 0;
 const layerById = new Map();
 
 class Recorder {
     /**
-     * w, h: logical size. opts.textScale: device pixels per logical pixel (text then uses the
-     * glyph size it will really be shown at, so scaled-up text stays sharp).
+     * w、h 为逻辑尺寸。opts.textScale 表示每逻辑像素对应的设备像素数，用实际显示字号挑选字形。
      */
     constructor(w, h, opts) {
         this.w = w | 0; this.h = h | 0;
@@ -85,16 +76,16 @@ class Recorder {
         this.f = new Float32Array(this.buf);
         this.u = new Uint32Array(this.buf);
         this.n = 0;
-        this.layersUsed = null;      // Set of layer ids this recording draws
-        this.atlases = new Set();    // glyph atlases and colour ramps it uses (uploaded once by the transport)
+        this.layersUsed = null;      // 当前记录使用的图层标识。
+        this.atlases = new Set();    // 当前记录使用的字形图集和色阶，由传输层上传一次。
         this.ramps = new Set();
-        this.images = new Set();     // pixel images it draws (setImage)
-        this.targets = [];           // what a tap or the controller can press on the page: { x, y, w, h, run, key } (target)
+        this.images = new Set();     // 由 setImage 设置并参与绘制的像素图像。
+        this.targets = [];           // 页面可被触摸或旋钮激活的区域，定义为 x、y、w、h、run 和 key。
         this._extra = 0;
-        this.extraUsed = false;      // the drawing read extra (it reaches below the page: display.js places it so)
+        this.extraUsed = false;      // display.js 提供的应用页面下方额外绘图范围。
         this.recording = true;
     }
-    /** logical px the screen has below the app's page (display.js), 0 if none */
+    /** 返回页面底部可用的额外逻辑像素高度，未提供时为零。 */
     get extra() { if (this._extra) this.extraUsed = true; return this._extra; }
     set extra(v) { this._extra = v || 0; }
     reset() { this.n = 0; this._cnStamped = false; this.targets = []; this.scroll = false; this.extraUsed = false; if (this.layersUsed) this.layersUsed.clear(); this.atlases.clear(); this.ramps.clear(); this.images.clear(); return this; }
@@ -106,17 +97,15 @@ class Recorder {
         new Uint32Array(nb).set(this.u.subarray(0, this.n));
         this.buf = nb; this.f = new Float32Array(nb); this.u = new Uint32Array(nb);
     }
-    /** the recorded words (a view, valid until the next draw call) */
+    /** 录制命令的视图，有效期到下一次绘制调用。 */
     words() { return this.u.subarray(0, this.n); }
     /**
-     * Something on the page a tap (or the iDrive controller, turned onto it and pressed) runs: run().
-     * key names it from frame to frame (the controller stays on it). Drawn by the caller; where the kit
-     * runs the screen (display.js) it rings the one the controller is on.
+     * 注册可点击的页面目标。旋钮移到目标上再按下也调用 run()。key 跨帧保持焦点，Kit 接管屏幕时为选中项画焦点框。
      */
     target(x, y, w, h, run, key, r) { this.targets.push({ x, y, w, h, run, key: String(key), r }); return this; }
 
-    /* ---------- canvas.js API ---------- */
-    /** Draw pixel image `id` (see setImage) scaled into x, y, w, h (nearest pixel). */
+    /* 与 canvas.js 对应的绘图接口。 */
+    /** 将 setImage 注册的 id 图像按最近邻缩放到指定矩形。 */
     image(id, x, y, w, h) {
         const im = imageById.get(id);
         if (!im || !(w > 0 && h > 0)) return this;
@@ -187,7 +176,7 @@ class Recorder {
         for (let i = 1; i < pts.length; i++) this.line(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], width, col);
         return this;
     }
-    /** Filled convex quad (anti-aliased), points in order: [[x,y] x4] */
+    /** 抗锯齿填充凸四边形，依次提供四个顶点。 */
     quad(pts, c) {
         this._grow(10); const f = this.f; let i = this.n;
         this.u[i++] = OP.QUAD;
@@ -196,9 +185,8 @@ class Recorder {
         this.n = i; return this;
     }
     /**
-     * Any simple polygon (concave too), as canvas.js fill(): sent as triangles, played back as one shape. strip: pts
-     * is a top edge then its bottom edge reversed, point for point (Ramp's shapes), cut into quads along it: exact
-     * and quick, where the general cut (ear clipping) can go wrong on walls a hair apart.
+     * 将简单多边形（含凹形）拆成三角形后作为整体绘制。
+     * strip 的点先给上边，再反向给一一对应的下边，沿条带切成四边形，可以精确处理靠得很近的边。
      */
     fill(pts, c, strip) {
         const tr = strip && pts && pts.length >= 4 && pts.length % 2 === 0 ? stripTris(pts) : triangulate(pts), k = tr.length;
@@ -209,9 +197,9 @@ class Recorder {
         tr.forEach((t) => t.forEach((p) => { f[i++] = p[0]; f[i++] = p[1]; u[i++] = col; }));
         this.n = i; return this;
     }
-    /** A thick path (canvas.js stroke()): its segments as lines here. */
+    /** 绘制粗路径。录制层将各段记为线。 */
     stroke(pts, width, c) { return this.polyline(pts, width, c); }
-    /** Area under a trace down to baseY (two triangles per segment). */
+    /** 曲线和 baseY 基线之间的填充，每段使用两个三角形。 */
     fillUnder(pts, baseY, c) {
         if (pts.length < 2) return this;
         const col = pack(c), k = (pts.length - 1) * 2;
@@ -224,14 +212,13 @@ class Recorder {
         }
         this.n = i; return this;
     }
-    /** Global opacity (0..1) for what follows; 1 to end. */
+    /** 设置后续绘制的不透明度（0～1），传 1 恢复。 */
     alpha(a) { this._grow(2); this.u[this.n++] = OP.ALPHA; this.f[this.n++] = a; return this; }
     /**
-     * Transform for what follows: device px = v * s + (ox, oy); xf() = back to the placement's.
-     * Used by the display for the screen chrome (header, menu bar) drawn in screen pixels.
+     * 令设备像素坐标为逻辑坐标乘 s 后加 (ox, oy)，无参 xf() 恢复页面布局。用于以屏幕像素绘制顶栏和菜单。
      */
     xf(s, ox, oy) { this._grow(4); const f = this.f, i = this.n; this.u[i] = OP.XF; f[i + 1] = s || 0; f[i + 2] = ox || 0; f[i + 3] = oy || 0; this.n += 4; return this; }
-    /** Append another recording (its fonts, ramps and layers come along). */
+    /** 添加另一份绘制记录，同时引入其字体、色阶和图层。 */
     append(r) {
         const w = r.words();
         this._grow(w.length); this.u.set(w, this.n); this.n += w.length;
@@ -243,7 +230,7 @@ class Recorder {
     clip(x, y, w, h) { this._grow(5); const f = this.f, i = this.n; this.u[i] = OP.CLIP; f[i + 1] = x; f[i + 2] = y; f[i + 3] = w; f[i + 4] = h; this.n += 5; return this; }
     noclip() { this._grow(1); this.u[this.n++] = OP.NOCLIP; return this; }
 
-    /** Text; y is the baseline. Returns the width in logical px (as canvas.js). */
+    /** 以 y 为基线绘制文本，返回逻辑像素宽度。 */
     text(str, x, y, size, c, opts) {
         opts = opts || {};
         const s = opts.literal ? String(str) : t(str), family = opts.font || 'label';
@@ -252,8 +239,7 @@ class Recorder {
         const sc = size / f.size, sp = opts.spacing || 0;
         const w = fonts.measure(f, s) * sc + sp * Math.max(0, s.length - 1);
         let pen = opts.align === 'center' ? x - w / 2 : opts.align === 'right' ? x - w : x;
-        // One GLYPHS op per run of glyphs from the same atlas: a tall atlas (Korean) goes to the
-        // renderer in pieces (fonts.piece), so one string can use several.
+        // 同一图集的连续字符发一个 GLYPHS 命令。韩文等较高图集由 fonts.piece 分块，同一字符串可引用多块。
         this._grow(s.length * 12);
         const fl = this.f, u = this.u, colour = pack(c);
         let i = this.n, head = -1, run = null, cnt = 0;
@@ -282,7 +268,7 @@ class Recorder {
         return f ? fonts.measure(f, s) * (size / f.size) + ((opts && opts.spacing) || 0) * Math.max(0, s.length - 1) : 0;
     }
 
-    /** Draw a cached layer (see layer()) at x, y. Canvas layers (old code) are not supported. */
+    /** 在指定位置绘制 layer() 缓存，旧 Canvas 图层不可用。 */
     blit(L, x, y) {
         if (!L || L.layerId === undefined) throw new Error('Recorder.blit: not a layer');
         this._grow(4); const i = this.n;
@@ -294,9 +280,7 @@ class Recorder {
 }
 
 /**
- * A cached layer: draw(recorder) once into a w x h recording. Returned object is passed to
- * Recorder.blit(). The transport uploads it to the renderer (drawn into a texture there) or
- * plays it into a Canvas once for the software path.
+ * 在 w × h 记录器中调用一次 draw，然后把结果传给 Recorder.blit()。GPU 路径上传为纹理，软件路径只重放到 Canvas 一次。
  */
 function makeLayer(w, h, draw, textScale) {
     const r = new Recorder(Math.ceil(w), Math.ceil(h), { textScale });
@@ -307,15 +291,14 @@ function makeLayer(w, h, draw, textScale) {
 }
 function dropLayer(L) { layerById.delete(L.layerId); }
 
-/* ---------- software playback (canvas.js) ---------- */
+/* 通过 canvas.js 重放。 */
 function softLayer(L) {
     if (!L.soft) { L.soft = new Canvas(L.w, L.h); play(L.words, L.soft); }
     return L.soft;
 }
 
 /**
- * A simple polygon (concave too) cut into triangles by ear clipping: [[a, b, c], ...], all wound one way. The
- * renderer has no polygon op, so fill() sends these. A polygon that crosses itself is cut as far as it goes.
+ * 将简单多边形以耳切法切成绕向一致的三角形。渲染器无多边形命令，自交多边形只切分可处理部分。
  */
 function triangulate(pts) {
     const P = [];
@@ -331,7 +314,7 @@ function triangulate(pts) {
     while (V.length > 3 && miss < V.length) {
         const ia = V[(i + V.length - 1) % V.length], ib = V[i % V.length], ic = V[(i + 1) % V.length];
         const a = P[ia], b = P[ib], c = P[ic], cr = cross(a, b, c);
-        let ear = Math.abs(cr) <= 1e-9;                          // a straight run: the middle point just goes
+        let ear = Math.abs(cr) <= 1e-9;                          // 直段可移除中间的共线点。
         if (!ear && cr > 0) {
             ear = true;
             for (const j of V) {
@@ -348,7 +331,7 @@ function triangulate(pts) {
     return out;
 }
 
-/** A strip's triangles: pts = top[0..n-1] then bottom[n-1..0]; two per quad, all wound one way, none empty. */
+/** 将条带的上边按正向、下边按反向提供，每个四边形生成两个绕向一致的非空三角形。 */
 function stripTris(pts) {
     const n = pts.length / 2, out = [];
     const ar = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -362,8 +345,7 @@ function stripTris(pts) {
 const NOP = new Proxy({}, { get: () => () => 0 });
 
 /**
- * Execute recorded words onto a canvas.js Canvas. Parts drawn under an xf() transform (the
- * GPU screen chrome, in screen pixels) are skipped: they don't belong on the app's image.
+ * 在 Canvas 上执行记录命令。跳过 xf() 下以屏幕像素绘制的 GPU 顶栏装饰。
  */
 function play(words, real) {
     let cv = real;
@@ -402,7 +384,7 @@ function play(words, real) {
         case OP.QUAD: cv.quad([[f[i], f[i + 1]], [f[i + 2], f[i + 3]], [f[i + 4], f[i + 5]], [f[i + 6], f[i + 7]]], col(u[i + 8])); i += 9; break;
         case OP.TRIS: {
             const k = u[i++];
-            // one colour, all wound one way (a fill()'s triangles): one shape, so no seams where they meet
+            // fill() 产生的同色同绕向三角形作为一个形状绘制，消除接缝。
             const tris = [];
             let one = k > 1 && !!cv.fillPolys, sgn = 0;
             for (let t = 0; one && t < k; t++) {
@@ -430,7 +412,7 @@ function play(words, real) {
         }
         case OP.LAYER: { const L = layerById.get(u[i]); if (L) cv.blit(softLayer(L), f[i + 1], f[i + 2]); i += 3; break; }
         case OP.IMAGE: { const im = imageById.get(u[i]); if (im && cv.drawImage) cv.drawImage(im.data, im.w, im.h, f[i + 2], f[i + 3], f[i + 4], f[i + 5]); i += 6; break; }
-        case OP.CLIP: clip = [f[i], f[i + 1], f[i + 2], f[i + 3]]; i += 4; break;     // (software path: ignored)
+        case OP.CLIP: clip = [f[i], f[i + 1], f[i + 2], f[i + 3]]; i += 4; break;     // 软件路径忽略该命令。
         case OP.NOCLIP: clip = null; break;
         case OP.ALPHA: alpha = f[i]; i += 1; break;
         case OP.XF: cv = f[i] > 0 ? NOP : real; i += 3; break;

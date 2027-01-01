@@ -1,6 +1,6 @@
 name: App tests
 
-# Synthetische Tests für Sound Drive und die Kit-Laufzeit (ohne SDK, Renderer oder Auto).
+# 在没有 SDK、渲染器和实车的情况下测试模拟声浪及 Kit 运行时。
 on:
   pull_request:
   push:
@@ -23,7 +23,7 @@ jobs:
           node-version: '22'
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'   # wie mgu-python auf dem Head Unit
+          python-version: '3.12'   # 与车机上的 mgu-python 版本一致。
       - name: Python-Dateien kompilieren (Tippfehler = kein Ton im Auto)
         run: python3 -m py_compile tools/iconix-audiod/alsa_play.py kit/tools/build.py
       - name: Sound-Profile in App und Tool gleich

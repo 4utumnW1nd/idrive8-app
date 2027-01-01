@@ -1,60 +1,44 @@
 'use strict';
 /*
- * Sound Drive – Audio-Kern des Dienstes iconix-audiod (nur Node, Node-8-kompatibel)
- *
- * Synthese (synth.js) + Player (alsa_play.py: SmartX-Kanal oder Einmischen in die Musik) + Taktgeber.
- *
- *   const eng = new Engine({ log: fn, onStatus: st => ... });
- *   eng.configure(cfg); eng.params({ rpm, load, speed, overrun }); eng.test(); eng.start(); eng.stop();
- *
- * Umgebungsvariablen: ICONIX_RATE, ICONIX_LEAD_MS, ICONIX_FB_LEAD_MS, ICONIX_SMARTX_BUFFER_US, ICONIX_IDLE_STOP_MS, ICONIX_PYTHON,
- * ICONIX_SHM_DIR (Tests)
+ * 模拟声浪的音频核心，兼容 Node 8。synth.js 合成声浪，alsa_play.py 写入 SmartX 或混入音乐流，定时器控制节拍。
+ * 用 Engine 的 configure、params、test、start、stop 完成设置、传入车况、试听和启停。
+ * 支持 ICONIX_RATE、ICONIX_LEAD_MS、ICONIX_FB_LEAD_MS、ICONIX_SMARTX_BUFFER_US、ICONIX_IDLE_STOP_MS、ICONIX_PYTHON、ICONIX_SHM_DIR。
  */
 const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
 const Synth = require('./synth');
 
-// Uhr für Abstände und Fristen: läuft gleichmäßig weiter, auch wenn das Head Unit die Uhrzeit stellt (sonst gälten die
-// Fahrdaten bei einem Sprung als veraltet und der Ton setzte kurz aus). Startwert beliebig, aber groß (0 heißt "nie").
+// 用单调时钟计算间隔和期限，避免车机校时时误判车况过期。0 表示从未发生。
 const clock = { now: function () { const t = process.hrtime(); return 1e9 + t[0] * 1000 + Math.floor(t[1] / 1e6); } };
 
-// Synthese-Rate: 48 kHz wie die SmartX-Kanäle des Head Units (24-kHz-Kanäle bekommen je 2 Frames gemittelt)
+// 合成采样率为 48 kHz。24 kHz 通道每两个合成帧取平均。
 const RATE = Number(process.env.ICONIX_RATE) || 48000;
 const LIFT_DB = 2.5;
-const TICK_MS = 10;          // 100 Wakeups/s, solange Ton läuft – kleine Blöcke erlauben knappen Vorlauf
-const IDLE_TICK_MS = 200;    // ohne Ton nur 5 Wakeups/s; neue Fahrzeugdaten oder Testsound wecken sofort
-// so viel Audio liegt höchstens vor (muss > TICK_MS + Jitter des Head Units sein). 160 ms gibt Reserve,
-// wenn Node auf dem Head Unit kurz hängt (GC, andere Apps) – sonst knackt/stottert es (Underrun).
+const TICK_MS = 10;          // 播放时每秒唤醒 100 次，小块写入可减少预写音频。
+const IDLE_TICK_MS = 200;    // 静音时每秒唤醒 5 次。收到车况或试听请求时立即唤醒。最大预写量需覆盖 TICK_MS 和车机调度抖动。160 毫秒可缓解短时垃圾回收和其他进程争用导致的欠载。
 const LEAD_MS = Number(process.env.ICONIX_LEAD_MS) || 160;
-// Mit Rückmeldung des Players (alsa_play.py meldet gespielte Frames): so viel Ton steht höchstens an
-// (ALSA-Puffer + Pipe). Das ist die Verzögerung zwischen Fahrzeugdaten und Lautsprecher.
-// Untergrenze 80 ms (siehe FB_LEAD_START für den Start und die Anpassung).
+// 若播放器上报已播放帧数，该值限制 ALSA 和管道中待播的时长，也就是车况到扬声器的延迟。下限 80 毫秒，见 FB_LEAD_START。
 const FB_LEAD_MS = Number(process.env.ICONIX_FB_LEAD_MS) || 80;
 const FB_LEAD_MAX = 200;
-// Start großzügig (Head Unit beim Hochfahren ausgelastet -> sonst Aussetzer/Quietschen), danach alle 4 s
-// ohne Aussetzer 10 ms knapper bis zur Untergrenze; bei einem Aussetzer sofort +30 ms.
-// Die Untergrenze merkt sich, wo es zu knapp war (Vorlauf beim Aussetzer + 20 ms): Früher ging es nach jedem Aussetzer
-// wieder bis 60 ms hinunter – bis zum nächsten, also rund alle 30 s einer (62 in 33 min). Sie sinkt nur alle
-// FB_FLOOR_MS ohne Aussetzer um 10 ms.
-// Dazu zählt auch die längste Pause zwischen zwei Takten: Im Auto waren es kurz nach dem Start 87 ms – mit 100 ms Vorlauf
-// beim Start ergab das drei Aussetzer, bevor der Regler reagierte (Knarzen am Anfang).
+// 启动时保留较大缓冲。之后每稳定 4 秒减少 10 毫秒，欠载时立即增加 30 毫秒。
+// 按欠载时的缓冲再加 20 毫秒设新下限，连续 FB_FLOOR_MS 无欠载才能下调。旧下限 60 毫秒实测 33 分钟欠载 62 次。
+// 也检查调度间隔。实车启动后曾有 87 毫秒间隔，使用 100 毫秒初始缓冲时，控制生效前欠载 3 次。
 const FB_LEAD_START = 160;
-const FB_GAP_MS = 45;        // so viel Reserve über der längsten gemessenen Pause
+const FB_GAP_MS = 45;        // 调度最长实测间隔的额外余量。
 const FB_FLOOR_MS = 600000;
-const STALE_MS = 1500;       // ohne Daten -> ausblenden
-const IDLE_STOP_MS = Number(process.env.ICONIX_IDLE_STOP_MS) || 30000;  // so lange still -> Abspielprogramm beenden (gibt das Audiogerät frei); kurz = Neustart bei jedem Halt
+const STALE_MS = 1500;       // 没有数据时淡出。
+const IDLE_STOP_MS = Number(process.env.ICONIX_IDLE_STOP_MS) || 30000;  // 静音超时后退出播放器以释放设备。超时太短会在每次停车时重启播放器。
 const MAX_CHUNK = 4096;
-// SmartX: Puffer des Kanals. Zählt zum Vorlauf (kein zusätzlicher Verzug), gibt dem Player aber Luft; nimmt der Kanal
-// ihn nicht, gilt der kleinere (alsa_play.py)
+// SmartX 通道缓冲计入预写量。设备不支持请求值时由 alsa_play.py 选择较小缓冲。
 const SMARTX_BUFFER_US = Number(process.env.ICONIX_SMARTX_BUFFER_US) || 60000;
-// Mischen in den Musikstrom: Der Motorsound kommt mit 24 kHz Stereo (halbe Rechenzeit), alsa_play.py macht 48 kHz daraus
+// 混入音乐流时以 24 kHz 双声道合成以减少计算，由 alsa_play.py 转成 48 kHz。
 const MIX_RATE = 24000;
-const MIX_POLL_MS = 40, MIX_FIND_MS = 1000, MIX_ALIVE_MS = 400;   // Musikstrom beobachten: Takt, Suche, gilt so lange als laufend
-const SMARTX_RETRY_MS = 3000; // SmartX-Kanal ließ sich nicht öffnen -> so oft erneut probieren
+const MIX_POLL_MS = 40, MIX_FIND_MS = 1000, MIX_ALIVE_MS = 400;   // 监测音乐流的轮询周期、查找间隔和播放状态有效期。
+const SMARTX_RETRY_MS = 3000; // SmartX 打开失败时的重试间隔。
 
 // ---------------------------------------------------------------------------
-// Player: alsa_play.py (Python + ctypes; das Head Unit hat libasound und mgu-python, aber kein aplay)
+// alsa_play.py 通过 Python 和 ctypes 调用 libasound。车机已带 libasound 和 mgu-python。
 // ---------------------------------------------------------------------------
 function findBin(bin) {
   const dirs = (process.env.PATH || '').split(path.delimiter)
@@ -62,15 +46,15 @@ function findBin(bin) {
   for (let i = 0; i < dirs.length; i++) {
     if (!dirs[i]) continue;
     const p = path.join(dirs[i], bin);
-    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch (e) { /* weiter */ }
+    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch (e) { /* 继续查找。 */ }
   }
   return null;
 }
 
-// Python finden: PATH, dann die Store-Tools unter /var/opt (mgu-python bringt Python 3.12 mit)
+// 从 PATH 和 /var/opt 下的商店工具查找 Python。mgu-python 提供 Python 3.12。
 let pythonCache;
 function findPython() {
-  // nur einen Treffer merken: beim Hochfahren kann Python noch fehlen, dann beim nächsten Versuch wieder suchen
+  // 只缓存查找成功的结果，允许车机启动后重新查找。
   if (pythonCache) return pythonCache;
   if (process.env.ICONIX_PYTHON) { pythonCache = process.env.ICONIX_PYTHON; return pythonCache; }
   const names = ['python3', 'python3.12', 'python'];
@@ -83,7 +67,7 @@ function findPython() {
   for (let i = 0; i < dirs.length; i++) {
     for (let j = 0; j < rels.length; j++) {
       const p = path.join('/var/opt', dirs[i], rels[j]);
-      try { fs.accessSync(p, fs.constants.X_OK); pythonCache = p; return p; } catch (e) { /* weiter */ }
+      try { fs.accessSync(p, fs.constants.X_OK); pythonCache = p; return p; } catch (e) { /* 继续查找。 */ }
     }
   }
   return null;
@@ -92,9 +76,7 @@ function findPython() {
 const ALSA_SCRIPT = path.join(__dirname, 'alsa_play.py');
 
 // ---------------------------------------------------------------------------
-// SmartX-Kanäle (Intel IAS SmartXbar): jeder Kanal hat in /dev/shm "smartx_<Kanal>_p_connection".
-// Geschrieben wird über ALSA "plug:smartx:<Kanal>"; hörbar erst, wenn der Audiomanager die Quelle verbindet
-// (macht die App, car_route.js). Format steht im Namen: _CF_24_ = 24 kHz, MONO = 1 Kanal.
+// Intel IAS SmartXbar 通道在 /dev/shm 中有 smartx_<通道>_p_connection。通过 ALSA 设备 plug:smartx:<通道> 写入，CarRoute 负责接入扬声器。_CF_24_ 表示 24 kHz，MONO 表示单声道。
 // ---------------------------------------------------------------------------
 function smartxEndpoints() {
   let names = [];
@@ -106,10 +88,10 @@ function smartxEndpoints() {
   });
   return out.sort();
 }
-/** Musikstrom eines SmartX-Kanals ("mix:<Kanal>"): Der Motorsound wird dort hineingemischt (alsa_play.py mix). */
+/** mix:<通道> 由 alsa_play.py 将声浪混入指定的 SmartX 音乐流。 */
 function isMix(d) { return /^mix:/.test(d || ''); }
 function isSmartx(d) { return /(^|:)smartx:/.test(d || '') || isMix(d); }
-/** "smartx:<Name>" -> "plug:smartx:<Kanal>" (exakter Kanal oder erster, der mit <Name>_ beginnt). */
+/** 将 smartx:<名称> 解析到 plug:smartx:<通道>，先找全名，再找以该名称和下划线开头的通道。 */
 function resolveSmartx(d, list) {
   if (!/^smartx:/.test(d || '')) return d;
   const want = d.slice(7);
@@ -119,10 +101,10 @@ function resolveSmartx(d, list) {
     const base = want.replace(/_CF_\d+.*$/, '');
     hit = list.filter(function (n) { return n.indexOf(base + '_') === 0 || n === base; })[0] || null;
   }
-  if (!hit) hit = /_CF_\d+/.test(want) ? want : want + '_CF_48_STEREO'; // unbekannt: so probieren
+  if (!hit) hit = /_CF_\d+/.test(want) ? want : want + '_CF_48_STEREO'; // 未找到匹配时尝试原名。
   return 'plug:smartx:' + hit;
 }
-/** Ausgabeformat eines Geräts: SmartX-Kanäle nach Namen, sonst Synthese-Rate Stereo. */
+/** SmartX 根据设备名决定输出格式，其他设备使用合成采样率的双声道。 */
 function formatOf(dev) {
   if (isMix(dev)) return { rate: MIX_RATE, ch: 2 };
   const m = /smartx:.*_CF_(\d+)/.exec(dev || '');
@@ -132,8 +114,7 @@ function formatOf(dev) {
 }
 
 /**
- * Beobachtet (nur lesend), ob in einem SmartX-Kanal gerade Musik läuft: Schreibposition im Ringpuffer
- * /dev/shm/smartx_<Kanal>_p_ringbuffer. Aufbau und Prüfung wie in alsa_play.py (class Ring).
+ * 读取 /dev/shm/smartx_<通道>_p_ringbuffer 的写入位置来判断音乐是否播放，布局和校验见 alsa_play.py 的 Ring。
  */
 function MixProbe(channel) {
   this.channel = channel;
@@ -141,7 +122,7 @@ function MixProbe(channel) {
   this.fd = null; this.off = 0; this.ino = 0; this.findAt = 0; this.err = null; this.info = null;
   this.pos = null; this.movedAt = 0; this.buf = Buffer.alloc(48);
 }
-/** Kopf des Ringpuffers an Stelle o, oder null, wenn dort etwas nicht zusammenpasst. */
+/** 读取偏移 o 处的环形缓冲区头，布局不匹配返回 null。 */
 MixProbe.head = function (b, o, size) {
   const u = function (i) { return b.readUInt32LE(o + i * 4); };
   const per = u(0), num = u(1), ch = u(2), r = u(4), w = u(5), fmt = u(6), ss = u(7), lvl = u(8);
@@ -153,7 +134,7 @@ MixProbe.head = function (b, o, size) {
   if (!(base > 0 && base % 4 === 0 && base + n * ch * ss <= size)) return null;
   return { per: per, num: num, ch: ch, fmt: ['', 'f32', 's16', 's32'][fmt], w: w, lvl: lvl };
 };
-MixProbe.prototype._close = function () { if (this.fd !== null) { try { fs.closeSync(this.fd); } catch (e) { /* egal */ } } this.fd = null; this.pos = null; this.info = null; };
+MixProbe.prototype._close = function () { if (this.fd !== null) { try { fs.closeSync(this.fd); } catch (e) { /* 忽略异常。 */ } } this.fd = null; this.pos = null; this.info = null; };
 MixProbe.prototype._find = function () {
   let fd = null;
   try {
@@ -173,7 +154,7 @@ MixProbe.prototype._find = function () {
     this.fd = fd; this.ino = st.ino; this.size = st.size; this.err = null; this.pos = null;
   } catch (e) {
     this.err = e.code || e.message;
-    if (fd !== null && this.fd !== fd) { try { fs.closeSync(fd); } catch (x) { /* egal */ } }
+    if (fd !== null && this.fd !== fd) { try { fs.closeSync(fd); } catch (x) { /* 忽略异常。 */ } }
     this._close();
   }
 };
@@ -193,7 +174,7 @@ MixProbe.prototype.state = function (now) {
     ring: i ? i.num + 'x' + i.per + ' ' + i.ch + 'ch ' + i.fmt : null };
 };
 
-/** Aufruf des Players für ein Gerät (SmartX-Kanal oder "mix:<Kanal>"), oder null: kein Python oder kein solches Gerät. */
+/** 生成 SmartX 或 mix:<通道> 的播放器命令。Python 或设备不可用时返回 null。 */
 function playerFor(device) {
   const py = findPython();
   if (!isSmartx(device) || !py || !fs.existsSync(ALSA_SCRIPT)) return null;
@@ -203,7 +184,7 @@ function playerFor(device) {
 }
 
 // ---------------------------------------------------------------------------
-// PCM-Ausgabe über den Player (Kindprozess)
+// 将 PCM 数据写入播放器子进程。
 // ---------------------------------------------------------------------------
 function Output(onState, log, opts) {
   this.onState = onState || function () {};
@@ -232,7 +213,7 @@ Output.prototype.start = function () {
   log('starte ' + b.name + ' ' + b.path + ' ' + b.argv.join(' '));
   let child;
   try {
-    // der vierte Kanal (fd 3) trägt den Ausgangspegel
+    // 文件描述符 3 用于传递输出电平。
     child = cp.spawn(b.path, b.argv, { stdio: ['pipe', 'pipe', 'pipe', 'pipe'], env: Object.assign({}, process.env, { ICONIX_CTL: '1' }) });
   } catch (e) {
     this.error = 'Player startet nicht: ' + e.message; this.onState();
@@ -245,10 +226,10 @@ Output.prototype.start = function () {
   this.blocked = false;
   this.error = null;
   this.lastErr = '';
-  // gespielte Frames (Ausgaberate) laut Player; null = Player meldet nichts -> Takt nach Uhr
+  // 播放器回报的已播放帧，按输出采样率计。null 表示未回报，改以时钟控制。
   this.played = 0;
   this.startedAt = startedAt; this.gotPos = false;
-  // Das erste Öffnen eines SmartX-Kanals nach dem Hochfahren kann lange dauern (andere maßen bis 52 s)
+  // 车机启动后首次打开 SmartX 可能较慢，有测试记录达到 52 秒。
   this.opened = false; this.openMs = null; this.sent = 0;
   let rest = '';
   child.stdout.setEncoding('ascii');
@@ -270,10 +251,10 @@ Output.prototype.start = function () {
   function noteStderr(raw) {
     const line = raw.trim();
     if (!line || self.child !== child) return;
-    // Aussetzer zählen statt als Fehler werten
+    // 记录欠载次数并继续播放。
     if (/underrun|xrun/i.test(line)) {
       self.underruns++;
-      if (!/Stille nachgelegt/.test(line)) self.xruns++;   // Puffer der Soundkarte leer (Player kam zu spät), sonst fehlte Nachschub
+      if (!/Stille nachgelegt/.test(line)) self.xruns++;   // 统计声卡缓冲用尽或写入跟不上。
       if (self.underruns <= 5 || self.underruns % 50 === 0) log(b.name + ': ' + line + ' (#' + self.underruns + ')');
       return;
     }
@@ -282,12 +263,12 @@ Output.prototype.start = function () {
     self.lastErr = line.slice(0, 120); log(b.name + ': ' + line);
   }
   this.ctl = child.stdio[3]; this.ctlDb = 0;
-  this.ctl.on('error', function () { /* egal */ });
-  child.stdin.on('error', function () { /* EPIPE -> exit folgt */ });
+  this.ctl.on('error', function () { /* 忽略异常。 */ });
+  child.stdin.on('error', function () { /* EPIPE 后会触发 exit。 */ });
   child.stdin.on('drain', function () { self.blocked = false; });
-  // ließ sich das Programm gar nicht starten, kommt nur 'error' und kein 'exit' – sonst gälte es für immer als laufend
+  // 进程无法启动时只有 error 事件，需清除运行状态。
   child.on('error', function (e) { self.lastErr = e.message; if (!child.pid) gone('-', e.code || e.message); });
-  // The process can exit before its final ALSA error reaches stderr.
+  // 进程可能先退出，最后一条 ALSA 错误随后才从 stderr 到达。
   child.on('close', function (code, sig) {
     noteStderr(stderrRest);
     gone(code, sig);
@@ -309,7 +290,7 @@ Output.prototype.start = function () {
   return true;
 };
 
-/** Kanal ist offen: merken, wie lange es gedauert hat. */
+/** 通道打开时记录耗时。 */
 Output.prototype._open = function () {
   if (this.opened) return;
   this.lastFailure = null;
@@ -318,39 +299,38 @@ Output.prototype._open = function () {
   this.onState();
 };
 
-/** Player beenden. next: gleich folgt ein anderer (Wechsel des Tonwegs) – der Dienst behält seine Echtzeit-Priorität. */
+/** 退出播放器。next 表示切换路由后马上启动另一个播放器，此时保留服务的实时优先级。 */
 Output.prototype.stop = function (next) {
   if (!this.child || this.stopping) return;
   this.stopping = true;
-  if (next) { try { this.ctl.write('K\n'); } catch (e) { /* egal */ } }
-  try { this.child.stdin.end(); } catch (e) { /* egal */ }
+  if (next) { try { this.ctl.write('K\n'); } catch (e) { /* 忽略异常。 */ } }
+  try { this.child.stdin.end(); } catch (e) { /* 忽略异常。 */ }
   const c = this.child;
-  setTimeout(function () { try { c.kill('SIGTERM'); } catch (e) { /* egal */ } }, 300);
+  setTimeout(function () { try { c.kill('SIGTERM'); } catch (e) { /* 忽略异常。 */ } }, 300);
 };
 
-/** Ausgangspegel (dB) an den Player geben: gleicht den Lautstärkeknopf des Autos aus (cfg.outDb). */
+/** 向播放器传递 cfg.outDb，补偿车机旋钮引起的 dB 变化。 */
 Output.prototype.level = function (db) {
   if (!this.child || !this.ctl || db === this.ctlDb) return;
   this.ctlDb = db;
-  try { this.ctl.write('G ' + Math.pow(10, db / 20).toFixed(5) + '\n'); } catch (e) { /* egal */ }
+  try { this.ctl.write('G ' + Math.pow(10, db / 20).toFixed(5) + '\n'); } catch (e) { /* 忽略异常。 */ }
 };
 
-/** Frames (in Synthese-Rate), die zusammen ein Ausgabe-Frame ergeben (2 bei 24-kHz-Kanälen). */
+/** 每个输出帧所用的合成帧数，24 kHz 通道为 2。 */
 Output.prototype.step = function () { return Math.max(1, Math.round(RATE / (this.fmt.rate || RATE))); };
 
 Output.prototype.write = function (buf) {
   if (!this.child || this.blocked) return false;
-  this.sent += buf.length / (2 * (this.fmt.ch === 1 ? 1 : 2));   // Frames in Ausgaberate, seit dem Start dieses Players
+  this.sent += buf.length / (2 * (this.fmt.ch === 1 ? 1 : 2));   // 自当前播放器启动以来已提交的帧数，按输出采样率计。
   const ok = this.child.stdin.write(buf);
   if (!ok) this.blocked = true;
   return true;
 };
 
-// Im Musikstrom ist die Musik bis an die Grenze ausgesteuert: Motorsound dort etwas leiser ansetzen
+// 音乐流的峰值已接近满幅，混入声浪时使用较低增益。
 const MIX_BASE = 0.7;
 /**
- * Float32 Stereo -> S16LE (ch 1: beide Seiten gemittelt), gain: fester Pegel. Int16Array-Sicht statt writeInt16LE: Das Head Unit
- * ist little-endian, und Buffer.alloc liefert immer byteOffset 0.
+ * 将 Float32 双声道转成 S16LE，单声道取两边平均，gain 为固定增益。车机使用小端序且 Buffer.alloc 的 byteOffset 为 0，可用 Int16Array 视图直接写入。
  */
 function toPcm(f32, frames, ch, gain) {
   const g = gain || 1, n = ch === 1 ? frames : frames * 2, buf = Buffer.alloc(n * 2);
@@ -362,8 +342,7 @@ function toPcm(f32, frames, ch, gain) {
   return buf;
 }
 
-// The preview supplies known RPMs/drops to the same gain rules used on the car.
-// One high-load pair at 3/4 s and one lower-RPM pair at 6.4/7.5 s.
+// 试听将预设的转速和转速落差交给实车共用的增益规则。3 秒、4 秒为高负载的一组，6.4 秒、7.5 秒为低转速的一组。
 function sweepAt(t, cfg, previous) {
   const idle = cfg.carIdle || 800, red = cfg.carRedline || 4800;
   const highDrop = (red - idle) * 0.25;
@@ -383,7 +362,7 @@ function sweepAt(t, cfg, previous) {
 }
 
 // ---------------------------------------------------------------------------
-// Engine: Synth + Ausgabe + Taktgeber
+// 将合成器、输出和节拍控制组合为 Engine。
 // ---------------------------------------------------------------------------
 function Engine(opts) {
   opts = opts || {};
@@ -391,23 +370,23 @@ function Engine(opts) {
   this.log = opts.log || function () {};
   this.onStatus = opts.onStatus || function () {};
   this.synth = new Synth(RATE);
-  this.device = null;     // Tonweg, kommt mit den Einstellungen der App ("smartx:<Name>" oder "mix:<Kanal>")
+  this.device = null;     // 应用设置传入的路由，采用 smartx:<名称> 或 mix:<通道>。
   this.out = new Output(function () { self._changed(); }, this.log, {});
   this.wantSound = false; this.lastRetry = 0;
   this.lastParams = 0;
   this.testUntil = 0; this.testStart = 0;
   this.silentSince = 0;
   this.t0 = 0; this.written = 0;
-  this.lastTick = clock.now(); this.late = 0; this.gapMs = 0;   // verspätete Takte, längste Pause zwischen zwei Takten
+  this.lastTick = clock.now(); this.late = 0; this.gapMs = 0;   // 记录延迟唤醒次数和最长唤醒间隔。
   this.fbFloor = FB_LEAD_MS; this.fbFloorAt = 0;
   this.f32 = new Float32Array(MAX_CHUNK * 2);
   this.timer = null;
   this.outDb = 0;
-  this.warm = null; this.warmLeft = 60;        // Synthese warmlaufen lassen, bevor der erste Ton gebraucht wird
+  this.warm = null; this.warmLeft = 60;        // 首次输出前预热合成器。
   this.probes = []; this.probeTimer = null; this.probeKey = '';
 }
 
-/** Musikströme beobachten (Namen der Kanäle; leer = keine). */
+/** 监控指定通道的音乐流，空列表表示不监控。 */
 Engine.prototype.setProbes = function (names) {
   const self = this, list = Array.isArray(names) ? names.filter(function (n) { return /^[A-Za-z0-9_]{1,80}$/.test(n); }).slice(0, 4) : [];
   if (list.join() === this.probes.map(function (p) { return p.channel; }).join()) return;
@@ -420,7 +399,7 @@ Engine.prototype.setProbes = function (names) {
     const now = clock.now();
     if (now < next) return;
     self.probes.forEach(function (p) { p.poll(now); });
-    // kein Kanal da: nur einmal je Sekunde nachsehen
+    // 通道不存在时每秒查一次。
     next = self.probes.some(function (p) { return p.fd !== null; }) ? 0 : now + MIX_FIND_MS;
     const key = JSON.stringify(self.mixState(now));
     if (key !== self.probeKey) { self.probeKey = key; self._changed(); }
@@ -436,7 +415,7 @@ Engine.prototype.mixState = function (now) {
 
 Engine.prototype.configure = function (cfg) {
   this.synth.configure(cfg);
-  // Testsound hat "Stumm" kurz aufgehoben, und jetzt schaltet jemand den Ton an: nach dem Test nicht wieder stumm
+  // 试听临时解除静音期间，若用户主动恢复声音，试听结束后保留这个设置。
   if (this._testUnmuted && this.synth.cfg.enabled) this._testUnmuted = false;
   if (cfg && 'outDb' in cfg) { this.outDb = isFinite(+cfg.outDb) ? Math.max(-40, Math.min(15, +cfg.outDb)) : 0; this.out.level(this.outDb + this._lift()); }
   if (cfg && 'steady' in cfg) this.steady = !!cfg.steady;
@@ -461,8 +440,7 @@ Engine.prototype.params = function (p) {
     const s = this.synth, oldLift = s.lift, oldBurst = s.burst;
     s.setParams(p);
     if (p.effect === 'overrun' || p.effect === 'shift' || p.effect === 'downshift') {
-      // Keep input recognition and actual synthesis counts separate: an
-      // accepted lift may still generate zero pulses if it decays quickly.
+      // 分开记录识别的事件与实际合成的脉冲。收油事件通过检测后，若负载衰减过快仍可能没有脉冲。
       const accepted = p.effect === 'overrun' ? !!s.lift && s.lift !== oldLift : !!s.burst && s.burst !== oldBurst;
       this.lastDriveEffect = { type:p.effect, source:p.effectSource, gear:p.gear, rpm:s.effectRpm,
         load:p.effect === 'overrun' && Number.isFinite(p.liftLoad) ? Math.min(1, Math.max(0, p.liftLoad)) : s.target.load,
@@ -485,7 +463,7 @@ Engine.prototype.test = function () {
   this.synth.cancelLift();
   this.testElapsed = 0;
   this.testStart = clock.now(); this.testUntil = this.testStart + 9000;
-  this.out.error = null;      // nach einem Fehler sofort erneut probieren
+  this.out.error = null;      // 出错后立即允许重试。
   this._changed();
   this.wake();
 };
@@ -513,7 +491,7 @@ Engine.prototype.status = function () {
   };
 };
 
-Engine.prototype._changed = function () { try { this.onStatus(this.status()); } catch (e) { /* egal */ } };
+Engine.prototype._changed = function () { try { this.onStatus(this.status()); } catch (e) { /* 忽略异常。 */ } };
 
 Engine.prototype.start = function () {
   if (this.timer || this.running) return;
@@ -522,7 +500,7 @@ Engine.prototype.start = function () {
   this._loop();
 };
 
-// Taktgeber: 10 ms, solange Ton läuft oder gewünscht ist, sonst 200 ms (spart im Stand/ohne Daten fast alles)
+// 有播放请求时定时周期为 10 毫秒，无播放时为 200 毫秒，减少怠速消耗。
 Engine.prototype._busy = function () {
   return !!(this.out.child || this.wantSound || this.steady || clock.now() < this.testUntil);
 };
@@ -535,8 +513,7 @@ Engine.prototype._loop = function () {
   this.timer = setTimeout(function () { self._loop(); }, this._busy() ? TICK_MS : IDLE_TICK_MS);
 };
 /**
- * Warmlaufen: Die ersten Blöcke rechnet Node noch unübersetzt, auf dem Head Unit viel langsamer als später – der Ton
- * stockte dadurch in der ersten Sekunde. Darum vorab in kleinen Stücken ins Leere rechnen (24 kHz wie im Auto).
+ * Node 最初几个音频块还未完成优化，在车机上会明显较慢，曾造成第一秒断续。预先以车机常用的 24 kHz 分小块合成并丢弃采样。
  */
 Engine.prototype._warm = function () {
   if (!this.warm) this.warm = new Synth(RATE % MIX_RATE === 0 ? MIX_RATE : RATE);
@@ -548,7 +525,7 @@ Engine.prototype._warm = function () {
   }
   if (!this.warmLeft) this.warm = null;
 };
-/** Sofort einen Takt auslösen, wenn der Taktgeber gerade im langsamen Modus ist. */
+/** 定时器在慢速轮询时，立即执行一次。 */
 Engine.prototype.wake = function () {
   if (!this.running || this._busy()) return;
   if (this.timer) clearTimeout(this.timer);
@@ -562,7 +539,7 @@ Engine.prototype.stop = function () {
   this.out.stop();
 };
 
-/** Oben im Drehzahlband bis LIFT_DB lauter, am Ausgang: Die Synthese selbst ist dort schon am Anschlag. In 0,25-dB-Schritten. */
+/** 在高转速区于输出端以每步 0.25 dB 补偿，最高 LIFT_DB。此时合成峰值已接近上限。 */
 Engine.prototype._lift = function () {
   if (this.steady) return 0;
   const s = this.synth, x = Math.max(0, Math.min(1, (s.rpm / s.profile.maxRpm - 0.45) / 0.4));
@@ -571,7 +548,7 @@ Engine.prototype._lift = function () {
 
 Engine.prototype._tick = function () {
   const now = clock.now(), synth = this.synth, out = this.out;
-  // zählt Wakeups, die so spät kamen, dass der Vorlauf aufgebraucht war
+  // 统计唤醒太迟而耗尽预写缓冲的次数。
   const gap = out.child && this.ticking ? now - this.lastTick : 0;
   this.gapMs = Math.max(this.gapMs, gap);
   this.ticking = !!out.child;
@@ -588,7 +565,7 @@ Engine.prototype._tick = function () {
   } else {
     synth.stale = now - this.lastParams > STALE_MS;
   }
-  // Testsound auch bei "Stumm" hörbar machen
+  // 静音时也允许试听。
   const wantSound = (synth.cfg.enabled || testing) && (!synth.stale || testing);
   if (testing && !synth.cfg.enabled) { synth.cfg.enabled = true; this._testUnmuted = true; }
   if (!testing && this._testUnmuted) { synth.cfg.enabled = false; this._testUnmuted = false; }
@@ -597,7 +574,7 @@ Engine.prototype._tick = function () {
   if (wantSound) this.silentSince = 0;
   else if (!this.silentSince) this.silentSince = now;
 
-  // Kanal ließ sich nicht öffnen (z. B. noch nicht da): regelmäßig neu auflösen und erneut probieren
+  // 通道打开失败时重新解析并定时重试，例如通道尚未出现。
   if (wantSound && !out.child && out.error && now - this.lastRetry > SMARTX_RETRY_MS) {
     this.lastRetry = now;
     if (resolveSmartx(this.device) !== out.opts.device) { this.setDevice(this.device); return; }
@@ -614,24 +591,20 @@ Engine.prototype._tick = function () {
 
   const step = out.step();
   let due;
-  // Player meldet 1,5 s nach dem Öffnen noch nichts (alte alsa_play.py?) -> zurück zum Takt nach Uhr statt still zu
-  // bleiben. Nicht, solange er den Kanal noch öffnet: Sonst liefe die Pipe voll (über 1 s Ton) und alles käme danach
-  // dauerhaft verspätet.
+  // 打开 1.5 秒后若播放器仍无回报，回退到按时钟供数。通道尚未打开前继续等待，防止积压超过 1 秒的管道数据。
   if (out.played === 0 && !out.gotPos && out.opened !== false && out.startedAt && now - (out.openedAt || out.startedAt) > 1500) {
     out.played = null; this.t0 = now; this.written = 0;
     this.log(out.backend + ': keine Rückmeldung vom Player – Takt nach Uhr');
   }
   if (out.played != null) {
-    // Regelkreis: nur nachschreiben, was bis zum Ziel-Vorlauf fehlt (geschrieben − gespielt = was ansteht)
-    // Vorlauf anpassen: Aussetzer -> mehr Reserve, lange keine -> wieder knapper
+    // 只补齐到目标预写量，待播帧数为已写减已播。欠载时增加余量，稳定后再逐步缩小。
     if (this.fbLead == null) { this.fbLead = Math.max(FB_LEAD_MS, FB_LEAD_START); this.fbUnder = out.underruns || 0; this.fbCalm = now; }
-    // lange Pause zwischen zwei Takten: Reserve schaffen, bevor sie beim nächsten Mal zum Aussetzer wird
-    // (länger als der größte Vorlauf: ließe sich ohnehin nicht überbrücken)
+    // 在过长的调度间隔再次引发欠载之前增加余量。超过最大预写量的间隔无法通过缓冲弥补。
     if (gap <= FB_LEAD_MAX && gap + FB_GAP_MS > this.fbFloor && this.fbFloor < FB_LEAD_MAX) {
       this.fbFloor = Math.min(FB_LEAD_MAX, gap + FB_GAP_MS); this.fbFloorAt = now;
       if (this.fbLead < this.fbFloor) this.fbLead = this.fbFloor;
     }
-    // beim Mischen hilft mehr Vorlauf nicht gegen einen zu späten Player (nur die Musik gibt dort den Takt vor)
+    // 混入音乐流时由音乐提供时钟，增大预写量无法弥补播放器延迟。
     const under = (out.underruns || 0) - (isMix(out.opts.device) ? out.xruns || 0 : 0);
     if (under < this.fbUnder) this.fbUnder = under;
     if (under > this.fbUnder) {
@@ -642,15 +615,14 @@ Engine.prototype._tick = function () {
       if (this.fbFloor > FB_LEAD_MS && now - this.fbFloorAt > FB_FLOOR_MS) { this.fbFloor = Math.max(FB_LEAD_MS, this.fbFloor - 10); this.fbFloorAt = now; }
       if (now - this.fbCalm > 4000 && this.fbLead > this.fbFloor) { this.fbLead = Math.max(this.fbFloor, this.fbLead - 10); this.fbCalm = now; }
     }
-    // Was ansteht: alles, was dieser Player je bekam (out.sent, wird nie zurückgesetzt), minus was er gespielt hat.
-    // Nie negativ (Rundung): sonst schriebe der Dienst über den Vorlauf hinaus vor – mehr Verzögerung.
+    // 待播量为当前播放器累计接收量 out.sent 减去已播放量，至少为零，避免舍入后多写造成延迟。
     const queued = Math.max(0, (out.sent != null ? out.sent : this.written / step) - out.played);
     due = Math.floor((this.fbLead / 1000 * RATE / step - queued)) * step;
   } else {
     due = Math.floor((now - this.t0 + LEAD_MS) / 1000 * RATE) - this.written;
-    if (due > RATE / 2) { this.t0 = now; this.written = 0; due = Math.floor(LEAD_MS / 1000 * RATE); } // Resync nach Hänger
+    if (due > RATE / 2) { this.t0 = now; this.written = 0; due = Math.floor(LEAD_MS / 1000 * RATE); } // 卡顿后重新同步时钟。
   }
-  // Synthese direkt in der Rate des Kanals (24 kHz: halbe Rechenzeit, kein Umrechnen)
+  // 直接按通道采样率合成。24 kHz 时无需转换，可减少计算。
   if (synth.sr !== RATE / step) this._rebuildSynth(RATE / step);
   out.level(this.outDb + this._lift());
   const gain = isMix(out.opts.device) ? MIX_BASE : 1;
@@ -661,8 +633,7 @@ Engine.prototype._tick = function () {
     const peak = this.synth.render(this.f32, n / step) * gain;
     const driveEffect = !testing && this.lastDriveEffect;
     if (driveEffect && driveEffect.accepted && out.opened !== false) {
-      // Meter the pulses that reached the player's PCM path, not merely the
-      // event candidates. This does not measure sound at the speakers.
+      // 仪表记录已进入播放器 PCM 路径的音效脉冲。这个读数无法反映扬声器的实际声压。
       if (driveEffect.type === 'overrun') driveEffect.pulses += this.synth.liftSerial - liftSerial;
       else if (burst && burst === this.lastDriveBurst && burst.frame > 0) driveEffect.pulses = 1;
     }
@@ -686,24 +657,24 @@ Engine.prototype._tick = function () {
   }
 };
 
-/** Synth mit anderer Abtastrate neu anlegen; Einstellungen und Fahrzeugdaten bleiben erhalten. */
+/** 更改采样率时重建合成器，保留设置和车况。 */
 Engine.prototype._rebuildSynth = function (rate) {
   const old = this.synth, s = new Synth(rate);
   s.configure(Object.assign({}, old.cfg));
-  // ein angefordertes, noch nicht übernommenes Profil (pending) gilt – sonst spielte nach dem Start das alte weiter
+  // 重建时采用待切换的音色，避免重启输出后仍播放旧音色。
   s._setProfile(old.pending || old.cfg.profile); s._reset();
   s.target = Object.assign({}, old.target); s.stale = old.stale;
   s.effectRpm = old.effectRpm;
-  // Motorstart gerade erkannt, während der Player startet: Startsound nicht verlieren
+  // 若播放器启动期间识别到了点火，保留待播放的启动声。
   s.offTime = old.offTime; s.startT = old.startT;
   this.synth = s;
   this.log('Synthese mit ' + rate + ' Hz');
 };
 
 // ---------------------------------------------------------------------------
-// Technische Diagnose (in einem eigenen Prozess, siehe iconix-audiod.js --diag-json)
+// 技术诊断在独立进程执行，见 iconix-audiod.js --diag-json。
 // ---------------------------------------------------------------------------
-/** Ringpuffer aller SmartX-/AVB-Kanäle (alsa_play.py rings, nur lesend, ~1 s) – nur im Diagnose-Prozess aufrufen. */
+/** 用 alsa_play.py rings 只读检查 SmartX 和 AVB 环形缓冲，约需 1 秒，仅在诊断进程调用。 */
 function rings() {
   const py = findPython();
   if (!py || !fs.existsSync(ALSA_SCRIPT)) return { rings: [], error: 'kein Python' };

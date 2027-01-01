@@ -1,21 +1,12 @@
 'use strict';
 /**
- * gen.js - generate an app's someipInterfaces/ (+ acl.json) the way MainApp's
- * installer does, using BMW's own generator modules extracted from the
- * firmware (IFConfigGenerator.js, AclGenerator.js in this folder).
- *
- *   node gen.js <someip-interfaces.json> <manifest.json> <userId> <outDir>
- *
- * On the head unit the catalog is /etc/oap/someip/someip-interfaces.json.
- * Node 8 compatible (runs on the unit at install time).
+ * 用车机固件中的 IFConfigGenerator.js 和 AclGenerator.js，为应用生成 someipInterfaces/ 与 acl.json，流程与 MainApp 安装器一致。
+ * 运行 node gen.js <someip-interfaces.json> <manifest.json> <userId> <输出目录>。车机主目录在 /etc/oap/someip/someip-interfaces.json。安装时在 Node 8 上运行。
  */
 const fs = require('fs');
 const path = require('path');
 
-// BMW's generators live inside MainApp's AppManagement bundle on the unit.
-// A local copy (<name>.js next to this file) is used if present; otherwise the
-// module is loaded straight from the unit's firmware, so nothing of BMW's has
-// to be shipped with the kit.
+// BMW 生成器位于车机的 MainApp AppManagement 包中。优先使用当前目录提供的本地模块，否则直接从车机固件加载。
 const APPMGMT = process.env.OAP_APPMGMT || '/usr/lib/oap-mainapp/src/AppManagement/AppManagement.js';
 let bundleReq = null, bundleText = null;
 function fromFirmware(name) {
@@ -25,7 +16,7 @@ function fromFirmware(name) {
     if (!bundleReq) {
         const tail = /,\{\},\[\d+\]\)\s*;?\s*$/;
         if (!tail.test(bundleText)) throw new Error('unexpected AppManagement bundle format');
-        // same bundle, but with no entry module, so only what we ask for runs
+        // 移除原包入口，只加载请求的模块。
         bundleReq = new Function('require', 'return ' + bundleText.replace(tail, ',{},[])'))(require);
     }
     return bundleReq(m[1]);

@@ -1,35 +1,14 @@
 /*
- * Sound Drive – Motor-/Elektro-Sound-Synthese, Version 2 (physikalisch informiert)
- *
- * Läuft im Audio-Dienst auf dem Head Unit (Node 8) und in der App (Rückfall). Nur ES2017-Syntax.
- *
- *   var s = new IconixSynth(48000);
- *   s.configure({ profile: 'six', volume: 0.7 });
- *   s.setParams({ rpm: 2500, load: 0.6, speed: 80, overrun: false });
- *   s.render(float32InterleavedStereo, frames);   // -> Spitzenwert
- *
- * Aufbau Verbrenner (nach Baldan et al. 2015 "Physically informed car engine sound synthesis" und den
- * offenen Umsetzungen engine-sound-lab / ice-engine-simulator – Ideen und Größenordnungen, kein Code):
- *
- *   Kurbelwelle (720°-Zyklus, Zündwinkel je Zylinder laut Zündfolge, Leerlauf-Ungleichförmigkeit)
- *     -> je Zündung ein Abgas-Druckimpuls: weicher Anstieg, schneller Abfall (Vorauslass) + Nachlauf,
- *        Breite aus Drehzahl, Schärfe aus Last, Streuung von Zyklus zu Zyklus und von Zylinder zu Zylinder
- *     -> zwei Krümmerbänke (Rohr-Waveguides, ungleiche Längen) -> Sammler -> Hauptrohr (Waveguide mit
- *        invertierter Reflexion am offenen Ende) -> Schalldämpferkammer (Kammmodell) -> Dämpfer-Tiefpass
- *        -> Abstrahlung (Fluss + gefilterte Ableitung) -> Gleichanteil weg
- *   + Körperschall: tiefpassgefilterte Zündimpulse (das dumpfe Brummen, das über die Karosserie kommt)
- *   Keine Knackser: Impulse beginnen weich (Anstieg >= 0,7 ms, im Innenraum hört man keine Einzelschläge),
- *   Lastwechsel werden geglättet, kein Mechanik-Klicken, keine Schubumluft, kein Turbo-Rauschen;
- *   nur ein Hauch Rauschen in den Impulsen (Textur), kein Ansaugrauschen.
- *   -> Innenraum: Bassanhebung (Karosserie-Dröhnen 60–90 Hz), Tiefpass ~2–3 kHz (Karosserie dämmt Höhen),
- *      weiche Sättigung, Schutz-Tiefpass 6,5 kHz (nichts darüber -> kein Aliasing, nichts Schrilles)
- *
- * Warum so: Motorsound besteht aus Druckimpulsen, nicht aus Dauertönen; reine Sinus-Obertöne klingen
- * synthetisch und pfeifen. Im Innenraum dominieren tiefe Ordnungen, Höhen über ~2 kHz sind stark gedämpft.
- * Halbordnungen (Brummen) entstehen von selbst aus Zündfolge, Bänken und Zylinder-Streuung.
- *
- * Kosten: pro Sample ein paar aktive Impulse, 4 Verzögerungsleitungen, ~8 Biquads – Steuergrößen nur alle
- * CR = 32 Samples. Keine Allokationen in den Audio-Schleifen.
+ * 模拟声浪的燃油与电机声合成器，第 2 版，采用基于物理的模型。
+ * 在车机 Node 8 音频服务及应用的备用路径中运行，使用 ES2017 语法。
+ * 创建 IconixSynth(48000)，用 configure 设置音色和音量，用 setParams 设置转速、负载、车速和是否收油，再用 render 向交错的双声道浮点缓冲区写入采样并返回峰值。
+ * 燃油模型参考 Baldan 等（2015）的发动机声合成论文及 engine-sound-lab、ice-engine-simulator 的思路和参数量级。
+ * 曲轴以 720° 为一个点火周期。按点火顺序为各缸生成排气压力脉冲，升沿较缓，排气提前开启后快速下降并拖尾。脉冲宽度随转速、尖锐度随负载变化，引入逐周期和逐缸差异。
+ * 两排歧管分别通过不同长度的波导汇入集气管和主管。主管末端产生反相反射，随后经梳状消声器、低通和末端辐射。辐射由气流及滤波后的变化率组成，再去除直流分量。低通后的点火脉冲用来模拟车身传入的低频振动。
+ * 脉冲最短升沿 0.7 毫秒，平滑负载变化以避免突发杂音。只给脉冲加少量纹理噪声。
+ * 车厢模型增强 60～90 Hz 的共鸣，经约 2～3 kHz 低通、软饱和和 6.5 kHz 保护低通。
+ * 发动机声来自压力脉冲。车内以低阶成分为主，约 2 kHz 以上被强烈衰减。半阶成分由点火顺序、歧管分组和各缸差异共同形成。
+ * 每个采样只处理少量活跃脉冲、4 条延迟线和约 8 个双二阶滤波器。控制量每 CR（32 个采样）更新，音频循环内无内存分配。
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./profiles'));
@@ -38,55 +17,47 @@
   'use strict';
 
   var TWO_PI = Math.PI * 2;
-  var CR = 32;               // Control-Rate
+  var CR = 32;               // 控制周期。
   var INV32 = 1 / 4294967296;
-  var C_EXH = 520;           // Schallgeschwindigkeit im heißen Abgas (m/s)
-  var MAXP = 24;             // gleichzeitige Impulse
-  // oben im Drehzahlband kräftiger: Die Spitzen sind dort schon am Anschlag, lauter wirkt es nur mit mehr Ton im Bereich 200–600 Hz (hört das
-  // Ohr viel besser als den Bass). Anhebung vor der Sättigung (macht dichter, nicht spitzer), ab halber Höchstdrehzahl, bis topDb des Profils.
+  var C_EXH = 520;           // 热排气中的声速，单位 m/s。
+  var MAXP = 24;             // 高转速区的重叠脉冲峰值接近上限。在饱和前提升更易感知的 200～600 Hz，从最高转速的一半起逐步增加到音色的 topDb，增加厚度并限制尖峰。
   var TOP_HZ = 330, TOP_Q = 0.55, TOP_DB = 3, TOP_FROM = 0.45, TOP_FULL = 0.85;
-  // Lautstärke 100 % = früher 150 % (Boost): der Überschuss über 1 geht in den Begrenzer
+  // 100% 音量相当于旧版的 150%，超过 1 的部分交由限幅器处理。
   var VOL_SCALE = 1.5;
-  // Fahrmodus (Fahrerlebnisschalter): wie aggressiv der Sound ist. -1 = Eco (dezent, dumpf), 0 = Comfort,
-  // 1 = Sport (lauter, offener, bellender), 1,4 = Sport+. Übergang weich über ~1 s.
+  // 驾驶模式决定声浪的激进程度。-1 为节能，0 为舒适，1 为运动，1.4 为运动增强。切换约用 1 秒平滑过渡。
   var MODE_AGG = { eco: -1, comfort: 0, sport: 1, sportplus: 1.4 };
-  // Lautstärke steigt mit dem Tempo (Wind- und Abrollgeräusche): ab 50 km/h, volle Anhebung (cfg.speedVol dB) ab 130 km/h
+  // 随车速增加补偿风噪和胎噪。50 km/h 开始，130 km/h 达到 cfg.speedVol。
   var SPD_FROM = 50, SPD_FULL = 130;
-  // Startsound beim Motorstart: Anlassen (Starter dreht den Motor), Anspringen mit Hochdrehen, Absinken auf Leerlauf
-  // Kurz und an der echten Drehzahl: 0,25 s Anlasser, danach folgt der Sound sofort dem Motor, nur mit einem
-  // kleinen, abklingenden Hochdrehen (sonst wirkt der Start verzögert, weil eine feste Kurve die echte überdeckt)
+  // 声音模拟起动机带转、点火升转和回落至怠速。起动机阶段约 0.25 秒，之后立即跟随实测转速，叠加短暂衰减的升转效应，避免固定曲线造成延迟。
   var START_CRANK = 0.25, START_END = 1.1;
-  // Fortschreiben der Drehzahl zwischen zwei Meldungen: höchstens RPM_AHEAD, keine Steigung über RPM_GLITCH (U/min je s)
-  var RPM_AHEAD = 180, RPM_GLITCH = 9000, RPM_RATE_MAX = 2500;   // schnellere Wechsel (Schalten) nur gebremst fortschreiben: sonst schwingt der Ton über
-  var DUCK_GAIN = 0.25;      // abgesenkt (Telefon, Ansage): ~-12 dB
+  // 在两次转速上报之间外推，最长 RPM_AHEAD，斜率上限 RPM_GLITCH，单位为每秒转速变化。
+  var RPM_AHEAD = 180, RPM_GLITCH = 9000, RPM_RATE_MAX = 2500;   // 对换挡等快速变化限制外推，减少声调过冲。
+  var DUCK_GAIN = 0.25;      // 通话或播报时衰减约 12 dB。
   var LIM_FROM = 0.9, LIM_SLOPE = 0.45;
-  // Pegelkarte (wie die Kennfelder eines Active Sound Design; ersetzt den Kompressor, der Teillast und Vollgas fast gleich
-  // laut machte). dB bezogen auf die Spitze 1 bei Lautstärke ~67 %: Grundpegel ohne Last im Leerlauf, + Last, + Drehzahl
-  // (Anteil an der Höchstdrehzahl ^1,3), Schub über dem Grundpegel; höchstens MAP_TOP_DB (den Rest nimmt der Begrenzer).
-  // Idee aus TomWrks Sound 1.4.0 (pnda420/sounds, MIT-Lizenz), einem Ableger von Sound Drive. Dazu je Profil levelDb.
+  // 电平映射替代容易抹平部分负荷和全油门差异的压缩器。以约 67% 音量下的满幅峰值为参考。
+  // 用怠速无负荷基准、负载、转速比例的 1.3 次方以及收油增量算出目标电平。最高 MAP_TOP_DB，剩余峰值由限幅器处理，再计入音色的 levelDb。
+  // 映射思路参考 Sound Drive 的衍生项目 TomWrks Sound 1.4.0（pnda420/sounds，MIT）。
   var MAP_BASE_DB = -12, MAP_LOAD_DB = 8, MAP_RPM_DB = 10, MAP_OVR_DB = 1, MAP_TOP_DB = 4;
-  // Bezug der Normierung: Effektivwert (~200 ms) x MAP_CREST (~8 dB Spitzenfaktor), mindestens MAP_PK_SHARE der Spitze.
-  // Herunter sofort, hinauf in ~200 ms; nach Stille (Anlassen, Datenlücke) mit kleiner Verstärkung (1 / PK_FLOOR_START) beginnen
+  // 归一化参考为约 200 毫秒的有效值乘以 MAP_CREST（约 8 dB 峰值因数），并受 MAP_PK_SHARE 的峰值下限约束。快速降低增益，约 200 毫秒恢复。静音后以 1 / PK_FLOOR_START 起步。
   var MAP_UP_S = 0.15;
   var MAP_CREST = 2.5, MAP_PK_SHARE = 0.85, PK_FLOOR = 0.006, PK_SILENT = 0.004, PK_FLOOR_START = 0.3;
 
   function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
   function finite(x, d) { return (typeof x === 'number' && isFinite(x)) ? x : d; }
-  // weicher Begrenzer oberhalb 0,8 (statt hartem Abschneiden bei 1)
+  // 超过 0.8 开始软限幅，避免在 1 处硬削波。
   function softLimit(s) { var a = s < 0 ? -s : s, y = 0.85 + 0.13 * Math.tanh((a - 0.85) / 0.13); return s < 0 ? -y : y; }
   function val(v, d) { return v == null ? d : v; }
   function smooth(x) { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); }
-  // Effects reach the existing level at the top of the curve. Lower RPM and
-  // smaller RPM changes only attenuate that level, keeping the limiter margin.
+  // 高转速和大转速落差时，音效达到原电平。较低转速或较小落差只衰减，以保留限幅余量。
   function effectRpmGain(rpm) { return 0.30 + 0.70 * smooth((rpm - 1500) / 2700); }
   function upshiftGain(rpmBefore, drop) {
     return effectRpmGain(rpmBefore) * (0.25 + 0.75 * smooth((drop - 120) / 1100));
   }
 
   // ---------------------------------------------------------------------------
-  // Bausteine
+  // 合成组件。
   // ---------------------------------------------------------------------------
-  /** Biquad (RBJ-Kochbuch), transponierte Direktform II. */
+  /** RBJ 公式的双二阶滤波器，转置直接二型。 */
   function Biquad() { this.b0 = 1; this.b1 = 0; this.b2 = 0; this.a1 = 0; this.a2 = 0; this.z1 = 0; this.z2 = 0; }
   Biquad.prototype.set = function (type, f, q, sr, db) {
     f = clamp(f, 10, sr * 0.45);
@@ -96,7 +67,7 @@
     else if (type === 'hp') { b0 = (1 + cs) / 2; b1 = -(1 + cs); b2 = b0; a0 = 1 + al; a1 = -2 * cs; a2 = 1 - al; }
     else if (type === 'bp') { b0 = al; b1 = 0; b2 = -al; a0 = 1 + al; a1 = -2 * cs; a2 = 1 - al; }
     else if (type === 'peak') { b0 = 1 + al * A; b1 = -2 * cs; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * cs; a2 = 1 - al / A; }
-    else { // lowshelf
+    else { // 低频搁架滤波。
       sq = 2 * Math.sqrt(A) * al;
       b0 = A * ((A + 1) - (A - 1) * cs + sq); b1 = 2 * A * ((A - 1) - (A + 1) * cs); b2 = A * ((A + 1) - (A - 1) * cs - sq);
       a0 = (A + 1) + (A - 1) * cs + sq; a1 = -2 * ((A - 1) + (A + 1) * cs); a2 = (A + 1) + (A - 1) * cs - sq;
@@ -112,7 +83,7 @@
   };
   Biquad.prototype.reset = function () { this.z1 = 0; this.z2 = 0; };
 
-  /** Verzögerungsleitung (Zweierpotenz, lineare Interpolation). read(d) = Wert von vor d Samples. */
+  /** 延迟线长度为二的幂，使用线性插值。read(d) 读取 d 个采样前的值。 */
   function Delay(maxSamples) {
     var n = 1; while (n < maxSamples + 4) n <<= 1;
     this.buf = new Float32Array(n); this.mask = n - 1; this.size = n; this.w = 0;
@@ -126,19 +97,19 @@
 
   function onePole(f, sr) { return 1 - Math.exp(-TWO_PI * f / sr); }
 
-  // deterministische Zahl in [-1, 1] je Zylinder (fester "Charakter")
+  // 为每缸生成固定的 [-1, 1] 个体偏差。
   function hash(i, salt) {
     var x = Math.sin((i + 1) * 12.9898 + salt * 78.233) * 43758.5453;
     return (x - Math.floor(x)) * 2 - 1;
   }
 
   // ---------------------------------------------------------------------------
-  // Profil vorbereiten (einmal je Profil)
+  // 每次切换音色时预处理模型参数。
   // ---------------------------------------------------------------------------
   function prepare(p) {
     if (p._prep) return p._prep;
     var r = { n: 0 };
-    // Zündereignisse: Winkel (Anteil am 720°-Zyklus) aufsteigend, Bank, fester Charakter je Zylinder
+    // 按 720° 周期内的角度对点火事件排序，记录缸组及各缸固定差异。
     var ev = p.layout.map(function (e, k) { return { a: (e[0] % 720) / 720, bank: e[1] ? 1 : 0, k: k }; })
       .sort(function (x, y) { return x.a - y.a; });
     var N = ev.length;
@@ -148,13 +119,13 @@
     var mean = 0, k2;
     for (k2 = 0; k2 < N; k2++) {
       r.ang[k2] = ev[k2].a; r.bank[k2] = ev[k2].bank;
-      r.trim[k2] = 1 + hash(k2, 1) * 0.03;            // ±3 % fest
+      r.trim[k2] = 1 + hash(k2, 1) * 0.03;            // 固定 ±3% 的差异。
       r.uAmp[k2] = hash(k2, 2); r.uTime[k2] = hash(k2, 3);
-      r.hdr[k2] = hash(k2, 4) * (p.headerSpread || 0); // ungleiche Krümmerlängen (m)
+      r.hdr[k2] = hash(k2, 4) * (p.headerSpread || 0); // 不等长的排气歧管，单位米。
       mean += r.uAmp[k2];
     }
     mean /= N;
-    for (k2 = 0; k2 < N; k2++) r.uAmp[k2] -= mean;   // ohne Gleichanteil: verschiebt nur die Balance
+    for (k2 = 0; k2 < N; k2++) r.uAmp[k2] -= mean;   // 零直流偏置，只调整平衡。
     r.cylVol = (p.displacement || 3) / N;
     p._prep = r;
     return r;
@@ -179,32 +150,32 @@
 
     var sr = this.sr;
     function k(sec) { return 1 - Math.exp(-CR / (sr * sec)); }
-    // Pegelkarte: Spitze (~250 ms Abklingen) und Effektivwert (~200 ms) vor der Verstärkung, daraus die Normierung
+    // 基于增益前峰值（约 250 毫秒衰减）和有效值（约 200 毫秒）计算归一化。
     this.prePk = 0; this.pkEnv = 0; this.kPk = Math.exp(-CR / (sr * 0.25)); this.preSq = 0; this.preN = 0; this.msEnv = 0;
     this.kMs = k(0.2); this.normG = 1 / PK_FLOOR_START; this.kNormUp = k(0.2); this.mapG = 0; this.kMapUp = k(MAP_UP_S);
     this.dly = new Float32Array(128); this.dlyI = 0;
-    // Drehzahl zwischen den Meldungen des Autos (nur 10–20 je Sekunde): Tonzeit, Zeit der letzten Meldung, Steigung, Abstand
+    // 车机每秒约上报 10～20 次转速。这里记录音频时间、最近上报时间、斜率和间隔供外推使用。
     this.now = 0; this.rpmAt = -1; this.rpmRate = 0; this.rpmGap = 0;
-    this.offTime = -1; this.startT = -1; this.runG = 0; this.kRun = k(0.08);      // Startsound: Motor-aus-Dauer (-1 = läuft/unbekannt), Zeit im Ablauf
+    this.offTime = -1; this.startT = -1; this.runG = 0; this.kRun = k(0.08);      // 发动机停机时长（-1 表示运行中或未知）及启动音效进度。
     this.agg = 0; this.aggCab = 0; this.kAgg = k(1.0); this.barkMul = 1;
     this.kR = k(0.012); this.kL = k(0.04); this.kS = k(0.2); this.kG = k(0.12); this.kGd = k(0.07); this.kV = k(0.1);
 
-    // Impuls-Pool
+    // 脉冲对象池。
     this.pR = new Float64Array(MAXP); this.pE1 = new Float64Array(MAXP); this.pE2 = new Float64Array(MAXP);
     this.pKr = new Float64Array(MAXP); this.pK1 = new Float64Array(MAXP); this.pK2 = new Float64Array(MAXP);
     this.pAmp = new Float64Array(MAXP); this.pTail = new Float64Array(MAXP); this.pNz = new Float64Array(MAXP);
     this.pWait = new Int32Array(MAXP); this.pBank = new Int8Array(MAXP); this.pOn = new Uint8Array(MAXP);
     this.pHigh = 0;
 
-    // Rohre (max. 60 ms)
+    // 管路最大延迟 60 毫秒。
     var maxD = Math.ceil(sr * 0.06);
     this.hdr0 = new Delay(maxD); this.hdr1 = new Delay(maxD); this.pipe = new Delay(maxD); this.cham = new Delay(maxD);
 
-    // Filter
+    // 滤波器。
     this.fMuff = new Biquad(); this.fCabin = new Biquad(); this.fCabin2 = new Biquad(); this.fBoom = new Biquad();
     this.fGuard = new Biquad(); this.fDc = new Biquad();
     this.fBass = new Biquad(); this.fTop = new Biquad(); this.topDb = 0;
-    this.fGuard.set('lp', 6500, 0.71, sr); // nach dem Innenraum-Tiefpass reicht 2. Ordnung
+    this.fGuard.set('lp', 6500, 0.71, sr); // 车厢低通之后只需二阶滤波。
     this.fDc.set('hp', 24, 0.7, sr);
 
     this.liftSeed = 0x3f0ca3;
@@ -221,9 +192,9 @@
     this.prep = prepare(p);
     var d = p.drive || 1.2;
     this.drive = d; this.driveNorm = (1 + d) / d;
-    // feste Filter des Profils
+    // 音色固定滤波器。
     this._setBoom();
-    this.fCabin.set('lp', p.cabinHz || 2600, 0.6, sr); this.aggCab = 0; // Fahrmodus-Anpassung setzt die Regelung neu
+    this.fCabin.set('lp', p.cabinHz || 2600, 0.6, sr); this.aggCab = 0; // 驾驶模式适配变更时重置控制值。
     this.fCabin2.set('peak', 1100, 0.9, sr, p.midDb || 0);
     var P = this.prep;
     this.dH0 = Math.max(2, 2 * (p.headerM || 0.75) * sr / C_EXH);
@@ -234,17 +205,17 @@
     this.kRadLp = onePole(2000, sr); this.kNz = onePole(2000, sr);
     this.kVib = onePole(p.vibHz || 120, sr);
     this.bark = p.bark != null ? p.bark : 0.8; this.exMix = p.exhaust != null ? p.exhaust : 0.6; this.vibMix = p.vib != null ? p.vib : 1.5;
-    // Krümmerverzögerung je Zylinder in Samples (ungleiche Längen)
+    // 将各缸不同歧管长度换算成采样延迟。
     this.hdrWait = new Int32Array(P.n);
     for (var i = 0; i < P.n; i++) this.hdrWait[i] = Math.max(0, Math.round(P.hdr[i] / C_EXH * sr));
   };
 
-  /** Dröhn-Anhebung des Profils und Einstellung "Bass" (dB). */
+  /** 音色共鸣增强与用户设定的低音增益，单位 dB。 */
   Synth.prototype._setBoom = function () {
     var p = this.profile;
     this.bassSet = this.cfg.bassDb;
     this.fBoom.set('lowshelf', p.boomHz || 80, 0.7, this.sr, p.boomDb || 4);
-    // Einstellung "Bass": eigener Filter HINTER der Sättigung (davor würde die Sättigung die Anhebung plattdrücken)
+    // 低音设定由饱和后的独立滤波器处理，避免低音增益被饱和压平。
     this.useBass = this.cfg.bassDb !== 0;
     if (this.useBass) this.fBass.set('lowshelf', 110, 0.7, this.sr, this.cfg.bassDb);
   };
@@ -267,7 +238,7 @@
     this.fBass.reset(); this.fTop.reset();
     var fl = [this.fMuff, this.fCabin, this.fCabin2, this.fBoom, this.fGuard, this.fDc];
     for (var i = 0; i < fl.length; i++) fl[i].reset();
-    // Pegelmessung von vorn: Der nächste Ton beginnt mit kleiner Verstärkung
+    // 重置电平测量，下一段声音以较低增益起步。
     this.prePk = 0; this.pkEnv = 0; this.preSq = 0; this.preN = 0; this.msEnv = 0; this.normG = 1 / PK_FLOOR_START;
     this.dly.fill(0); this.dlyI = 0;
   };
@@ -298,7 +269,7 @@
     if (this.cfg.bassDb !== this.bassSet && this.profile) this._setBoom();
     if (c.profile) {
       var want = Profiles.get(c.profile).id;
-      // zurück zum laufenden Profil, bevor der Wechsel ausgeblendet war: Wechsel verwerfen (sonst käme das andere)
+      // 淡出前选回当前音色时取消待处理的切换。
       if (want === this.cfg.profile) this.pending = null;
       else if (want !== this.pending) this.pending = want;
     }
@@ -307,12 +278,12 @@
   Synth.prototype.setParams = function (p) {
     if (!p) return;
     var r = finite(+p.rpm, -1);
-    // Motorstart: Motor stand mindestens 0,3 s (unter 150 U/min), jetzt dreht er -> Startsound
+    // 发动机停机至少 0.3 秒（低于 150 rpm）后恢复转速，触发启动音效。
     if (r >= 300 && this.offTime >= 0.3 && this.cfg.startSound) this.startT = 0;
     if (r >= 0 && r < 150) { if (this.offTime < 0) this.offTime = 0; } else if (r >= 150) this.offTime = -1;
     var nr = clamp(finite(+p.rpm, this.target.rpm), 0, 12000);
     if (nr !== this.target.rpm) {
-      // Steigung aus zwei Meldungen; schnellere Sprünge (Schaltvorgang, Aussetzer der Daten) nicht fortschreiben
+      // 用相邻两次上报计算斜率。换挡或数据中断造成的快速跳变不外推。
       var dt = this.rpmAt >= 0 ? this.now - this.rpmAt : 0, rate = 0;
       if (dt > 0.015 && dt < 0.3 && nr > 300 && this.target.rpm > 300) {
         rate = (nr - this.target.rpm) / dt;
@@ -328,7 +299,7 @@
     this.target.overrun = !!p.overrun;
     var resumed = typeof p.liftResume === 'boolean' ? p.liftResume : !this.target.overrun && this.target.load > 0.12;
     if (resumed) this.lift = null;
-    // A lift can spawn several pulses. Real gearbox events are single bursts.
+    // 一次收油可产生多个脉冲，换挡事件只生成一声。
     if (p.effect === 'overrun') {
       if (this.cfg.overrunLevel && this._canBurst()) {
         var energy = clamp((finite(p.liftLoad, this.load) - 0.16) * 1.7, 0, 1.25);
@@ -368,8 +339,7 @@
       return;
     }
     if (now < l.next) return;
-    // Recent load and decay control whether a pulse occurs. RPM also controls
-    // its gain at emission, so later pulses taper as the engine slows down.
+    // 最近负载与其衰减决定是否产生脉冲。触发时按转速设定增益，使降转过程中后续脉冲逐步减弱。
     var energy = l.energy * Math.exp(-(now - l.at) / 0.51);
     var opportunity = energy * clamp((this.effectRpm - 1450) / 2750, 0.1, 1);
     if (opportunity < 0.085 || this._liftRandom() > Math.min(0.68, opportunity * 0.79)) return;
@@ -431,7 +401,7 @@
       this.startT < 0 && this.target.rpm > c.carIdle + 250 && this.target.speed >= 10;
   };
 
-  // One pressure transient per shift, using the offline audition envelopes.
+  // 每次换挡生成一个压力瞬态，使用离线试听的包络。
   Synth.prototype._burstSample = function () {
     var b = this.burst, t = b.frame++ / this.sr;
     if (t >= b.duration) { this.burst = null; return 0; }
@@ -447,8 +417,7 @@
       this.cfg[b.key] * this.gain * this.runG * Math.min(1, this.vol);
   };
 
-  // Drehzahl jetzt: zwischen zwei Meldungen die Steigung fortschreiben (höchstens bis zur nächsten erwarteten), danach
-  // zurück zum letzten Wert. Sonst klettert der Ton beim Beschleunigen in Stufen – das klingt rau.
+  // 在相邻转速上报间按斜率外推，最多到预计的下次上报时间，之后回到末次实测值。这样可减轻加速时的阶梯感。
   Synth.prototype._rpmNow = function () {
     var r = this.target.rpm;
     if (this.rpmRate === 0 || this.rpmAt < 0) return r;
@@ -458,7 +427,7 @@
     return Math.max(0, r + clamp(d, -RPM_AHEAD, RPM_AHEAD));
   };
 
-  // echte Drehzahl -> virtuelle Drehzahl des Profils
+  // 将实测转速映射到音色定义的虚拟转速。
   Synth.prototype._virtualRpm = function (real) {
     var p = this.profile, c = this.cfg;
     if (real < 100) return 0;
@@ -467,7 +436,7 @@
   };
 
   // ---------------------------------------------------------------------------
-  // Control-Rate
+  // 控制周期更新。
   // ---------------------------------------------------------------------------
   Synth.prototype._control = function () {
     var c = this.cfg, sr = this.sr;
@@ -478,24 +447,21 @@
       this._reset();
     }
     var p = this.profile;
-    // hold: Tonweg gerade nicht hörbar (verbindet, weg, Lautstärkeknopf gedreht) -> weich aus, danach weich ein
+    // 路由连接中、断开或转动旋钮时平滑淡出，可听后再淡入。
     if (this.burst && (!this._canBurst() || !c[this.burst.key])) this.burst = null;
     if ((this.lift || this.liftVoiceCount) && (!this._canBurst() || !c.overrunLevel)) this.cancelLift();
     var tgtGain = (c.enabled && !c.hold && !this.stale && !this.pending) ? 1 : 0;
-    // Lautstärkekurve v^1,5 (vorher v²): 60 % klingen jetzt wie früher ~70 %; über 1 (Boost) geht es gedämpft (^0,75) in den Begrenzer.
-    // Einen Pegel je Profil (gain) gibt es nicht mehr: Die Pegelkarte normiert jedes Profil, dazu levelDb.
+    // 音量曲线为 v 的 1.5 次方，当前 60% 约等于旧版 70%。超过 1 的增益按 0.75 次方送入限幅。各音色由电平映射归一化后加上 levelDb。
     var vk = c.sport ? 1.3 : 1;
     var vc = Math.pow(c.volume * VOL_SCALE, 1.5), vLin = vc > 1 ? Math.pow(vc, 0.75) : vc;
     var aggT = MODE_AGG[c.mode] || 0;
     this.agg += (aggT - this.agg) * this.kAgg;
     var tgtVol = vLin * vk * (c.duck ? DUCK_GAIN : 1) * (1 + (this.agg < 0 ? 0.3 : 0.2) * this.agg);
-    // Pegel der Synthese vor der Verstärkung: Spitze (~250 ms Abklingen) und Effektivwert (~200 ms) des letzten Blocks.
-    // Das sind genau die Samples, die gleich verstärkt werden (der Ton läuft um zwei Steuerperioden verzögert).
+    // 取增益前上一块的峰值和有效值，时间常数约为 250 和 200 毫秒。音频延迟两个控制周期，让测量与之后施加增益的采样一致。
     this.pkEnv = this.prePk > this.pkEnv ? this.prePk : this.pkEnv * this.kPk;
     if (this.preN) { var ms = this.preSq / this.preN; this.msEnv += (ms - this.msEnv) * this.kMs; }
     this.prePk = 0; this.preSq = 0; this.preN = 0;
-    // Normierung auf die Pegelkarte: herunter sofort, hinauf in ~200 ms (in der Stille bleibt sie stehen: aus nichts lässt
-    // sich kein Pegel messen, und der erste Zündimpuls danach bekäme sonst die volle Verstärkung und knallte)
+    // 归一化增益快速下降，约 200 毫秒升回。静音时保持增益，防止下一个点火脉冲突然被满增益放大。
     var nG = 1 / Math.max(Math.sqrt(this.msEnv) * MAP_CREST, this.pkEnv * MAP_PK_SHARE, PK_FLOOR);
     if (nG < this.normG) this.normG = nG;
     else if (this.pkEnv > PK_SILENT) this.normG += (nG - this.normG) * this.kNormUp;
@@ -503,8 +469,8 @@
     var rpmT = this._virtualRpm(this._rpmNow()), loadT = this.target.load;
     if (this.startT >= 0) {
       var st = this.startT, idle = p.idleRpm;
-      if (st < START_CRANK) { rpmT = 230 + 50 * Math.sin(st * 40); loadT = 0.12; }            // Starter dreht
-      else { var d = (st - START_CRANK) / (START_END - START_CRANK), fl = Math.exp(-3.5 * d);       // springt an
+      if (st < START_CRANK) { rpmT = 230 + 50 * Math.sin(st * 40); loadT = 0.12; }            // 起动机带转。
+      else { var d = (st - START_CRANK) / (START_END - START_CRANK), fl = Math.exp(-3.5 * d);       // 发动机点火。
         rpmT = Math.max(rpmT, idle * (1 + 0.45 * fl)); loadT = Math.max(loadT, 0.55 * fl); }
       this.startT += CR / sr;
       if (this.startT >= START_END || this.target.rpm < 100) this.startT = -1;
@@ -512,24 +478,21 @@
     this.rpm += (rpmT - this.rpm) * this.kR;
     this.load += (loadT - this.load) * this.kL;
     this.speed += (this.target.speed - this.speed) * this.kS;
-    this.gain += (tgtGain - this.gain) * (tgtGain < this.gain ? this.kGd : this.kG); // ausblenden schneller als einblenden
+    this.gain += (tgtGain - this.gain) * (tgtGain < this.gain ? this.kGd : this.kG); // 淡出快于淡入。
     this.vol += (tgtVol - this.vol) * this.kV;
     var xr = clamp(this.rpm / p.maxRpm, 0, 1);
     var spd = clamp((this.speed - SPD_FROM) / (SPD_FULL - SPD_FROM), 0, 1);
-    // Motor springt an (Drehzahl aus Stille): ~80 ms einblenden, sonst käme der erste Zündimpuls als Knall durch
+    // 从静止恢复转速时淡入约 80 毫秒，压住首个点火脉冲。
     this.runG += ((this.rpm > 30 ? 1 : 0) - this.runG) * this.kRun;
-    // Pegelkarte: Leerlauf und Rollen leise, Teillast zurückhaltend, Vollgas oben; Schub leiser als Last, steigt mit der
-    // Drehzahl (Strömung). Dazu Tempo (Wind- und Abrollgeräusche, Einstellung "Lauter bei hohem Tempo").
+    // 怠速、滑行和部分负载音量较低，满负载最高。收油声比带负载时轻，随转速上升。另按车速补偿风噪和胎噪。
     var ld = smooth(this.target.overrun ? 0 : clamp(this.load * 1.25, 0, 1)), x13 = Math.pow(xr, 1.3);
     var mapDb = this.target.overrun ? MAP_BASE_DB + MAP_OVR_DB + 0.7 * MAP_RPM_DB * x13 : MAP_BASE_DB + MAP_LOAD_DB * ld + MAP_RPM_DB * x13;
     mapDb = Math.min(MAP_TOP_DB, mapDb) + val(p.levelDb, 0) + c.speedVol * smooth(spd);
-    // Lauter werden in ~MAP_UP_S (leiser sofort): Bei einem Lastsprung wird die Synthese selbst schlagartig lauter; stiege
-    // die Karte gleichzeitig, schösse die Spitze über den Begrenzer hinaus und die Sättigung knackte
+    // 增大电平按 MAP_UP_S 渐入，降低立即生效。负载跳变本身已抬高合成峰值，避免同时抬高目标电平造成削波。
     var mapT = Math.pow(10, mapDb / 20);
     this.mapG = mapT < this.mapG ? mapT : this.mapG + (mapT - this.mapG) * this.kMapUp;
     var newAmp = this.gain * this.vol * this.runG * this.mapG * this.normG;
-    // Begrenzer: zu laute Stellen als Ganzes leiser stellen, statt die Wellen abzuschneiden (das klingt rau, wie Kratzen).
-    // Über LIM_FROM wächst die Spitze nur noch mit LIM_SLOPE: Lautes bleibt lauter als Leises (Last/Schub, Sport/Comfort).
+    // 限幅器整体降低过响的片段，避免裁平波形。峰值超过 LIM_FROM 后按 LIM_SLOPE 增长，保留负载和驾驶模式的响度差异。
     var pk = newAmp * this.pkEnv;
     if (pk > LIM_FROM) newAmp = (LIM_FROM + (pk - LIM_FROM) * LIM_SLOPE) / this.pkEnv;
     if (newAmp < 1e-5 && tgtGain === 0) newAmp = 0;
@@ -539,75 +502,72 @@
 
   Synth.prototype._controlComb = function () {
     var p = this.profile, P = this.prep, c = this.cfg, sr = this.sr;
-    // Sport wirkt vor allem unter Last (im Leerlauf und beim Ausrollen würden schärfere Impulse knacken), Eco immer
+    // 运动模式主要在带负载时作用，避免怠速和滑行时过尖。节能模式全程生效。
     var rpm = this.rpm, load = this.load;
     var agg = this.agg > 0 ? this.agg * clamp(0.2 + 0.8 * (this.target.overrun ? 0 : load), 0, 1) : this.agg;
     var inten = clamp(c.intensity * (1 + 0.35 * agg), 0.1, 1.3);
-    // Innenraum-Tiefpass mit dem Fahrmodus: Eco dumpfer, Sport offener (nur neu setzen, wenn er sich merklich ändert)
-    // "Auspuff-Bellen" (barkPct): wie weit Schalldämpfer und Innenraumfilter öffnen und wie viel Auspuff im Klang ist
+    // 驾驶模式与 barkPct 决定消声器和车厢滤波器的开放程度，以及排气声的占比。节能较闷，运动较通透，变化足够大才重算。
     var bk = c.barkPct, open = Math.pow(bk, 0.8);
-    // The explicit tone setting also changes exhaust brightness under load.
+    // 音色设置也会改变带负载时排气声的明亮程度。
     var tone = (c.intensity - 0.7) * (0.35 + 0.65 * load);
     var cabF = (p.cabinHz || 2600) * (1 + 0.2 * agg) * Math.pow(bk, 0.6) * Math.exp(4.4 * tone);
     this.barkMul = clamp(1 + 0.5 * agg, 0.5, 1.7) * c.barkPct * Math.exp(1.6 * tone);
     if (Math.abs(cabF - this.aggCab) > 15) { this.aggCab = cabF; this.fCabin.set('lp', cabF, 0.6, sr); }
     this.exMixEff = this.exMix * (0.55 + 0.45 * bk) * (1 + 0.45 * tone);
     var x = clamp(rpm / p.maxRpm, 0, 1.1);
-    // oben kräftiger, unter Last mehr als beim Rollen (in kleinen Schritten neu setzen; 0 dB = der Filter lässt alles durch)
+    // 高转速增强，带负载时多于滑行。分小步调整，0 dB 为单位增益。
     var td = val(p.topDb, TOP_DB) * smooth((x - TOP_FROM) / (TOP_FULL - TOP_FROM)) * (this.target.overrun ? 0.3 : 0.5 + 0.5 * Math.min(1, load * 1.5));
     if (Math.abs(td - this.topDb) > 0.1) { this.topDb += clamp(td - this.topDb, -0.15, 0.15); this.fTop.set('peak', TOP_HZ, TOP_Q, sr, this.topDb); }
-    // Kurbelwinkel je Sample (Anteil am 720°-Zyklus), Leerlauf-Ungleichförmigkeit
+    // 每个采样推进曲轴角度，用 720° 周期的比例表示，并体现怠速波动。
     this.dph = rpm > 30 ? rpm / 120 / sr : 0;
     this.rip = 0.05 * clamp(Math.pow(p.idleRpm / Math.max(rpm, 1), 2), 0, 1) * (p.idleRip || 1);
-    // Impulsform: Vorauslass-Fenster in Grad -> Zeitkonstanten
+    // 将排气门提前开启的角度区间换算为脉冲时间常数。
     var trev = 60 / Math.max(rpm, 200);
     var tb = (p.blowdown || 62) / 360 * trev;
     var d1 = clamp(tb / 2.2, 0.00035, 0.009);
     var d2 = clamp(150 / 360 * trev * 0.5, 0.0012, 0.03);
     var d1Red = clamp((p.blowdown || 62) / 360 * (60 / p.maxRpm) / 2.2, 0.00035, 0.009);
     var effLoad = this.target.overrun ? 0 : load;
-    // unter Last härter (schnellerer Anstieg) -> heller; im Schub/Teillast weich und dunkel
+    // 高负载升沿更快、声音更亮。收油和部分负载时较柔和低沉。
     var soft = 1 + 8 * Math.pow(1 - Math.min(1, effLoad * (0.4 + 0.6 * inten)), 2);
-    // im Innenraum keine scharfen Einzelschläge: Anstieg mindestens 0,7 ms, bei niedriger Drehzahl länger
+    // 车内脉冲升沿至少 0.7 毫秒，低转速时更长，避免听到尖锐的单次敲击。
     var rise = Math.max((0.00012 + 0.00022 * Math.sqrt(P.cylVol / 0.5)) * soft, 0.0008 + 0.0016 * clamp(1 - x * 1.6, 0, 1));
     this.kr = Math.exp(-1 / (sr * rise)); this.k1 = Math.exp(-1 / (sr * d1)); this.k2 = Math.exp(-1 / (sr * d2));
-    // Pegel: feste Ladung in kürzerem Impuls = höherer Spitzenfluss (gedämpft, damit es oben nicht schreit)
+    // 同等气量压缩到更短脉冲时峰值流量升高，对增幅加以限制。
     var flow = Math.pow(d1Red / d1, p.flowExp || 0.55);
-    // Schub: kein Verbrennen, nur Pump-/Strömungsimpulse – leiser und dumpf, aber hörbar (Schubblubbern)
-    // Grundpegel ohne Last steigt mit der Drehzahl (Strömung, Mechanik) – sonst ist es oben ohne Gas fast still
+    // 收油时只有泵气和流动脉冲，较轻且低沉。无负载基准随转速上升，保留高转速滑行时的气流和机械声。
     var base = 0.18 + 0.32 * Math.pow(clamp((x - 0.2) / 0.6, 0, 1), 1.2);
     var comb = this.target.overrun ? Math.max(val(p.pump, 0.45) * (0.75 + 0.5 * Math.min(x, 1)), base * 0.9) : base + (1 - base) * Math.pow(load, 0.85 * (1 - 0.3 * agg));
-    // Lastsprünge (Schalten, Gas weg, Schub) glätten – sonst knackt der Übergang; Gas geben schneller als Gas weg
+    // 平滑换挡、松油等负载跳变以避免杂音。加油响应快于收油。
     this.combS += (comb - this.combS) * (1 - Math.exp(-CR / (sr * (comb > this.combS ? 0.05 : 0.08))));
     comb = this.combS;
     var cylF = Math.pow(P.cylVol / 0.5, 0.35) / Math.sqrt(Math.max(1, P.n) / 4) * clamp(rpm / 250, 0, 1);
-    // ohne Last sind die Impulse weich (dunkel) und verlieren Pegel – oben im Drehzahlband ausgleichen
+    // 无负载脉冲较软，补偿高转速区的电平损失。
     var noLoadLift = 1 + 1.8 * clamp(1 - effLoad * 6, 0, 1) * clamp((x - 0.25) / 0.6, 0, 1);
-    // oben im Drehzahlband verlieren die kurzen Impulse hörbare Energie (gemessen: bei 90 % der Höchstdrehzahl ~1/3
-    // des Pegels von 30 %) – vor dem Kompressor ausgleichen, damit es oben lauter statt leiser wird
+    // 高转速短脉冲的可听能量下降。实测最高转速 90% 处约为 30% 处的三分之一，在压缩前补偿。
     var rpmComp = 1 + 2.4 * Math.pow(clamp((x - 0.3) / 0.6, 0, 1), 1.2);
     this.pulseAmp = comb * flow * cylF * noLoadLift * rpmComp;
     this.noiseAmt = val(p.rasp, 0.05) * (0.01 + 0.99 * effLoad * effLoad) * (0.3 + 0.7 * Math.min(x, 1));
-    // Zylinder-Ungleichheit unter Last (bringt Halbordnungen = Brummen)
+    // 负载下的缸间差异产生半阶和低频轰鸣。
     this.unevW = (p.unev || 0) * Math.min(load, 1) * (0.3 + 0.7 * Math.pow(Math.min(x, 1), 2)) * (0.5 + inten);
     this.idleW = clamp(Math.pow(1 - (x - 0.06) / 0.35, 2), 0, 1) * (x < 0.41 ? 1 : 0);
-    // Rohre: Schalldämpfer öffnet etwas mit Last (Klappe)
+    // 消声器阀门随负载略微打开。
     this.pipeFb = val(p.pipeFb, 0.3); this.hdrFb = val(p.hdrFb, 0.25); this.chamFb = val(p.chamberFb, 0.3);
     this.fMuff.set('lp', (p.mufflerHz || 1200) * (1 + 0.3 * agg) * open * (0.75 + 0.5 * effLoad * inten + 0.15 * Math.min(x, 1) * (1 - effLoad)) * (0.85 + 0.3 * Math.min(x, 1)), p.mufflerQ || 0.7, sr);
   };
 
   // ---------------------------------------------------------------------------
-  // Zündung: einen Impuls in den Pool legen
+  // 点火时将一个脉冲加入对象池。
   // ---------------------------------------------------------------------------
   Synth.prototype._fire = function (k) {
     var P = this.prep, p = this.profile, i, slot = -1;
     for (i = 0; i < MAXP; i++) if (!this.pOn[i]) { slot = i; break; }
-    // Zyklus-Streuung: langsame Drift + schnelles Zittern, im Leerlauf stärker
+    // 逐周期差异包含慢漂移和快速抖动，怠速时更明显。
     var vScale = (p.variance || 1) * (0.25 + 0.75 * this.idleW);
     this.cycVar = 0.9 * this.cycVar + 0.436 * this.gauss() * 0.16 * vScale;
     var v = 1 + this.cycVar + 0.05 * vScale * this.gauss();
     var a = this.pulseAmp * P.trim[k] * (1 + 0.7 * this.unevW * P.uAmp[k]) * clamp(v, 0.7, 1.3);
-    // Kurbel-Stoß im Leerlauf (Drehzahl schwankt mit jeder Verbrennung)
+    // 怠速时每次燃烧造成曲轴转速轻微波动。
     this.bump = clamp(this.bump + (v - 1) * 0.035 * (0.3 + this.idleW), -0.12, 0.12);
     if (slot >= 0) {
       this.pOn[slot] = 1; this.pR[slot] = 1; this.pE1[slot] = 1; this.pE2[slot] = 1;
@@ -619,7 +579,7 @@
   };
 
   // ---------------------------------------------------------------------------
-  // Audio-Schleife Verbrenner
+  // 燃油发动机音频循环。
   // ---------------------------------------------------------------------------
   Synth.prototype._blockComb = function (out, off, n) {
     var P = this.prep, N = P.n, ang = P.ang;
@@ -643,10 +603,10 @@
     for (k = 0; k < n; k++) {
       seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
       white = (seed >>> 0) * INV32 * 2 - 1;
-      nz1 += (white - nz1) * kNz; nz2 += (nz1 - nz2) * kNz;   // Rauschen bis ~2 kHz
+      nz1 += (white - nz1) * kNz; nz2 += (nz1 - nz2) * kNz;   // 噪声频率上限约 2 kHz。
       r = nz2 * 3.2;
 
-      // Kurbelwelle und Zündungen
+      // 曲轴推进和点火。
       if (dph > 0) {
         step = dph * (1 + rip * Math.sin(TWO_PI * phase * N) + bump);
         phase += step; if (phase >= 1) phase -= 1;
@@ -665,7 +625,7 @@
         bump *= bumpK;
       }
 
-      // Impulse summieren (je Bank)
+      // 按缸组叠加脉冲。
       in0 = 0; in1 = 0; hi = this.pHigh;
       for (j = 0; j < hi; j++) {
         if (!pOn[j]) continue;
@@ -677,31 +637,30 @@
         if (pE1[j] < 1e-4 && pE2[j] < 1e-4) { pOn[j] = 0; if (j === hi - 1) this.pHigh = hi = j; }
       }
 
-      // Körperschall: die Zündimpulse selbst, stark tiefpassgefiltert (Motorlager, Karosserie)
+      // 点火脉冲经较强的低通，模拟通过机脚和车身传播的振动。
       vib1 += (in0 + in1 - vib1) * kVib; vib2 += (vib1 - vib2) * kVib;
       if (this.liftVoiceCount) {
-        // Lift pulses use the same bank delays, muffler and limiter as the
-        // combustion pulses. The chosen strength scales their excitation.
+        // 收油回火与燃烧脉冲共用歧管延迟、消声和限幅。所选强度调整其激励幅度。
         var liftGain = this.cfg.overrunLevel * 0.5;
         in0 += liftGain * this._liftPressure(0);
         in1 += liftGain * this._liftPressure(1);
       }
-      // Krümmer (je Bank ein Rohr, invertierte Reflexion, Tiefpass in der Schleife)
+      // 每组歧管一个波导，反馈环含反相反射和低通。
       y = hdr0.read(dH0); hLp0 += (y - hLp0) * kH; hdr0.write(in0 - hdrFb * hLp0); in0 = y;
       y = hdr1.read(dH1); hLp1 += (y - hLp1) * kH; hdr1.write(in1 - hdrFb * hLp1); in1 = y;
-      // Hauptrohr
+      // 排气主管。
       y = pipe.read(dPipe); pLp += (y - pLp) * kP; pLp2 += (pLp - pLp2) * kP;
       pipe.write((in0 + in1) * 0.8 - pipeFb * pLp2);
-      // Schalldämpferkammer
+      // 消声器腔体。
       a = cham.read(dCham); cLp += (a - cLp) * kC; cham.write(y + chamFb * cLp);
       y = fMuff.run(y + chamFb * cLp);
-      // Abstrahlung am Endrohr: Fluss + Ableitung (oberhalb ~2 kHz gebremst)
+      // 尾管辐射由气流和其变化率叠加，约 2 kHz 以上衰减。
       radLp += ((y - yPrev) - radLp) * kRad; yPrev = y;
-      // im Innenraum: weniger "Bellen" (Ableitungsanteil), dazu Körperschall
+      // 车内减少变化率成分的排气尖声，叠加车身传导声。
       s = (0.55 * y + bark * radLp) * exMix + vib2 * vibMix;
 
 
-      // Innenraum: Gleichanteil weg, Bass-Dröhnen, Höhen gedämpft, weiche Sättigung, Schutz-Tiefpass
+      // 车厢链路依次去直流、增强低频共鸣、衰减高频、软饱和和保护低通。
       s = fDc.run(s);
       s = fBoom.run(s);
       s = fCab.run(s); if (useMid) s = fCab2.run(s);
@@ -711,8 +670,7 @@
       s = fG.run(s);
       if (useBass) s = fBass.run(s);
       a = s < 0 ? -s : s; if (a > pre) pre = a; preSq += s * s;
-      // um zwei Steuerperioden (2 x CR Samples) verzögert verstärken: Die Pegelkarte rechnet ihre Verstärkung aus genau den
-      // Samples, die sie dann verstärkt (sonst käme ein plötzlicher Pegelsprung – Anlassen, Lastsprung – kurz zu laut)
+      // 将音频延迟两个控制周期（2 × CR 个采样），让电平计算和增益作用于同一批采样，以控制点火或负载跳变的瞬时响度。
       dly[dlyI & 127] = s; s = dly[(dlyI - 2 * CR) & 127]; dlyI++;
       amp += ampStep;
       s *= amp;
@@ -738,9 +696,9 @@
   };
 
   // ---------------------------------------------------------------------------
-  // Audio-Schleife Elektro (PolyBLEP-Sägezähne + Sub-Sinus, danach dieselbe Innenraum-Kette)
+  // 电机音频循环使用 PolyBLEP 锯齿波和低频正弦波，之后共用车厢处理链。
   // ---------------------------------------------------------------------------
-  /** Füllt `out` (Float32Array, Stereo interleaved) mit Samples in [-1, 1]; gibt den Spitzenwert zurück. */
+  /** 向交错双声道 Float32Array out 写入 [-1, 1] 的采样，并返回峰值。 */
   Synth.prototype.render = function (out, frames) {
     var peak = 0, i = 0, n, pk;
     while (i < frames) {

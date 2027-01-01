@@ -1,34 +1,23 @@
 'use strict';
 /**
- * engine.js - diesel / petrol profile: rpm scale top and default redline.
- *
- *   const engine = new Engine({ settings, dataDir: ctx.dataDir, log });
- *   // merge into the app's Vehicle2 watch (one proxy per interface):
- *   watches[Engine.SIGNAL[0]] = Object.assign({}, watches[Engine.SIGNAL[0]], engine.handlers());
- *   engine.scaleMax()  -> setting "rpmScale" (0 = Auto: follows the redline, redline + 800 rounded up
- *                         to 1000, as before the profiles: 7000 -> 8000, 6000 -> 7000, 5000 -> 6000)
- *   engine.redline()   -> setting "redline" (0 = Auto: the profile's, or a petrol car's own from setAuto()), never
- *                         above scaleMax()
- *   engine.setAuto(rpm) -> a petrol engine's own Auto redline (kit/twin_dme.js: a V8's), or null for the profile's
- *   engine.value('coldLimit', { diesel: 3000, petrol: 4500 })  -> the setting, or per profile when 0
- *
- * The profile comes from setting "engine" (auto / diesel / petrol). Auto reads typeEngine from
- * Vehicle2.statusVehiclePartType; the last valid type is kept in data/engine.json so the first
- * frames after a start already use it. Nothing known = petrol. "No value" never clears it.
+ * 处理柴油或汽油发动机的转速表上限和默认红线。
+ * 创建 Engine 后可按 Engine.SIGNAL[0] 将 engine.handlers() 合入已有 Vehicle2 监听，同一接口共用代理。
+ * scaleMax() 读取 rpmScale。为 0 时按红线加 800 rpm 后向千位取整，例如 7000 → 8000。redline() 读取红线设置，自动时取音色默认值或 setAuto() 提供的汽油机实车值，最高不超过刻度上限。engine.value 可在设置为 0 时根据类型选择默认值。
+ * engine 设置可选 auto、diesel、petrol。自动模式读取 Vehicle2.statusVehiclePartType.typeEngine，并将最近有效类型缓存至 data/engine.json，便于重启后立即使用。未知时默认汽油类型，无值通知不清空缓存。
  */
 const fs = require('fs');
 const path = require('path');
 
-/** Write a file whole or not at all: a temp file renamed over it (a reader or a power cut never sees half). */
+/** 先写临时文件再重命名覆盖，避免并发读取或断电产生半写文件。 */
 function writeWhole(file, text) {
     const tmp = file + '.' + process.pid + '.tmp';
     fs.writeFileSync(tmp, text);
     fs.renameSync(tmp, file);
 }
 
-// scaleMax = the Auto scale for the profile's own redline (see scaleMax())
+// 按该类型本身的红线计算自动刻度上限，见 scaleMax()。
 const PROFILES = { diesel: { scaleMax: 6000, redline: 5000 }, petrol: { scaleMax: 8000, redline: 7000 } };
-// VehicleTypes.TypeEngine, by name or wire number; 0 (no information) / 15 (invalid) = unknown
+// VehicleTypes.TypeEngine 接受名称和数值。0 为无信息，15 为无效，均按未知处理。
 const TYPES = {
     4: 'petrol', 5: 'petrol', 6: 'diesel', 7: 'diesel', 8: 'petrol', 9: 'petrol',
     BENZIN_DIREKTEINSPRITZUNG: 'petrol', BENZIN_KONVENTIONELL: 'petrol', DIESEL_DIREKTEINSPRITZUNG: 'diesel',
@@ -42,11 +31,11 @@ class Engine {
         this.file = path.join(opts.dataDir, 'engine.json');
         this.listeners = []; this.logged = false;
         this.type = null; this.auto = null;
-        try { const t = JSON.parse(fs.readFileSync(this.file, 'utf8')).type; this.type = t === 'diesel' || t === 'petrol' ? t : null; } catch (e) { /* not yet */ }
+        try { const t = JSON.parse(fs.readFileSync(this.file, 'utf8')).type; this.type = t === 'diesel' || t === 'petrol' ? t : null; } catch (e) { /* 尚未就绪。 */ }
         this.last = this.profile();
         if (this.settings.onChange) this.settings.onChange((key) => { if (key === 'engine' || key === 'redline' || key === 'rpmScale') this._changed(true); });
     }
-    /** statusVehiclePartType value. */
+    /** statusVehiclePartType 的上报值。 */
     feed(v) {
         const raw = v ? v.typeEngine : undefined, t = typeOf(raw);
         if (!this.logged) { this.logged = true; if (this.log) this.log.info('engine type: ' + JSON.stringify(raw) + ' -> ' + (t || 'unknown')); }
@@ -61,7 +50,7 @@ class Engine {
         const s = this.settings.get('engine');
         return s === 'diesel' || s === 'petrol' ? s : this.type || 'petrol';
     }
-    /** Rev scale top: the "rpmScale" setting, or on Auto the redline + 800 rpm of red zone, rounded up to 1000. */
+    /** 转速表顶格读取 rpmScale，自动时取红线加 800 rpm 后向上取整到千位。 */
     scaleMax() {
         const s = this.settings.get('rpmScale');
         if (typeof s === 'number' && s > 0) return s;

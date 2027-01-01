@@ -1,5 +1,5 @@
-"""Fixed-language packages. Add a locales/<tag>.json catalog to build another language."""
-# Translation by: 抖音 小白科技杂物社 / BiliBili 小白151 / GitHub JackieZ123430
+"""构建固定语言版本。添加对应的 locales/<标签>.json 翻译表即可构建其他语言。"""
+# 翻译署名：抖音 小白科技杂物社 / BiliBili 小白151 / GitHub JackieZ123430
 import copy
 import json
 from pathlib import Path
@@ -9,20 +9,21 @@ LOCALES = ROOT / 'kit/runtime/locales'
 
 
 def normalize_language(language):
-    """Accept regional Korean and Spanish CLI tags while keeping one catalog/package identity."""
+    """接受韩语和西语的区域标签，同时使用同一个翻译表和包标识。"""
     tag = language.lower().replace('_', '-')
     return 'ko' if tag in ('ko', 'ko-kr') else 'es' if tag in ('es', 'es-es') else language
 
 
 def credit(language):
-    """A translation's credit (corner, settings rows, entry comment), shipped only in that language's
-    builds: kit/localization/credit.<language>.json. None when the language has no credit file."""
+    """
+    译者署名可显示在角落、设置行和入口注释中。仅该语言的构建包含 kit/localization/credit.<语言>.json，没有署名文件时返回 None。
+    """
     path = ROOT / 'kit/localization' / ('credit.%s.json' % language)
     return json.loads(path.read_text(encoding='utf-8')) if language != 'en' and path.exists() else None
 
 
 def credit_name(language):
-    """Settings-row name of a translation credit; Chinese keeps its original CN_CREDITS."""
+    """返回译者署名的设置行标题，中文保留原 CN_CREDITS。"""
     return 'CN_CREDITS' if language == 'zh-CN' else language.split('-')[0].upper() + '_CREDITS'
 
 
@@ -77,7 +78,7 @@ def localize_spec(spec, language):
 
 
 def unicode_resources(ui, strings, language='en', prefix='SID_CN_STATIC_'):
-    """Localize static resources; give initial Text cells stable Unicode StringIds (prefix + a number)."""
+    """翻译静态资源，为 Text 初值分配稳定的 Unicode StringId，采用前缀加编号。"""
     words = load_locale(language)
     counter = [0]
 

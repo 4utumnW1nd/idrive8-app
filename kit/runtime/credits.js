@@ -1,6 +1,5 @@
 'use strict';
-// The translation credit in the corner: translated packages with a credit only. Its text is in their
-// locale.json (build.py, from kit/localization/credit.<language>.json); other packages carry none.
+// 角落的译者署名只显示在含署名的翻译包。文本在 locale.json 中，由 build.py 从 kit/localization/credit.<语言>.json 写入。
 const locale = require('./locale.json');
 const CREDIT = typeof locale.credit === 'string' ? locale.credit : '';
 function drawCredit(canvas, x, baseline) {

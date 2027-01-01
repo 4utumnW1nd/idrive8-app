@@ -1,8 +1,7 @@
 'use strict';
-// RHMI Text is not a reliable Unicode transport on this firmware. Use the SDK's
-// UTF-8 StringBundle and StringId handles for non-ASCII values instead.
+// 当前固件的 RHMI Text 传递 Unicode 可能失败。非 ASCII 字符使用 SDK 的 UTF-8 StringBundle 和 StringId。
 const { t } = require('./i18n');
-const SLOT_COUNT = 256; // HMI accepts at most 1024 strings, including all static menu resources.
+const SLOT_COUNT = 256; // 车机 HMI 最多接受 1024 条字符串，包括静态菜单资源。
 const slotId = (n) => 'SID_CN_DYNAMIC_' + ('0000' + n).slice(-4);
 class HmiText {
     constructor() { this.slots = new Map(); }

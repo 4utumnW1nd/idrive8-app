@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""build.py fit_to_unit: what a unit's interface catalog lacks is taken out of an app's SOME/IP manifest, so BMW's
-installer accepts the app (issue #145). A missing field, method, broadcast or instance of any interface goes, and a
-field's r / s / w without its getter / notifier / setter; a missing interface only when app.json marks it "_optional";
-an interface left with nothing goes; the platform's own proxies stay; no catalog, nothing changes.
-    python3 kit/tools/test_fit_to_unit.py
+"""
+验证 build.py 的 fit_to_unit。当前车机缺失的字段、方法、广播和实例从 SOME/IP 清单里移除，保证 BMW 安装器接受（问题 #145）。
+字段只保留固件提供 getter、notifier 或 setter 的 r、s、w 访问项。完全缺失的接口只有标记 _optional 时才删除。空接口移除，平台代理保留。没有目录时保持原配置。
+运行 python3 kit/tools/test_fit_to_unit.py。
 """
 import json, os, sys, tempfile
 
@@ -32,7 +31,7 @@ spec = {'id': 't', 'signals': {
     'de.bmw.infotainment.checkcontrol.CheckControlMaster': {'messages': 'rs'},
 }}
 catalog = {'interfaces': {
-    # fields as BMW's catalog has them (a map by name); methods and events too
+    # 按 BMW 目录用名称索引字段，方法和事件采用同一形式。
     'de.bmw.infotainment.vehicle.CDS': {'fields': {'statusEngineSpeed2': {'getter': {}, 'notifier': {}}, 'readOnly': {'getter': {}},
                                                    'noRead': {'notifier': {}}, 'setIt': {'getter': {}}}, 'methods': {}, 'events': {}},
     'de.bmw.infotainment.drivingexcitement.Efficiencytainment2': {'fields': {'other': {'getter': {}}}},

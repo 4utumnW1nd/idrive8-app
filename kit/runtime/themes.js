@@ -1,16 +1,13 @@
 'use strict';
 /**
- * themes.js - colour schemes for kit-drawn screens. Picked per app in its
- * settings ("theme"); unknown ids fall back to M Tricolour, the default.
- * oil = colour of oil temperature (red in M Tricolour, so it stands apart from the blue coolant).
- * bar = fill of the OEM-style bars, hang = their peak hold (default: the fill colour), sel = selected tab (selText = its name, default sel), marker = the '|' at the end of a bar / on a chart.
- * ramp = colours a bar runs through from low to high; hotRamp = a dial's arc, running
- * from the theme colour to red at the dial's limit (redline, max boost, ...).
+ * Kit 自绘页面的配色方案。根据应用的 theme 设置选择，未知值回退到 M Tricolour。
+ * oil 为油温颜色，M Tricolour 用红色区别蓝色水温。bar 为仪表填充色，hang 为峰值保留色，默认与 bar 一致。sel 为选中标签颜色，selText 为文字颜色，默认与 sel 一致。marker 为条形图末端或曲线标记。
+ * ramp 为仪表从低值到高值的色阶，hotRamp 为表盘从主题色过渡到红色极限的弧线色阶。
  */
 const THEMES = {
     bmw: {
         name: 'BMW Blue',
-        // iDrive 7: dunkler, leicht blauer Grund, feine Kanten, BMW-Blau als Akzent
+        // iDrive 7 主题为略带蓝色的深底、细边框和 BMW 蓝色强调色。
         bg: '#06090e', panelTop: '#111925', panelBottom: '#0a0f17', panelEdge: '#233041',
         tab: '#e6eaf0', track: '#1b2430', tick: '#4d5a6b', text: '#f2f5f8', dim: '#8d99aa',
         accent: '#5fa3ff', accent2: '#8cc0ff', ok: '#5fa3ff', warn: '#ffb020', crit: '#e8332f', cold: '#7fd1ff',

@@ -1,13 +1,8 @@
 'use strict';
 /**
- * Sound Drive – Klang-Analyse der Profile (ohne Auto, ohne Lautsprecher).
- *
- *   node kit/tools/iconix_calibrate.js [profil ...] [--wav ordner] [--rate 24000]
- *
- * Spielt jedes Profil durch eine feste Fahrt (Leerlauf, Vollgas bis zur Abregeldrehzahl eines 220d,
- * Schub, Konstantfahrt, Teillast) und misst je Abschnitt: Pegel (RMS, Spitze), spektralen Schwerpunkt, Anteil der
- * Energie über 1, 2 und 5 kHz, sowie die Rechenzeit. Mit --wav werden die Fahrten als WAV-Dateien
- * geschrieben (so, wie sie im Auto ankommen: --rate 24000 = Overlay-Kanal mono, Synthese direkt in 24 kHz).
+ * 在没有车辆和扬声器的环境中分析各音色。运行 node kit/tools/iconix_calibrate.js [音色 ...] [--wav 目录] [--rate 24000]。
+ * 每个音色按固定场景运行，包括怠速、满负载升至 220d 断油转速、收油、匀速和部分负载。记录每段的有效值、峰值、频谱质心、1、2、5 kHz 以上能量占比及耗时。
+ * --wav 导出与车机相同格式的 WAV。--rate 24000 对应单声道叠加路径，直接以 24 kHz 合成。
  */
 const fs = require('fs');
 const path = require('path');
@@ -20,9 +15,9 @@ const opt = (n, d) => { const i = args.indexOf(n); if (i < 0) return d; const v 
 const wavDir = opt('--wav', null);
 const outRate = Number(opt('--rate', '48000'));
 const ids = args.length ? args : Profiles.ids;
-const SR = outRate; // wie der Dienst: Synthese direkt in der Kanalrate (24 kHz Overlay, 48 kHz sonst)
+const SR = outRate; // 和音频服务一样直接按通道采样率合成，叠加为 24 kHz，其余为 48 kHz。
 
-// Fahrt: [Dauer s, Funktion t -> {rpm, load, speed, overrun}, Name]
+// 每段依次提供时长（秒）、按时间返回 rpm、load、speed、overrun 的函数及名称。
 const SCRIPT = [
   [3, () => ({ rpm: 800, load: 0.03, speed: 0, overrun: false }), 'Leerlauf'],
   [6, (t) => ({ rpm: 1100 + 3700 * t / 6, load: 1, speed: 20 + 80 * t / 6, overrun: false }), 'Vollgas'],

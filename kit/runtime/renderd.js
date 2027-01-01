@@ -1,37 +1,23 @@
 'use strict';
 /**
- * renderd.js - connection from an app to mgu-renderd (kit/renderd), the GPU renderer.
- *
- *   const gpu = new RenderClient('car_vitals', log);
- *   gpu.on('ready', () => gpu.place({ x, y, w, h, scale, ox, oy }));
- *   gpu.on('tick', () => { ...record a frame...; gpu.frame(recorder); });
- *   gpu.show(true);
- *
- * Fonts, colour ramps and cached layers a frame uses are uploaded once per connection
- * (again after a reconnect or a resize). With `file` instead of a socket path the messages
- * are written to that file (for `mgu-renderd --replay`).
- *
- * opts.native: ask for mgu-render's own dialect (mgu-render/1, the Store's renderer). There touch
- * claims and the controller grab work on one connection, and X_STATE says when the renderer has
- * the app on screen. A renderer that does not speak it answers READY alone and the connection
- * stays in the upstream dialect. Pixel images (op 18) are upstream only: an app that draws them
- * (Doom) connects without opts.native.
+ * 应用与 mgu-renderd GPU 渲染器的连接。
+ * RenderClient 在 ready 时设置位置，tick 时提交 Recorder 帧，以 show(true) 请求显示。帧用到的字体、色阶和图层每条连接只上传一次，遇重连或变更尺寸时重传。使用 file 时写入回放文件，可用 mgu-renderd --replay 播放。
+ * opts.native 请求商店版 mgu-render/1，同一连接可声明触摸和抢占旋钮，X_STATE 表明页面是否显示。只回 READY 时继续使用上游协议。像素图像命令 18 仅上游协议支持，绘制此类图像的应用应关闭 opts.native。
  */
 const net = require('net');
 const fs = require('fs');
 const EventEmitter = require('events');
 const rec = require('./record');
 
-// the Store's renderer (mgu-render) first, then the community socket (an older renderer, or mgu-render's
-// link): an older renderer still installed beside mgu-render never gets the apps
+// 优先连接商店的 mgu-render，其次试社区版 Socket，避免共存的旧渲染器先接管应用。
 const SOCKETS = process.env.MGU_RENDERD_SOCKET ? [process.env.MGU_RENDERD_SOCKET] : ['/run/mgu-renderd/renderd.sock', '/run/mgu-render/render.sock'];
 const SOCKET = SOCKETS[0];
 const isSocket = (p) => { try { return fs.statSync(p).isSocket(); } catch (e) { return false; } };
 const M = { HELLO: 1, PLACE: 2, SHOW: 3, ATLAS: 4, RAMP: 5, LAYER: 6, FRAME: 7, DROP_LAYER: 8, IMAGE: 9, GRAB: 10 };
 const E = { READY: 101, TICK: 102, ERROR: 103, STATS: 104, CCU: 105 };
-// touch (mgu-render, IterioDev's mgu-renderd): message 9 is CLAIM there; 105 and 106 come back as TOUCH and CLOSED
+// mgu-render 和 IterioDev mgu-renderd 的触摸协议，9 为 CLAIM，105 为 TOUCH，106 为 CLOSED。
 const CLAIM = 9, TOUCH = 105, CLOSED = 106;
-// mgu-render/1 (mgu-store native/mgu-render/PROTOCOL.md)
+// mgu-render/1 的规范见 mgu-store native/mgu-render/PROTOCOL.md。
 const X = { MODE: 0x4d520001, GRAB: 0x4d520002, READY: 0x4d520101, STATE: 0x4d520102, CCU: 0x4d520103 };
 const X_MODE_LAYER = 1;
 
@@ -60,35 +46,35 @@ class RenderClient extends EventEmitter {
         this.inbuf = Buffer.alloc(0);
         this.sent = { atlas: new Set(), ramp: new Set(), layer: new Set(), image: new Map() };
         this.stats = null;
-        this.waiting = false;        // a frame was sent, no tick back yet
+        this.waiting = false;        // 已提交一帧，尚未收到下一次 tick。
         this.retry = null;
         this.closed = false;
-        this.fd = null;              // file sink
-        this.claimed = null;         // the claims sent on this connection (JSON), null: none yet
-        this.native = false;         // this connection speaks mgu-render/1 (X_READY came)
-        this.info = null;            // X_READY: { touch, controller, frontGate }
-        this.area = null;            // X_READY: the app area { x, y, w, h } (screen px), null: not told
-        this.onScreen = null;        // X_STATE: the renderer shows us (null: not told)
+        this.fd = null;              // 文件输出。
+        this.claimed = null;         // 本连接已发送的触摸范围 JSON，null 表示尚未发送。
+        this.native = false;         // 收到 X_READY 后采用 mgu-render/1。
+        this.info = null;            // X_READY 的能力包括 touch、controller、frontGate。
+        this.area = null;            // X_READY 提供应用区域，单位为屏幕像素，null 表示未提供。
+        this.onScreen = null;        // X_STATE 表示渲染器是否显示应用，null 表示未知。
     }
 
-    /** Socket exists (the renderer is installed and running)? */
+    /** 检查渲染器 Socket 是否存在。 */
     static available(path) { return path ? isSocket(path) : SOCKETS.some(isSocket); }
 
     connect() {
         if (this.opts.file) {
             this.fd = fs.openSync(this.opts.file, 'w');
             this.connected = this.ready = true;
-            // testing: the screen another head unit's renderer tells (MGU_RENDERD_SCREEN=2880x960: iDrive 8)
+            // 用 MGU_RENDERD_SCREEN 模拟其他车机分辨率，例如 2880x960 对应 iDrive 8。
             const m = /^(\d+)x(\d+)$/.exec(process.env.MGU_RENDERD_SCREEN || '');
             if (m) this.screen = { w: Number(m[1]), h: Number(m[2]) };
-            // as the car's renderer: touch routing on, so the kit runs the screen (tabs, no button bar)
+            // 模拟车机渲染器的触摸路由模式，Kit 接管屏幕，使用选项卡并隐藏按钮栏。
             this.touch = process.env.MGU_RENDERD_TOUCH !== '0';
             this._write(msg(M.HELLO, this._hello()));
             if (this.opts.native) { this.native = true; this._write(this._u32msg(X.MODE, [X_MODE_LAYER])); }
             setImmediate(() => this.emit('ready', this.screen));
             return this;
         }
-        // the first socket there; one nobody listens on (a stopped renderer's) passes to the next
+        // 选择首个存在的 Socket。若无人监听则继续下一项。
         const list = this.opts.socket ? [this.opts.socket] : SOCKETS.filter(isSocket);
         if (!list.length) list.push(SOCKET);
         const path = list[(this.at || 0) % list.length];
@@ -98,19 +84,19 @@ class RenderClient extends EventEmitter {
         s.on('connect', () => {
             this.connected = true;
             this._reset();
-            this.inbuf = Buffer.alloc(0);   // (a message cut off with the last connection)
+            this.inbuf = Buffer.alloc(0);   // 丢弃上一条连接没收全的消息。
             s.setNoDelay && s.setNoDelay(true);
             this.native = false; this.info = null; this.area = null; this.onScreen = null;
             this.claimed = null;
             this._write(msg(M.HELLO, this._hello()));
-            // upstream renderers take these before READY; they are sent again once READY came
+            // 上游渲染器在 READY 之前接受这些命令，READY 后再发送一次。
             if (this.placement) this._sendPlace();
             if (this.visible) this._write(this._u32msg(M.SHOW, [1]));
             if (this.grabbing && !this.opts.native) this._write(this._u32msg(M.GRAB, [1]));
         });
         s.on('data', (d) => this._data(d));
         s.on('error', (e) => {
-            if (!this.connected) this.at = (this.at || 0) + 1;      // the next socket at the next try
+            if (!this.connected) this.at = (this.at || 0) + 1;      // 下次重试下一个 Socket。
             if (!this.errLogged) { this.errLogged = true; this.log.warn('renderd: ' + e.message); }
         });
         s.on('close', () => {
@@ -122,8 +108,9 @@ class RenderClient extends EventEmitter {
         });
         return this;
     }
-    /** A fresh connection at once: the renderer's READY again, with what it offers now (its capabilities are
-     * those of the moment it answered HELLO). */
+    /**
+     * 立即重连，通过 HELLO 和 READY 重新获取渲染器当前能力。
+     */
     reconnect() {
         if (this.closed || !this.sock || !this.ready) return false;
         this.soon = true;
@@ -131,9 +118,8 @@ class RenderClient extends EventEmitter {
         return true;
     }
     /**
-     * Have the iDrive controller to ourselves (the HMI ignores the knob, press and tilt while it
-     * holds; BACK / MENU and the touchscreen still work). Needs mgu-inputgate.so in the HMI.
-     * Holds while we are shown and repeated here every 0.5 s; released at once with grab(false).
+     * 抢占后 HMI 忽略 iDrive 旋钮转动、按下和倾斜。BACK、MENU 和触摸仍有效。
+     * 需要 HMI 的 mgu-inputgate.so。页面显示时每 0.5 秒续期，grab(false) 立即释放。
      */
     grab(on) {
         on = !!on;
@@ -145,20 +131,17 @@ class RenderClient extends EventEmitter {
     }
     _sendGrab(on) {
         if (this.native) this._write(this._u32msg(X.GRAB, [on]));
-        // mgu-render/1 asked for: wait for READY, which tells the dialect (upstream GRAB is IMAGE there)
+        // 请求 mgu-render/1 后等待 READY 确认协议，上游的 GRAB 在原生协议中代表 IMAGE。
         else if (!this.opts.native || this.ready) this._write(this._u32msg(M.GRAB, [on]));
     }
-    /** HELLO: the app id; with opts.native also the dialect asked for */
+    /** HELLO 传应用标识。启用 opts.native 时也附带请求的协议方言。 */
     _hello() {
         const id = Buffer.from(this.appId);
         return this.opts.native ? Buffer.concat([id, Buffer.from([0]), Buffer.from('proto=mgu-render/1')]) : id;
     }
     /**
-     * Touch in these rects ([{ x, y, w, h }] logical px) comes to this app as 'touch' (phase 1 down,
-     * 2 move, 3 up, x, y) while it is shown; a touch elsewhere goes to the HMI and comes as 'closed'
-     * (the renderer has hidden us). Only on a renderer that routes touch (READY's fourth word), and
-     * only on a connection that never sends images or GRAB: CLAIM shares their message numbers
-     * (not so in mgu-render/1: there claims and the grab go together).
+     * 将逻辑矩形内的触摸以 touch 事件发给当前应用，阶段 1 为按下、2 为移动、3 为抬起。区域外操作交给 HMI，应用收到 closed。
+     * 需要 READY 第四字段声明触摸支持。上游 CLAIM 与 IMAGE 或 GRAB 的编号冲突，mgu-render/1 则支持同连接声明触摸和旋钮抢占。
      */
     claim(rects) {
         if (!this.ready || !this.touch || (!this.native && (this.grabbing || this.sent.image.size))) return;
@@ -182,9 +165,9 @@ class RenderClient extends EventEmitter {
         if (this.fd !== null) { fs.writeSync(this.fd, b); return true; }
         return this.sock && this.connected ? this.sock.write(b) : false;
     }
-    /* A buffer for one IMAGE message of `size` bytes: the one kept for that size once the socket has passed
-     * it on (a big picture every frame - DOOM's 1920 x 504 view - would otherwise leave two new copies of
-     * several MB a frame, which Node 8 frees late: the app's memory grows until the app manager stops it). */
+    /*
+     * 按 IMAGE 消息大小复用已通过 Socket 传送的缓冲。DOOM 的 1920 × 504 大图若每帧复制两次，Node 8 回收不及时，应用可能因内存膨胀被终止。
+     */
     _imageBuf(size) {
         const pool = this.imgPool || (this.imgPool = new Map());
         const free = this.fd !== null || !this.sock || this.sock.bufferSize === 0;
@@ -211,7 +194,7 @@ class RenderClient extends EventEmitter {
                 const caps = p.readUInt32LE(8);
                 this.native = true;
                 this.info = { touch: !!(caps & 1), controller: !!(caps & 2), frontGate: !!(caps & 4) };
-                // the app area (where the HMI leaves room for apps, in screen px): after the embed box
+                // 嵌入区域之后报告 HMI 留给应用的区域，单位为屏幕像素。
                 this.area = p.length >= 44 ? { x: p.readInt32LE(28), y: p.readInt32LE(32), w: p.readInt32LE(36), h: p.readInt32LE(40) } : null;
             } else if (type === E.READY) {
                 this.ready = true; this.errLogged = false;
@@ -222,8 +205,7 @@ class RenderClient extends EventEmitter {
                 if (this.native) this._write(this._u32msg(X.MODE, [X_MODE_LAYER]));
                 else if (this.grabbing && this.opts.native) this._write(this._u32msg(M.GRAB, [1]));
                 this.emit('ready', this.screen);
-                // after the app's placement (sent in 'ready'): SHOW again. A SHOW sent before the renderer
-                // knew where the app goes (or before X_MODE) left the first app opened after start blank.
+                // ready 中设置位置后再发送 SHOW。先显示后定位或先显示后发 X_MODE，可能使开机后第一个应用显示空白。
                 if (this.placement) this._sendPlace();
                 if (this.visible) this._write(this._u32msg(M.SHOW, [1]));
                 if (this.native && this.grabbing) this._sendGrab(1);
@@ -246,7 +228,7 @@ class RenderClient extends EventEmitter {
                 this.visible = false;
                 this.emit('closed');
             } else if (!this.native && type === E.CCU && p.length >= 5) {
-                // the controller event the HMI didn't get (we hold the grab): FrontCCU names
+                // 已抢占旋钮时，接收 HMI 未处理的 FrontCCU 控制器事件。
                 this.emit('ccu', {
                     frontSequenceNumberOperatingElement: p[0], frontRotaryEncoderOperation: p.readUInt16BE(1),
                     frontRotaryEncoderPushButton: p[3], frontRotaryEncoderDeflection: p[4],
@@ -261,16 +243,14 @@ class RenderClient extends EventEmitter {
     }
 
     /**
-     * Where the surface goes: x, y, w, h in screen pixels; logical content is drawn at
-     * device = logical * scale + (ox, oy) inside it.
+     * 指定屏幕像素下的显示范围，内部逻辑坐标乘 scale 后平移 (ox, oy)。
      */
     place(pl) {
         const resize = !this.placement || pl.w !== this.placement.w || pl.h !== this.placement.h;
         if (this.placement && !resize && ['x', 'y', 'scale', 'ox', 'oy'].every((k) => pl[k] === this.placement[k])) return;
         const scaleChanged = this.placement && this.placement.scale !== pl.scale;
         this.placement = Object.assign({}, pl);
-        // as the renderer: a new size drops all the app's resources, a new scale keeps them but the layers drawn at
-        // the old one (sent again, they replace those)
+        // 尺寸变化会丢弃应用资源，比例变化只需重传按旧比例绘制的图层。
         if (resize) this._reset();
         else if (scaleChanged) { this.sent.layer.clear(); this.waiting = false; }
         if (this.ready) this._sendPlace();
@@ -313,7 +293,7 @@ class RenderClient extends EventEmitter {
         if (r.layersUsed || r.sublayers) (r.layersUsed || r.sublayers).forEach((id) => this._ensureLayer(id));
         if (r.images) r.images.forEach((id) => this._ensureImage(id));
     }
-    /** upload a pixel image when this connection hasn't got its current version */
+    /** 当前连接缺少图像的最新版本时上传。 */
     _ensureImage(id) {
         if (this.native) { if (!this.imgWarned) { this.imgWarned = true; this.log.warn('renderd: pixel images need the upstream dialect'); } return; }
         const im = rec.imageById.get(id);
@@ -340,7 +320,7 @@ class RenderClient extends EventEmitter {
         if (this.sent.layer.delete(id) && this.ready) this._write(this._u32msg(M.DROP_LAYER, [id]));
     }
 
-    /** Send a recorded frame (record.js Recorder). Returns false if not connected. */
+    /** 发送 Recorder 记录的一帧，未连接时返回 false。 */
     frame(r) {
         if (!this.ready || !this.placement) return false;
         this._ensureRes(r);

@@ -1,10 +1,7 @@
 'use strict';
 
-// Kit runtime (display.js, renderd.js, mgu.js Settings) against a stand-in mgu-render on a Unix socket: the
-// unchanged-frame skip and its keepalive, a sheet that throws, X_STATE front flips, a reconnect after a cut
-// message, the theme kept on a fresh install; signals.js's queue of native calls against a stand-in someip module.
-// No SDK, renderer or car needed:
-//   node kit/tools/test_runtime.js
+// 用 Unix Socket 模拟 mgu-render，检查 Kit 显示、设置、原生调用队列和渲染器重连，无需 SDK、渲染器或实车。运行 node kit/tools/test_runtime.js。
+// 覆盖重复帧优化与保活、面板绘制异常、X_STATE 前台变化、消息中断重连、新安装主题留存和 SOME/IP 调用队列。
 
 const assert = require('assert');
 const fs = require('fs');
@@ -21,7 +18,7 @@ const themes = require('../runtime/themes');
 
 const FRAME = 7, READY = 101, TICK = 102, TOUCH = 105, X_READY = 0x4d520101, X_STATE = 0x4d520102, X_CCU = 0x4d520103;
 const uncaught = [];
-process.on('uncaughtException', (e) => uncaught.push(e));     // (else node exits, as mgu.js does on the car)
+process.on('uncaughtException', (e) => uncaught.push(e));     // 维持 Node 进程运行，模拟 mgu.js 在车机上的行为。
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const u32 = (...a) => Buffer.from(new Uint32Array(a).buffer);
 function msg(type, p) {
@@ -34,7 +31,7 @@ async function waitFor(fn, ms) {
     return false;
 }
 
-// the renderer's side: the app's FRAMEs (time of each, a TICK back for each), READY on connect (onConn)
+// 模拟渲染器接收 FRAME，记录到达时间并逐帧返回 TICK，连接时发送 READY。
 let onConn = null;
 const server = net.createServer((s) => {
     const c = { s, frames: [], buf: Buffer.alloc(0), send: (t, p) => s.write(msg(t, p)) };
@@ -50,11 +47,11 @@ const server = net.createServer((s) => {
     s.on('error', () => {});
     onConn(c);
 });
-const ready = (c) => { c.send(X_READY, u32(1, 1, 7)); c.send(READY, u32(4, 1920, 720, 1)); };   // touch, controller, front gate
+const ready = (c) => { c.send(X_READY, u32(1, 1, 7)); c.send(READY, u32(4, 1920, 720, 1)); };   // 触摸、旋钮、前台门控能力。
 const ccu = (k, pb, df) => { const b = Buffer.alloc(5); b.writeUInt16BE(k, 1); b[3] = pb; b[4] = df; return b; };
 const touch = (phase, x, y) => { const b = Buffer.alloc(12); b.writeUInt32LE(phase, 0); b.writeFloatLE(x, 4); b.writeFloatLE(y, 8); return b; };
 
-/** A Display on the stand-in renderer, the kit running the screen (full-screen layout, touch), shown. */
+/** 创建显示中的 Display，通过模拟渲染器让 Kit 在全屏模式接管触摸。 */
 async function setup() {
     let conn = null;
     onConn = (c) => { conn = c; ready(c); };
@@ -69,7 +66,7 @@ async function setup() {
     assert(await waitFor(() => conn && d.active() && d.own()), 'display on the renderer');
     return { d, ui, log, c: conn, end() { d.closeSheet(); d.gpu.close(); clearInterval(d.keepTimer); } };
 }
-/** The app draws its page (v: what changes) and hands it over, as ui.image does. */
+/** 模拟 ui.image 接收应用画面，v 控制可见变化。 */
 function page(d, v) {
     const r = d.canvas(1600, 520);
     r.fillRect(100, 100, 400, 200, '#ff0000'); r.fillRect(0, 300, v, 10, '#00ff00');
@@ -88,31 +85,30 @@ test('unchanged frames: not sent again, but one a second (the renderer hides an 
         console.log('  a static page at 60 fps for 2.5 s: ' + f.length + ' FRAMEs, longest gap ' + Math.max(...gaps) + ' ms');
         assert(f.length >= 2 && f.length <= 6, 'FRAMEs for a static page: ' + f.length);
         assert(Math.max(...gaps) < 1600, 'the longest time without a FRAME: ' + Math.max(...gaps) + ' ms');
-        // a changed page: at once
+        // 页面变化后立即提交。
         let n = c.frames.length;
         page(t.d, 20); await sleep(50);
         assert.strictEqual(c.frames.length, n + 1, 'a changed page');
-        // the header changed (the knob turned onto a tab), the page did not: at once, and only once
+        // 仅顶栏焦点变化时立即且只提交一帧。
         n = c.frames.length;
         c.send(X_CCU, ccu(0, 0, 0)); c.send(X_CCU, ccu(1, 0, 0)); await sleep(50);
         assert.strictEqual(t.d.focusTab, 0);
         assert.strictEqual(c.frames.length, n + 1, 'the header changed');
         page(t.d, 20); await sleep(50);
         assert.strictEqual(c.frames.length, n + 1, 'the same page with the same header');
-        // shown again: the picture comes back once the HMI's page has opened (display.js SHOW_DELAY_MS, 350 ms),
-        // then the same page goes out at once
+        // 页面重开后等待 HMI 打开动画（SHOW_DELAY_MS 为 350 毫秒），再立即提交原画面。
         t.ui.setVisible(false); t.ui.setVisible(true);
         await sleep(450);
         n = c.frames.length;
         page(t.d, 20); await sleep(50);
         assert.strictEqual(c.frames.length, n + 1, 'shown again');
-        // a sheet painted every 33 ms that does not change: its first frame, then the keepalive
+        // 面板每 33 毫秒绘制且内容不变时只发送首帧和保活帧。
         n = c.frames.length;
         assert(t.d.openSheet({ draw: (r) => { r.fillRect(0, 0, 50, 50, '#0000ff'); return []; }, move() {} }));
         await sleep(1500);
         console.log('  a static sheet for 1.5 s: ' + (c.frames.length - n) + ' FRAMEs');
         assert(c.frames.length - n >= 2 && c.frames.length - n <= 4, 'FRAMEs for a static sheet: ' + (c.frames.length - n));
-        // closed: the page again, at once
+        // 关闭覆盖后马上恢复应用画面。
         n = c.frames.length;
         t.d.closeSheet(); await sleep(50);
         assert.strictEqual(c.frames.length, n + 1, 'the sheet closed');
@@ -126,11 +122,11 @@ test('a sheet\'s press, back and touch target that throw: logged, the app runs o
         const boom = (w) => () => { throw new Error(w); };
         assert(t.d.openSheet({ draw: () => [{ x: 0, y: 0, w: 1600, h: 520, act: boom('act') }], move() {}, press: boom('press'), back: boom('back') }));
         const n = uncaught.length;
-        c.send(X_CCU, ccu(0, 0, 0)); c.send(X_CCU, ccu(0, 1, 0));                      // press
-        c.send(X_CCU, ccu(0, 0, 0)); c.send(X_CCU, ccu(0, 0, 10));                     // push left
-        c.send(TOUCH, touch(1, 800, 300)); c.send(TOUCH, touch(3, 800, 300));          // a tap on the target
+        c.send(X_CCU, ccu(0, 0, 0)); c.send(X_CCU, ccu(0, 1, 0));                      // 按下旋钮。
+        c.send(X_CCU, ccu(0, 0, 0)); c.send(X_CCU, ccu(0, 0, 10));                     // 向左推旋钮。
+        c.send(TOUCH, touch(1, 800, 300)); c.send(TOUCH, touch(3, 800, 300));          // 点击触摸目标。
         await sleep(100);
-        // (an uncaught exception ends the app on the car: mgu.js process.exit(1), and the platform wipes its data)
+        // 车机上未处理的异常可能退出应用，随后平台清理数据。
         assert.deepStrictEqual(uncaught.slice(n).map((e) => e.message), [], 'uncaught in the socket\'s data handler');
         assert.deepStrictEqual(t.log.errors.map((a) => a[0] + ' ' + a[1].message), ['sheet press', 'sheet back', 'sheet act']);
         assert(t.d.sheet, 'the sheet stays open');
@@ -145,7 +141,7 @@ test('not in front, then in front (not on screen yet) within 1.5 s: the app stay
         c.send(X_STATE, u32(1, 0, 1)); await sleep(1700);
         assert(!t.d.blocked, 'blocked though in front');
         assert(t.d.own());
-        // not in front for good: blocked after 1.5 s
+        // 持续未进前台时约 1.5 秒后进入阻止状态。
         c.send(X_STATE, u32(1, 0, 0)); await sleep(1700);
         assert.strictEqual(t.d.blocked, true, 'not in front for 1.5 s');
     } finally { t.end(); }
@@ -156,7 +152,7 @@ test('peekVolume: see-through where the HMI shows its volume bar, the page stays
     page(d, 10);
     const soft = [];
     d.last.softImage = (n) => { soft.push(n); return Promise.resolve(); };
-    // the last clear in the frame and the clip before it
+    // 检查帧中最后一次清屏和之前的裁剪。
     const hole = () => {
         const u = d.outRec.u.subarray(0, d.outRec.n), f = new Float32Array(u.buffer, u.byteOffset, u.length), v = require('../runtime/display').HMI7.volume;
         for (let i = 0; i < u.length - 4; i++) if (f[i + 1] === v.x && f[i + 2] === v.y && f[i + 3] === v.w && f[i + 4] === v.h) return true;
@@ -194,7 +190,7 @@ test('a connection cut in the middle of a message: the next connection\'s READY 
     let n = 0;
     onConn = (c) => {
         if (n++) { ready(c); return; }
-        c.s.write(Buffer.concat([u32(TICK, 8), u32(1)]));                              // 4 of TICK's 8 bytes
+        c.s.write(Buffer.concat([u32(TICK, 8), u32(1)]));                              // 截断 8 字节 TICK 消息至 4 字节。
         setTimeout(() => c.s.destroy(), 50);
     };
     const g = new RenderClient('test', { info() {}, warn() {}, error() {} }, { native: true });
@@ -211,7 +207,7 @@ test('a connection cut in the middle of a message: the next connection\'s READY 
 
 test('the one-time move to the new default theme: a theme picked on a fresh install stays', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'runtime', 'mgu.js'), 'utf8').replace(/\r\n/g, '\n');
-    const cls = src.match(/class Settings[\s\S]*?\n}\n/)[0];      // (as hu-stub.js: the real class without the SDK)
+    const cls = src.match(/class Settings[\s\S]*?\n}\n/)[0];      // 和 hu-stub.js 一样提取真实设置类，无需加载 SDK。
     const make = (sub) => {
         const dd = path.join(dir, sub);
         fs.mkdirSync(dd);
@@ -219,18 +215,18 @@ test('the one-time move to the new default theme: a theme picked on a fresh inst
     };
     const file = (sub) => path.join(dir, sub, 'settings.json');
     const schema = [{ key: 'theme', type: 'choice', default: 'm_tricolour', options: [] }, { key: 'units', type: 'choice', default: 'metric', options: [] }];
-    // fresh install: no file until something is set; a theme set then stays
+    // 首次安装在保存前没有文件，首次选择主题后应继续保留。
     let S = make('fresh');
     assert.strictEqual(new S(schema).get('theme'), 'm_tricolour');
     assert(!fs.existsSync(file('fresh')), 'a fresh start writes no file');
     new S(schema).set('theme', 'amber');
     assert.strictEqual(new S(schema).get('theme'), 'amber', 'theme picked on a fresh install, next start');
-    // another setting set first, the theme later: stays too
+    // 先写其他设置再设主题也应继续保留。
     S = make('fresh2');
     new S(schema).set('units', 'imperial');
     new S(schema).set('theme', 'amber');
     assert.strictEqual(new S(schema).get('theme'), 'amber', 'theme picked after another setting, next start');
-    // saved before the new default (no mark): moved to it once, the next choice stays
+    // 默认主题更新前的无标记记录只迁移一次，下一次选择继续保留。
     S = make('old');
     fs.writeFileSync(file('old'), JSON.stringify({ theme: 'amber', units: 'imperial' }));
     const o = new S(schema);
@@ -267,7 +263,7 @@ test('settings: aliases, "when" and "group" (the drawn settings sheet), "hidden"
     st.set('torqueUnit', 'kgm');
     st.set('advanced', true);
     assert.deepStrictEqual(labels(), ['Temperature unit', 'Torque unit', 'Torque gauge max', 'Tiles', 'Advanced settings', 'Display rate'], 'offered once their "when" holds');
-    // the group: one row that opens its settings; Back returns to it
+    // 设置组以单行表示，打开组内列表后可返回。
     sh.focus = 3; sh.choose();
     assert.deepStrictEqual([sh.group, labels()], ['Tiles', ['Tile A', 'Tile B']]);
     sh.focus = 1; sh.choose();
@@ -276,13 +272,12 @@ test('settings: aliases, "when" and "group" (the drawn settings sheet), "hidden"
     assert.strictEqual(st.get('showB'), 'off');
     assert.deepStrictEqual([sh.back(), sh.group, sh.focus], [null, null, 3], 'Back: the main list, on the group');
     assert.strictEqual(sh.back(), 'close');
-    // a switch that hides the setting the focus was on: the focus stays on the list
+    // 开关隐藏了聚焦设置时，焦点留在列表的有效项。
     sh.focus = 5; st.set('advanced', false);
     const r = new Proxy({}, { get: (o, k) => (k === 'extra' ? 0 : () => 40) });
     sh.draw(r, { bg: '#000', text: '#fff', dim: '#888', sel: '#00f' });
     assert.strictEqual(sh.focus, labels().length - 1);
-    // the app's own rows (ctx.settingsRow) at the very bottom; one opens its sheet in the settings' place, whose
-    // Back ('close', from the controller or a tap) returns to the settings, not out of them
+    // 自定义项位于 ctx.settingsRow 对应的底部，从子面板关闭后回设置页。
     const child = { drawn: 0, moved: 0, draw() { this.drawn++; return [{ x: 0, y: 0, w: 10, h: 10, act: () => 'close' }]; }, move(d) { this.moved += d; }, press: () => null, back: () => 'close' };
     const sx = listSheet(st, null, { extra: () => [{ label: 'Logs', value: () => 'lately', open: () => child }] });
     const rows = sx.rows(), last = rows[rows.length - 1];
@@ -297,7 +292,7 @@ test('settings: aliases, "when" and "group" (the drawn settings sheet), "hidden"
     sx.choose(); assert.strictEqual(await sx.back(), null); assert.strictEqual(sx.child, null, 'its Back: the settings');
     assert.strictEqual(sx.back(), 'close', 'then out');
     sx.group = 'Tiles'; assert(!sx.rows().some((x) => x.label === 'Logs'), 'not inside a group');
-    // a child that throws while drawing: dropped (the error for display.js's log), the settings drawn next
+    // 子面板绘制异常时记日志并退出子面板，下一次绘制设置页。
     sx.group = null;
     const broken = { draw() { throw new Error('boom'); }, move() {}, press: () => null, back: () => 'close' };
     const sb = listSheet(st, null, { extra: () => [{ label: 'Logs', open: () => broken }] });
@@ -305,7 +300,7 @@ test('settings: aliases, "when" and "group" (the drawn settings sheet), "hidden"
     assert.throws(() => sb.draw(r, { bg: '#000', text: '#fff', dim: '#888', sel: '#00f' }), /boom/, 'its error goes up to be logged');
     assert.strictEqual(sb.child, null, 'the child dropped');
     sb.draw(r, { bg: '#000', text: '#fff', dim: '#888', sel: '#00f' });
-    // an extra row whose list fails: the settings without it
+    // 自定义行获取内容失败时只展示设置。
     const sc = listSheet(st, null, { extra: () => { throw new Error('no rows'); } });
     assert(sc.rows().length > 0 && !sc.rows().some((x) => x.label === 'Logs'), 'a failing extra list: the settings still');
 });
@@ -354,14 +349,14 @@ test('a new scale keeps the uploads (the renderer keeps them), a new size sends 
 test('in front without the controller (another renderer held it at connect): connected again, the controller then', async () => {
     const t = await setup();
     try {
-        // the renderer offering no controller on this connection, as when the Store's renderer held it
+        // 渲染器本次连接不提供控制器，例如商店仍占用。
         let conns = 0, now = null;
         onConn = (c) => { conns++; now = c; c.send(X_READY, u32(1, 1, 7)); c.send(READY, u32(4, 1920, 720, 1)); };
         t.d.gpu.info.controller = false; t.d.ctlTryT = 0;
         t.c.send(X_STATE, u32(1, 0, 1));
         assert(await waitFor(() => conns === 1 && t.d.gpu.ready && t.d.gpu.info && t.d.gpu.info.controller, 3000), 'connected again at once, the controller offered');
         assert(await waitFor(() => t.d.gpu.grabbing, 1000), 'and taken');
-        // not again within 30 s, nor with the controller there
+        // 30 秒以内及已取得旋钮时不再重复申请。
         now.send(X_STATE, u32(1, 0, 1)); await sleep(200);
         assert.strictEqual(conns, 1, 'once');
         assert.strictEqual(t.d.ctlTries, 1, 'one try counted');
@@ -381,15 +376,15 @@ test('iDrive 8 (the Store\'s renderer offers no controller there): never connect
     } finally { t.end(); }
 });
 
-/* signals.js: one native call at a time, method calls (urgent: UDS) ahead of the watch() set-ups waiting, and never
- * so many urgent calls in a row that the set-ups are shut out. A copy of signals.js, with its interface configs in
- * someipdefs/ next to it, against a stand-in for the native someip module that logs each native call as the queue
- * lets it through: 'call', 'build <interface>', 'avail <interface>', 'sub <field>'. */
+/*
+ * signals.js 需逐个运行原生调用，UDS 方法优先于待初始化的 watch，但连续优先调用不能阻塞订阅。
+ * 将 signals.js、someipdefs 和替身模块放在一起，记录 call、build <接口>、avail <接口>、sub <字段> 的实际执行顺序。
+ */
 const URGENT_RUN = 4;
 function signalsWithFakeNative() {
     const app = path.join(dir, 'signals-' + cases.length + '-' + Date.now()), kit = path.join(app, 'javascript', 'kit');
     fs.mkdirSync(kit, { recursive: true });
-    fs.mkdirSync(path.join(app, 'someipdefs'));                      // signals.js DIRS: kit/../../someipdefs
+    fs.mkdirSync(path.join(app, 'someipdefs'));                      // signals.js 在 kit/../../someipdefs 查找配置。
     ['test.Uds', 'test.Cds', 'test.Gear'].forEach((n) =>
         fs.writeFileSync(path.join(app, 'someipdefs', n.replace(/\./g, '_') + '.json'), JSON.stringify({ name: n, fields: {} })));
     const file = path.join(kit, 'signals.js');
@@ -417,7 +412,7 @@ test('signals: a method call goes ahead of the watch() set-ups waiting', async (
     log.length = 0;
     const watches = ['test.Cds', 'test.Gear'].map((n) => sig.watch(n, '1', { a: () => {}, b: () => {} }));
     await sig.call(uds, 'read');
-    // (the first set-up was already running when the call came)
+    // 方法调用到达时，第一个订阅初始化已经在运行。
     assert(log.indexOf('call') === 1, 'the call ran as native call ' + (log.indexOf('call') + 1) + ': ' + log.join(', '));
     const w = await Promise.all(watches);
     assert(w.every((x) => !x.error && x.available), JSON.stringify(w.map((x) => x.error)));
@@ -427,7 +422,7 @@ test('signals: watch() set-ups still go while method calls keep the urgent lane 
     const { sig, log } = signalsWithFakeNative();
     const uds = await sig.proxy('test.Uds', '1');
     log.length = 0;
-    // three UDS readers, each asking again as soon as its answer comes: the urgent lane is never empty
+    // 三个 UDS 读取器每收到响应就发出新请求，让优先队列一直有任务。
     let stop = false, calls = 0;
     const reader = async () => { while (!stop && calls < 400) { calls++; await sig.call(uds, 'read'); } };
     const readers = [reader(), reader(), reader()];
@@ -437,7 +432,7 @@ test('signals: watch() set-ups still go while method calls keep the urgent lane 
     stop = true;
     await Promise.all(readers);
     assert(!w.error && w.available, 'watch: ' + w.error);
-    // its set-ups in order (the proxy, its availability, a subscribe per field), each after at most URGENT_RUN calls
+    // 每个订阅按代理创建、查询可用性、逐字段监听的顺序执行，每执行至多 URGENT_RUN 个优先请求就处理一次初始化。
     const after = log.slice(from), runs = [];
     let run = 0;
     after.forEach((x) => { if (x === 'call') run++; else { runs.push(run); run = 0; } });

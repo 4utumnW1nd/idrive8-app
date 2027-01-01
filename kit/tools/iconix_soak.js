@@ -1,36 +1,27 @@
 'use strict';
 /**
- * Sound Drive – Belastungstest des Klangs in allen Lagen (ohne Auto).
- *
- *   node kit/tools/iconix_soak.js [--quick]
- *
- * Für jedes Profil × Fahrmodus (ohne, Eco, Comfort, Sport, Sport+) × Lautstärke (0, 30, 80, 100 %) × Klang (Standard,
- * maximal, minimal: Bass, Bellen, Tempo-Lautstärke, Startsound) fährt der
- * Synth eine lange, gemischte Fahrt: Kaltstart aus 0 U/min, Leerlauf, Anfahren mit Hochschalten, Kickdown,
- * Gaswegnehmen bei hoher Drehzahl, Schub, Runterschalten mit Zwischengas, Konstantfahrt, Stopp,
- * Abwürgen (0 U/min), Datenlücke, Profilwechsel und Fahrmodus-Wechsel mitten im Ton, Stumm/Ton an,
- * Absenken (Telefon) an/aus, Extremwerte (Drehzahl über der Abregelung, Last > 1, negative Werte).
- *
- * Geprüft wird je Lauf: kein NaN/Inf, Spitze ≤ 1, kein Knacken (Spitze im Hochpass gegen die lautesten Fenster der
- * Umgebung), Lautstärke 0 = Stille, Stumm blendet aus, bei 0 U/min Stille, Rechenzeit. Exit-Code 1 bei einem Fehler.
+ * 对各驾驶工况运行音频压力测试，运行 node kit/tools/iconix_soak.js [--quick]。
+ * 组合音色、驾驶模式（关闭、节能、舒适、运动、运动增强）、音量（0、30、80、100%）及标准和极端声音设置。
+ * 每个组合模拟冷启动、怠速、升挡、强制降挡、高转速收油、滑行、降挡补油、匀速、停车、熄火、数据中断、切换音色和模式、静音、通话衰减及转速和负载越界。
+ * 检查数值有限、峰值不超过 1、高通无爆音、电平为零时静音、静音淡出、停机静音以及运行耗时。失败时退出码为 1。
  */
 const path = require('path');
 const ROOT = path.resolve(__dirname, '..', '..');
 const Synth = require(path.join(ROOT, 'tools/iconix-audiod/synth.js'));
 const Profiles = require(path.join(ROOT, 'tools/iconix-audiod/profiles.js'));
 
-const SR = 24000, BLK = 240;              // 10-ms-Blöcke wie der Dienst
+const SR = 24000, BLK = 240;              // 每块 10 毫秒，与音频服务一致。
 const quick = process.argv.indexOf('--quick') >= 0;
 const MODES = quick ? [null, 'sport'] : [null, 'eco', 'comfort', 'sport', 'sportplus'];
 const VOLS = quick ? [0, 1] : [0, 0.3, 0.8, 1];
-// Klang-Einstellungen: Standard und beide Extreme (Bass, Bellen, Tempo-Lautstärke, Startsound)
+// 声音设置包含低音、排气亮度、随车速提升音量和启动音效的默认及两端。
 const TONES = [
   ['Standard', {}],
   ['Klang maximal', { bassDb: 6, barkPct: 1.5, speedVol: 6 }],
   ['Klang minimal', { bassDb: -6, barkPct: 0.5, speedVol: 0, startSound: false }]
 ].slice(0, quick ? 2 : 3);
 
-// Fahrt als Abschnitte: [Dauer s, Funktion(t im Abschnitt) -> params, Aktion beim Start, Name, Prüfung]
+// 工况片段由时长、按片段时间返回参数的函数、开始时的操作、名称和检查组成。
 function trip(id) {
   const other = Profiles.ids[(Profiles.ids.indexOf(id) + 3) % Profiles.ids.length];
   return [
@@ -60,16 +51,16 @@ function trip(id) {
   ];
 }
 
-function hp(x) { // Hochpass ~700 Hz (2. Ordnung), wo Klicks hervortreten
+function hp(x) { // 约 700 Hz 的二阶高通突出爆音。
   const w = 2 * Math.PI * 700 / SR, a = Math.exp(-w), out = new Float32Array(x.length);
   let y1 = 0, x1 = 0, y2 = 0, x2 = 0;
   for (let i = 0; i < x.length; i++) { y1 = a * (y1 + x[i] - x1); x1 = x[i]; y2 = a * (y2 + y1 - x2); x2 = y1; out[i] = y2; }
   return out;
 }
 
-/** Knackser suchen: 5-ms-Fenster, Spitze im Hochpass gegen die lauteren 10 % der Fenster 150 ms davor/danach.
- * (Der Median wäre bei regelmäßigen Zündimpulsen, die auf jedes 2./3. Fenster fallen, zu niedrig – ein echter
- * Knackser ragt auch über die lautesten Zündimpulse seiner Umgebung heraus.) */
+/**
+ * 每 5 毫秒一窗，检查高通峰值是否超出前后 150 毫秒的最高 10%。正常点火可能每两三窗一次，不能用偏低的中值判断。
+ */
 function findClicks(out, pos, vol, marks) {
   const h = hp(out), win = 120, n = Math.floor(pos / win), pk = new Float32Array(n);
   for (let w = 0; w < n; w++) { let m = 0; for (let i = w * win; i < (w + 1) * win; i++) m = Math.max(m, Math.abs(h[i])); pk[w] = m; }
@@ -85,13 +76,13 @@ function findClicks(out, pos, vol, marks) {
   return { n: clicks, first };
 }
 
-// Selbsttest: ein künstlicher Knackser (kurzer Sprung, wie die früher gemeldeten Pops) muss erkannt werden
+// 自检应能找到人为插入的短暂跳变。
 {
   const s = new Synth(SR); s.configure({ profile: 'turbo4', volume: 0.8, enabled: true }); s._setProfile('turbo4');
   const f = new Float32Array(BLK * 2), out = new Float32Array(SR * 3);
   for (let p = 0; p < out.length; p += BLK) { s.setParams({ rpm: 2200, load: 0.3, speed: 80 }); s.render(f, BLK); for (let i = 0; i < BLK; i++) out[p + i] = f[i * 2]; }
   const clean = findClicks(out, out.length, 0.8, []).n;
-  for (let i = 0; i < 24; i++) out[SR * 2 + i] += 0.08 * (1 - i / 24);   // klein, etwa so laut wie die früher gemeldeten Pops
+  for (let i = 0; i < 24; i++) out[SR * 2 + i] += 0.08 * (1 - i / 24);   // 峰值接近早期报告的爆音。
   const hit = findClicks(out, out.length, 0.8, []).n;
   if (clean || !hit) { console.log('FAIL Selbsttest der Knackser-Erkennung: sauber ' + clean + ', mit Knackser ' + hit); process.exit(1); }
   console.log('Selbsttest: künstlicher Knackser erkannt, saubere Fahrt ohne Treffer');
@@ -128,18 +119,16 @@ for (const id of Profiles.ids) {
       const fail = (msg) => { fails++; issues.push(tag + ': ' + msg); };
       if (bad) fail('NaN/Inf oder Spitze > 1');
       if (vol === 0 && peak > 1e-6) fail('Lautstärke 0, aber Spitze ' + peak.toFixed(4));
-      // Abschnitts-Prüfungen
+      // 各工况片段的断言。
       for (const [a, b, name, check] of marks) {
         let pk = 0; const from = a + Math.round((b - a) * 0.5);
         for (let i = from; i < b; i++) pk = Math.max(pk, Math.abs(out[i]));
         if (check === 'silent' && pk > 0.002) fail(name + ': nicht still (Spitze ' + pk.toFixed(4) + ')');
         if (check === 'fadeout' && pk > 0.003) fail(name + ': blendet nicht aus (Spitze ' + pk.toFixed(4) + ')');
       }
-      // Knacken: 5-ms-Fenster, Spitze im Hochpass gegen die lauteren 10 % der Fenster 150 ms davor/danach.
-      // (Der Median wäre bei regelmäßigen Zündimpulsen, die auf jedes 2./3. Fenster fallen, zu niedrig – ein echter
-      // Knackser ragt auch über die lautesten Zündimpulse seiner Umgebung heraus.)
+      // 每 5 毫秒一窗，与前后 150 毫秒中最响的 10% 比较，避免将规律的点火误判为爆音。
       if (vol > 0) { const c = findClicks(out, pos, vol, marks); if (c.n) fail(c.n + ' Knackser, zuerst bei ' + c.first); }
-      // Ton vorhanden, wenn Lautstärke > 0
+      // 音量大于 0 时应有声音。
       let e = 0;
       for (let i = 0; i < pos; i++) e += out[i] * out[i];
       if (vol > 0 && e === 0) fail('stumm, obwohl Lautstärke > 0');

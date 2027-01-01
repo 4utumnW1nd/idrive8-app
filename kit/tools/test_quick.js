@@ -1,12 +1,7 @@
 'use strict';
 /**
- * Sound Drive – Prüfung auf einen Blick.
- *
- *   node kit/tools/test_quick.js          kurz (unter 15 s): Tonweg, Klang, Autostart, Player, gleiche Dateien
- *   node kit/tools/test_quick.js --full   alles, auch Dauer- und Belastungstests (einige Minuten; wie auf GitHub)
- *
- * Die Tests laufen gleichzeitig. Ausgegeben wird je Test eine Zeile, bei einem Fehler das Ende seiner Ausgabe.
- * Exit-Code 1 bei einem Fehler.
+ * 模拟声浪快速测试。运行 node kit/tools/test_quick.js 执行路由、音色、自动启动、播放器和文件一致性检查，一般用时不到 15 秒。
+ * 带 --full 时包含与 GitHub CI 一致的长时间和压力测试。并发运行各测试，失败时显示输出结尾并返回退出码 1。
  */
 const cp = require('child_process');
 const fs = require('fs');
@@ -26,7 +21,7 @@ function run(job, py) {
     const p = cp.spawn(isPy ? py : process.execPath, [path.join(ROOT, 'kit/tools', job)], { cwd: ROOT, env: Object.assign({}, process.env, { PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' }) });
     let out = '';
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
-    // kein Python da: überspringen statt scheitern
+    // Python 不可用时跳过依赖它的测试。
     p.on('error', () => { console.log('--   ' + job + ' (kein Python gefunden)'); done(); });
     p.on('close', (code) => {
       if (code < 0) return;

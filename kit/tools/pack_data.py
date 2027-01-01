@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
-"""pack_data.py <folder> [out.pack] - pack an app's data folder into one compressed file.
-
-kit/tools/build.py runs this for every folder in an app (apps/<app>/<folder>/ -> <folder>.pack
-next to the app's code); the app reads it with kit/runtime/pack.js. Can also be run by hand to
-see the sizes.
-
-Each file is deflated on its own, so the app only inflates what it looks up. A JSON object file
-bigger than SPLIT bytes is stored in parts by the first two characters of its keys (upper case):
-a lookup then inflates a few KB instead of the whole table. Files listed in the folder's
-.packignore (one glob per line, '#' comments) are left out.
-
-Format: b'MGUPACK1', u32 LE index length, the index (raw deflate of JSON
-{"files": {name: [offset, length]}, "split": {name: true}}; split parts are "name#XX"), then the
-data, offsets counted from the end of the index.
+"""
+运行 pack_data.py <目录> [out.pack] 将应用数据目录压缩为单个文件。
+build.py 将 apps/<应用>/<目录>/ 压成应用代码旁的 <目录>.pack，供 kit/runtime/pack.js 读取。也可手动执行以查看大小。
+各文件单独压缩，读取时只解压目标文件。大于 SPLIT 的 JSON 对象按键名前两个大写字母拆分。忽略 .packignore 每行的通配项，井号开头表示注释。
+格式依次为 MGUPACK1、32 位小端索引长度、使用原始 DEFLATE 的 JSON 索引、数据。索引的 files 记录名称到偏移和长度，split 标记已拆分文件。分段名为 name#XX，偏移相对索引末尾。
 """
 import fnmatch, json, os, struct, sys, zlib
 

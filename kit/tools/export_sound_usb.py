@@ -1,4 +1,4 @@
-"""Export only Sound Drive and its service as an offline MGU Store source."""
+"""只导出模拟声浪应用及其音频服务，作为离线 MGU Store 软件源。"""
 import json
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED

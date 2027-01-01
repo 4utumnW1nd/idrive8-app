@@ -1,20 +1,10 @@
 'use strict';
 /**
- * car.js - the common driving signals, scaled, with demo fallback.
- *
- *   const car = new Car(ctx, ['rpm', 'speed', 'accel', 'temps', 'gear', 'torque'], extra);
- *   extra (optional) = { iface: { field: fn } }, more fields on the same watches (one proxy per interface)
- *   car.setRedline(rpm) -> the demo drive revs to this rpm (default 7000)
- *   car.data()      -> { rpm, speed, gLong, gLat, coolant, oil, gear, torque, demo }
- *   car.onSample(fn)-> fn(data, tMs) on every new speed/rpm/accel sample (also in demo, 20 Hz)
- *
- * Scalings are BMW's own (M Laptimer TypeConverters); an app's app.json
- * "config.scaling" entries override them. The app's app.json "signals" must
- * list the interfaces (see SIGNALS below for the exact entries).
- * Demo: setting "demo" = auto (until the car answers) / on / off.
- * data().stage = the selector position 'P' / 'R' / 'N' / 'D' (gearbox signal), else undefined.
- * data().condition = BMW's vehicle state number ('condition' group; 10 = drive-ready), else undefined;
- * data().conditionKnown = false while the last state sent isn't one of those (e.g. 15, no value).
+ * 读取和换算通用车辆信号，实车数据缺失时可使用演示数据。
+ * new Car(ctx, ['rpm', 'speed', 'accel', 'temps', 'gear', 'torque'], extra) 的 extra 可为每个接口追加监听字段，同一接口共用一个代理。
+ * setRedline(rpm) 设置演示断油转速，默认 7000。data() 提供转速、车速、纵横向加速度、冷却液和油温、挡位、扭矩和演示标志。onSample(fn) 在收到转速、车速或加速度时传入数据和时间（毫秒），演示模式也会以 20 Hz 回调。
+ * 默认换算参考 BMW M Laptimer 的 TypeConverters，可用 app.json 的 config.scaling 覆盖。app.json 中的 signals 必须列出所需接口，见 SIGNALS。
+ * demo 可选 auto（等实车响应）、on、off。stage 是 P、R、N、D 挡位选择器位置。condition 是 BMW 车辆状态（10 为可驾驶）。未收到时为 undefined，最后一次状态未知（例如 15）时 conditionKnown 为 false。
  */
 const Sim = require('./sim');
 
@@ -23,39 +13,33 @@ const SCALE = {
     speed: { factor: 0.015625, offset: 0, invalid: 65535 },
     accel: { factor: 0.002, offset: -65, invalid: 65535 },
     temp: { factor: 1, offset: -48, invalid: 255 },
-    // 12 bit, 0.5 Nm per bit with 0 Nm at raw 2047 (negative = engine braking), 4095 = 'no value'
+    // 12 位扭矩，每单位 0.5 Nm。原值 2047 为零，负值表示发动机制动，4095 无效。
     torque: { factor: 0.5, offset: -1023.5, invalid: 65535, invalidFrom: 4095 },
 };
 const GEARS = { G1: 1, G2: 2, G3: 3, G4: 4, G5: 5, G6: 6, G7: 7, G8: 8, G9: 9, G10: 10, R: -1, N_OR_P: 0 };
-// the binding may hand enums over as names or as wire numbers (G1 = 3 ... G10 = 12, R = 1, N_OR_P = 2)
+// 绑定可能传枚举名或线上数值，G1=3 至 G10=12，R=1，N_OR_P=2。
 const gearOf = (x) => (typeof x === 'number' ? (x >= 3 && x <= 12 ? x - 2 : x === 1 ? -1 : x === 2 ? 0 : undefined) : GEARS[x]);
-// selector position (statusActualStageDrive): names or wire numbers (P = 1, R = 2, N = 3, D = 4);
-// the gear field alone can't tell P from N (both N_OR_P)
+// statusActualStageDrive 给出选择器位置，可为名称或数值，P=1、R=2、N=3、D=4。单靠变速箱挡位字段无法区分 P 和 N。
 const STAGES = { P: 'P', R: 'R', N: 'N', D: 'D', 1: 'P', 2: 'R', 3: 'N', 4: 'D' };
 const stageOf = (x) => STAGES[x];
-// VehicleCondition.statusConditionVehicle (BMW's vehicle state): names or wire numbers -> number.
-// 5 = WOHNEN (living, no ignition), 7 = PRUEFEN_ANALYSE_DIAGNOSE (ignition on), 8 = drive
-// readiness starting, 10 = FAHREN (drive-ready / READY, also with the engine off on a hybrid),
-// 12 = drive readiness ending; 15 = no value.
+// VehicleCondition.statusConditionVehicle 将名称或线上的数值转换为 BMW 车辆状态码。5 为常电、7 为点火、8 为准备就绪、10 为可驾驶（混动车发动机停机时也可为 10）、12 为退出驾驶状态、15 为无值。
 const CONDITIONS = { PARKEN_BN_NIO: 1, PARKEN_BN_IO: 2, STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG: 3, WOHNEN: 5,
     PRUEFEN_ANALYSE_DIAGNOSE: 7, FAHRBEREITSCHAFT_HERSTELLEN: 8, FAHREN: 10, FAHRBEREITSCHAFT_BEENDEN: 12 };
 const conditionOf = (x) => { const n = typeof x === 'number' ? x : CONDITIONS[x]; return n >= 1 && n <= 12 ? n : undefined; };
 /**
- * DataPowerTrain2.statusGearSelectionDrive: P / R / N and the engaged gear in one enum, names or
- * wire numbers (N = 1, R = 2, P = 3, NP = 4, _1 = 5 ... _9 = 13) -> { stage, gear } or undefined.
- * Some cars never send statusGearboxDrive; this field comes in another event group.
+ * DataPowerTrain2.statusGearSelectionDrive 同时提供 P、R、N 和实际挡位。名称或数值（N=1、R=2、P=3、NP=4、_1=5 至 _9=13）转换为 { stage, gear } 或 undefined。某些车不发送 statusGearboxDrive，但有此事件组。
  */
 function selectionOf(x) {
     const n = typeof x === 'number' ? x : { N: 1, R: 2, P: 3, NP: 4 }[x] || (/^_\d$/.test(String(x)) ? 4 + Number(String(x).slice(1)) : undefined);
     if (n === 1) return { stage: 'N', gear: 0 };
     if (n === 2) return { stage: 'R', gear: -1 };
     if (n === 3) return { stage: 'P', gear: 0 };
-    if (n === 4) return { stage: undefined, gear: 0 };              // N or P, not told apart
+    if (n === 4) return { stage: undefined, gear: 0 };              // 无法区分 N 和 P。
     if (n >= 5 && n <= 13) return { stage: 'D', gear: n - 4 };
-    return undefined;                                               // initialising / invalid
+    return undefined;                                               // 初始化或无效。
 }
 
-// app.json "signals" entries per group (copy into the app)
+// 按组列出 app.json 的 signals 条目，供应用引用。
 const SIGNALS = {
     rpm: ['de.bmw.infotainment.vehicle.CDS', 'statusEngineSpeed2'],
     temps: ['de.bmw.infotainment.vehicle.CDS', 'statusEngineTemperature'],
@@ -66,14 +50,14 @@ const SIGNALS = {
     condition: ['de.bmw.infrastructure.VehicleCondition', 'VehicleCondition'],
 };
 
-/* No engine runs below this. A hybrid's engine stopping leaves its last value of the run-down as
- * the signal (160 rpm seen with the engine off), so anything lower reads as stopped. */
+/*
+ * 低于此值视为停机。混动车停机后可能保留最后一次降转读数，实测有停机后仍上报 160 rpm 的情况。
+ */
 const ENGINE_STOPPED_RPM = 400;
 const engineRpm = (v) => (typeof v === 'number' && v < ENGINE_STOPPED_RPM ? 0 : v);
 
 /**
- * Learns the gearbox from rpm/speed ratios (one cluster per gear) so a gear
- * can be shown even when the car doesn't publish statusGearboxDrive.
+ * 通过转速与车速的比值分组学习齿比，在车辆没有发布 statusGearboxDrive 时估算挡位。
  */
 class GearGuess {
     constructor() { this.cl = []; }
@@ -105,8 +89,7 @@ class Car {
         const put = (k, v, tick) => {
             if (v === null || v === undefined || (typeof v === 'number' && !isFinite(v))) return;
             this.live[k] = v; this.lastCar = Date.now();
-            // learned gear while driving; nothing at a standstill - the guess can't tell P, N or D
-            // there, and "N" shown in park or in D was wrong
+            // 停车时不估算挡位。此时无法区分 P、N 和 D。
             if (k === 'rpm' || k === 'speed') { const g = this.guess.feed(this.live.rpm, this.live.speed); if (g !== null || this.live.speed < 3) this.guessed = this.live.speed < 3 ? undefined : g; }
             if (tick && !this.demoActive) this._emit(this.live, this.lastCar);
         };
@@ -134,8 +117,7 @@ class Car {
                 put('gear', sel.gear);
             });
         }
-        // (conditionKnown: false while the car's last state was one this table doesn't know, "no value" 15 among them;
-        // condition then keeps the last known one. Each new raw state logged once, so a log shows what a car sends.)
+        // conditionKnown 在末次原始状态无效或未知（含 15）时为 false，condition 保持最近有效值。每个新原始状态只记一次日志。
         const condSeen = [];
         if (groups.includes('condition')) add('de.bmw.infrastructure.VehicleCondition', 'VehicleCondition', (v) => {
             const raw = v && v.statusConditionVehicle, n = conditionOf(raw);
@@ -144,19 +126,16 @@ class Car {
             this.live.conditionKnown = n !== undefined;
             put('condition', n);
         });
-        // negative torque (engine braking while the rpm falls) counts as 0
+        // 降转过程中发动机制动的负扭矩按零处理。
         if (groups.includes('torque')) add('de.bmw.infotainment.drivingexcitement.FES', 'statusActualValueTorque2', (v) => { const tq = sc('torque', v.actualValueTorqueCrankshaft); put('torque', tq === null ? null : Math.max(0, tq)); });
         Object.keys(extra || {}).forEach((iface) => Object.keys(extra[iface]).forEach((f) => add(iface, f, extra[iface][f])));
-        // a parked car sends nothing new for minutes (fields are notified on change), so "no data for
-        // a while" doesn't mean "no car": once a signal's provider is there, stay on live data
+        // 驻车时信号可能数分钟不变。只要信号提供方可用，就继续使用实车数据。
         this.subs = [];
         this.t0 = Date.now();
         Object.keys(watches).forEach((iface) => ctx.signals.watch(iface, '1', watches[iface], this.log)
             .then((s) => { this.subs.push(s); this.log.info('signal ' + iface.split('.').pop() + (s.error ? ' error: ' + s.error : ' subscribed')); }));
 
-        // demo feed (20 Hz) - also keeps the sim warm so switching is seamless. On a busy or
-        // slow CPU the timer fires late; replay every missed 50 ms step (up to 3 s) with its own
-        // timestamp, so timers, dyno and brake maths see the same data on any machine.
+        // 演示以 20 Hz 运行并持续准备数据，便于平滑切换。定时器晚到时逐个补算 50 毫秒的步进，最多回放 3 秒，各步保有各自时间戳。
         let simT = Date.now();
         setInterval(() => {
             const now = Date.now();
@@ -171,7 +150,7 @@ class Car {
         }, 50);
     }
 
-    /** Has the car answered: a value arrived, or a signal's provider is available. */
+    /** 收到数据或信号提供方可用，即视为车机已响应。 */
     carPresent() { return this.lastCar > 0 || this.subs.some((s) => s.available); }
 
     _wantDemo() {
@@ -186,9 +165,9 @@ class Car {
         return d;
     }
 
-    /** fn(data, tMs) per sample; fn.reset() (optional) when the source switches live<->demo. */
+    /** 每个采样调用 fn(data, tMs)。实车与演示切换时调用可选的 fn.reset()。 */
     onSample(fn, reset) { this.listeners.push({ fn, reset }); }
-    /** The demo drive's rev limit (the app's redline). */
+    /** 设置演示驾驶的转速上限。 */
     setRedline(rpm) { this.sim.setRedline(rpm); }
 
     _emit(d, t) {

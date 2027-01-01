@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Hängt die deutschen Zeichen (Umlaute, ß, Anführungszeichen) an die Schriften in kit/runtime/fonts an.
-
-  python kit/tools/bake_german.py path/to/Ubuntu[wdth,wght].ttf      (braucht Pillow; die Schrift liegt z. B. im Paket fonts-ubuntu)
-
-Die Zeichen, die es schon gibt, bleiben unverändert: gleiche Pixel, gleicher Platz. Die neuen stehen in Zeilen darunter
-("split" = erste neue Zeile). Im GPU-Renderer sind es zwei Texturen: die alte (gleiche Kennung wie bei jeder anderen App,
-wird also geteilt) und die kleine neue (siehe fonts.js pieces). Das Ergebnis liegt im Repo; der Bau braucht das hier nicht.
+"""
+为 kit/runtime/fonts 的字体补充德语变音字母、ß 和引号。
+运行 python kit/tools/bake_german.py path/to/Ubuntu[wdth,wght].ttf，需要 Pillow，可从 fonts-ubuntu 获取字体。
+保留原字形像素和位置，将新增字形放在 split 指定的行之后。GPU 渲染器复用原有纹理，为新增字形使用独立小纹理，见 fonts.js 的 pieces。生成结果随仓库提供，构建无需重新生成。
 """
 import base64
 import json
@@ -17,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 FONTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runtime', 'fonts')
 NEW = 'ÄÖÜäöüß„“”‚‘’−à'
-AXES = {'label': (85, 400), 'bold': (85, 700), 'num': (75, 500), 'light': (85, 300)}      # Breite, Stärke wie die vorhandenen
+AXES = {'label': (85, 400), 'bold': (85, 700), 'num': (75, 500), 'light': (85, 300)}      # 字形宽度和字重与现有资源匹配。
 
 
 def load(ttf, axes, size):
@@ -27,7 +24,7 @@ def load(ttf, axes, size):
 
 
 def advance(ttf, axes, size, ch):
-    # ohne raqm rundet Pillow auf ganze Pixel: groß messen
+    # 没有 raqm 时 Pillow 会取整像素，因此按大字号测量。
     return load(ttf, axes, size * 32).getlength(ch) / 32.0
 
 
@@ -46,14 +43,14 @@ def main():
         data = json.load(open(p, encoding='utf-8'))
         for s in data['sizes']:
             if str(ord('y')) not in s['glyphs']:
-                continue                        # nur Ziffern
+                continue                        # 该字库仅包含数字。
             size, W = s['size'], s['atlasW']
             H = s.get('split', s['atlasH'])
             alpha = zlib.decompress(base64.b64decode(s['alpha']))[:W * H]
             glyphs = {k: g for k, g in s['glyphs'].items() if g[1] < H}
             font = load(ttf, axes, size)
             old = Image.frombytes('L', (W, H), alpha)
-            for ch in 'aAgW8':      # dieselbe Schrift in derselben Einstellung?
+            for ch in 'aAgW8':      # 检查字体和设置是否与现有资源匹配。
                 x, y, w, h, ox, oy, adv = glyphs[str(ord(ch))]
                 im, b = glyph(font, ch)
                 same = im.size == (w, h) and (b[0], b[1]) == (ox, oy) and im.tobytes() == old.crop((x, y, x + w, y + h)).tobytes()

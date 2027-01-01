@@ -1,10 +1,10 @@
-# BMW's SDK - extract it from your own head unit (kit/tools/extract_sdk.js), never commit it
+# BMW SDK 请使用 kit/tools/extract_sdk.js 从自己的车机提取，并留在本地。
 oap-sdk
-# the unit's SOME/IP catalog (copied from your unit)
+# 从车机复制的 SOME/IP 清单。
 reference/
-# build output - every .mgu contains BMW's SDK, so don't publish these either
+# 构建产物中的 .mgu 包含 BMW SDK，请留在本地。
 dist/
-# keys / local stuff
+# 密钥和本地文件。
 *.pem
 *.key
 node_modules/
@@ -13,10 +13,10 @@ __pycache__/
 .venv/
 .DS_Store
 /preview/
-# Claude Code's local files (launch configs, notes)
+# Claude Code 的本地启动配置及笔记。
 .claude/
 
-# Local vehicle diagnostics and build packages (packages contain the owner's SDK)
+# 本地车辆诊断和构建产物，安装包包含车主的 SDK。
 /work/
 /captures/
 /backups/
@@ -28,5 +28,5 @@ __pycache__/
 *.log
 *.core
 
-# Hörproben von kit/tools/iconix_calibrate.js --wav docs/sounds (lokal, nicht ins Repo)
+# kit/tools/iconix_calibrate.js --wav docs/sounds 产生的本地试听文件。
 docs/sounds/

@@ -1,26 +1,11 @@
 'use strict';
 /*
- * iconix-audiod – Audio-Dienst für Sound Drive (EXPERIMENTELL)
- *
- * Läuft als systemd-Dienst (Root-Tool des mgu-store) auf dem Head Unit mit dessen Node 8.
- * Empfängt von der App über Unix-Sockets Drehzahl/Last/Tempo und Einstellungen und gibt den Sound
- * über engine.js aus (Synthese + alsa_play.py).
- *
- * Erreichbarkeit für die App (die ohne Root läuft):
- *   - Sockets: /run/iconix-audiod/audiod.sock (systemd RuntimeDirectory) und /tmp/iconix-audiod.sock
- *     (/tmp ist auf dem Head Unit ein gemeinsames tmpfs aller Prozesse – das Kit legt dort seine Frames ab)
- *   - Statusdatei /tmp/iconix-audiod.json (alle 2 s), damit die App auch ohne Socket sieht, dass der Dienst läuft
- *
- * Kommandozeile:
- *   node iconix-audiod.js               Dienst starten
- *   node iconix-audiod.js --diag-json   Tonkanäle und Ringpuffer als JSON (für die Diagnose, eigener Prozess)
- *
- * Umgebungsvariablen:
- *   ICONIX_AUDIOD_SOCKET  zusätzlicher/ersetzender Socket-Pfad (Tests: Named Pipe unter Windows)
- *   ICONIX_STATUS_FILE    Pfad der Statusdatei (Standard /tmp/iconix-audiod.json)
- *   sowie die von engine.js
- *
- * Nur Node-8-kompatible Syntax verwenden.
+ * iconix-audiod 是模拟声浪的实验性音频服务。
+ * 在车机上通过 MGU Store 的 root 工具以 systemd 服务运行，兼容 Node 8。通过 Unix Socket 接收转速、负载、车速和设置，由 engine.js 合成并调用 alsa_play.py 输出。
+ * 普通权限的应用可连 /run/iconix-audiod/audiod.sock 或 /tmp/iconix-audiod.sock。车机的 /tmp 是进程共享的 tmpfs，Kit 也在此存放渲染帧。
+ * 定期写入 /tmp/iconix-audiod.json，应用在 Socket 不可用时仍可判断服务是否运行。
+ * 直接执行 node iconix-audiod.js 启动服务。带 --diag-json 时在独立进程中以 JSON 输出音频通道和环形缓冲区信息。
+ * ICONIX_AUDIOD_SOCKET 可指定 Socket 路径（Windows 测试使用命名管道）。ICONIX_STATUS_FILE 可改写状态文件路径。另外支持 engine.js 中的环境变量。
  */
 const fs = require('fs');
 const net = require('net');
@@ -37,10 +22,10 @@ const STATUS_FILE = process.env.ICONIX_STATUS_FILE || '/tmp/iconix-audiod.json';
 function log(msg) { console.log(new Date().toISOString() + ' iconix-audiod: ' + msg); }
 
 // ---------------------------------------------------------------------------
-// Dienst
+// 音频服务。
 // ---------------------------------------------------------------------------
 function runDaemon() {
-  // der Player darf auch diesem Prozess Echtzeit-Priorität geben (alsa_play.py: realtime_parent)
+  // 允许 alsa_play.py 的 realtime_parent 为本进程设置实时调度优先级。
   process.env.ICONIX_RT_PARENT = '1';
   const clients = new Set();
   const servers = [];
@@ -59,9 +44,9 @@ function runDaemon() {
     const now = E.clock.now();
     if (onlyIfChanged && line.replace(/"at":\d+,?/, '') === lastLine.replace(/"at":\d+,?/, '') && now - lastSent < 5000) return;
     lastLine = line; lastSent = now;
-    clients.forEach(function (c) { try { c.write(line); } catch (e) { /* egal */ } });
+    clients.forEach(function (c) { try { c.write(line); } catch (e) { /* 忽略异常。 */ } });
   }
-  // Statusdatei: nur bei Änderung schreiben, sonst alle 5 s als Lebenszeichen (die App wertet < 10 s als "läuft")
+  // 状态变化就写入，否则每 5 秒更新一次心跳。应用将 10 秒以内的状态视为服务运行。
   let lastFile = '', lastFileAt = 0;
   function writeStatusFile() {
     try {
@@ -74,9 +59,9 @@ function runDaemon() {
       lastFile = cmp; lastFileAt = now;
       const tmp = STATUS_FILE + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify(st));
-      try { fs.chmodSync(tmp, 420 /* 0644 */); } catch (e) { /* egal */ }
+      try { fs.chmodSync(tmp, 420 /* 文件权限为 0644。 */); } catch (e) { /* 忽略异常。 */ }
       fs.renameSync(tmp, STATUS_FILE);
-    } catch (e) { /* /tmp nicht beschreibbar: egal */ }
+    } catch (e) { /* /tmp 不可写时继续运行。 */ }
   }
 
   function onMessage(m) {
@@ -88,7 +73,7 @@ function runDaemon() {
     else if (m.op === 'diag') {
       if (diagBusy) return;
       diagBusy = true;
-      // in einem eigenen Prozess (rund 1 s): im Dienst selbst setzte der Ton so lange aus
+      // 诊断耗时约一秒，用独立进程执行，避免阻塞音频服务。
       cp.execFile(process.execPath, [__filename, '--diag-json'], { timeout: 20000, maxBuffer: 1 << 23 }, function (e, stdout) {
         diagBusy = false;
         let lines;
@@ -97,7 +82,7 @@ function runDaemon() {
           lines = ['SmartX-Kanäle (Wiedergabe): ' + (eps.length ? eps.join(', ') : 'keine in /dev/shm'), E.ringLine(x.rings)];
         } catch (x) { lines = ['Diagnose fehlgeschlagen: ' + (e && e.message || x.message)]; }
         const msg = JSON.stringify({ op: 'diag', lines: lines }) + '\n';
-        clients.forEach(function (c) { try { c.write(msg); } catch (x) { /* egal */ } });
+        clients.forEach(function (c) { try { c.write(msg); } catch (x) { /* 忽略异常。 */ } });
       });
     }
   }
@@ -107,8 +92,8 @@ function runDaemon() {
     servers.push(entry);
     const isPipe = p.indexOf('\\\\.\\pipe\\') === 0;
     if (!isPipe) {
-      try { fs.mkdirSync(path.dirname(p), 493 /* 0755 */); } catch (e) { /* gibt es schon */ }
-      try { fs.unlinkSync(p); } catch (e) { /* gab keinen */ }
+      try { fs.mkdirSync(path.dirname(p), 493 /* 目录权限为 0755。 */); } catch (e) { /* 目录已存在时继续。 */ }
+      try { fs.unlinkSync(p); } catch (e) { /* 文件不存在时继续。 */ }
     }
     const server = net.createServer(function (sock) {
       clients.add(sock);
@@ -120,21 +105,21 @@ function runDaemon() {
         while ((i = rx.indexOf('\n')) >= 0) {
           const line = rx.slice(0, i); rx = rx.slice(i + 1);
           if (!line) continue;
-          try { onMessage(JSON.parse(line)); } catch (e) { /* kaputte Zeile ignorieren */ }
+          try { onMessage(JSON.parse(line)); } catch (e) { /* 跳过格式错误的行。 */ }
         }
         if (rx.length > 65536) rx = '';
       });
-      sock.on('error', function () { /* close folgt */ });
+      sock.on('error', function () { /* 后续会触发 close。 */ });
       sock.on('close', function () {
         clients.delete(sock);
-        if (!clients.size) engine.configure({ steady: false });   // App weg: kein Dauerton (Abgleich)
+        if (!clients.size) engine.configure({ steady: false });   // 应用断开后结束校准，避免持续播放。
       });
-      try { sock.write(JSON.stringify(status()) + '\n'); } catch (e) { /* egal */ }
+      try { sock.write(JSON.stringify(status()) + '\n'); } catch (e) { /* 忽略异常。 */ }
     });
     server.on('error', function (e) { log('Socket ' + p + ': ' + e.message); });
     server.listen(p, function () {
       entry.ok = true;
-      if (!isPipe) { try { fs.chmodSync(p, 438 /* 0666: die App läuft ohne Root */); } catch (e) { log('chmod ' + p + ': ' + e.message); } }
+      if (!isPipe) { try { fs.chmodSync(p, 438 /* Socket 权限为 0666，允许无 root 权限的应用连接。 */); } catch (e) { log('chmod ' + p + ': ' + e.message); } }
       log('lauscht auf ' + p);
     });
     entry.server = server;
@@ -152,10 +137,10 @@ function runDaemon() {
     log('beende');
     engine.stop();
     servers.forEach(function (s) {
-      try { s.server.close(); } catch (e) { /* egal */ }
-      if (s.path.indexOf('\\\\.\\pipe\\') !== 0) { try { fs.unlinkSync(s.path); } catch (e) { /* egal */ } }
+      try { s.server.close(); } catch (e) { /* 忽略异常。 */ }
+      if (s.path.indexOf('\\\\.\\pipe\\') !== 0) { try { fs.unlinkSync(s.path); } catch (e) { /* 忽略异常。 */ } }
     });
-    try { fs.unlinkSync(STATUS_FILE); } catch (e) { /* egal */ }
+    try { fs.unlinkSync(STATUS_FILE); } catch (e) { /* 忽略异常。 */ }
     setTimeout(function () { process.exit(0); }, 400);
   }
   process.on('SIGTERM', shutdown);

@@ -1,5 +1,5 @@
 'use strict';
-// Run after build.py iconix_sounds --language zh-CN --preview-only
+// 先运行 build.py iconix_sounds --language zh-CN --preview-only。
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');

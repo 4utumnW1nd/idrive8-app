@@ -1,16 +1,8 @@
 'use strict';
-/*
- * Sound Drive – Audio-Diagnose für den Alltag: aus dem Zustand von App, Dienst und Auto sechs Karten in klaren Worten und
- * ein Gesamturteil mit dem nächsten Schritt. Rein rechnend (keine Aufrufe), damit es sich prüfen lässt.
- *
- *   build({ connected, waiting, why, ds, version, outdated, rpm, rpmAge, src, speed, enabled, volume, route, marks }) ->
- *     { state, text, cards: [{ state, title, value, hint }] }       state: 'ok' | 'wait' | 'bad'
- *
- * route: { label, state, conn, needsAm, error, mixing, held, vol, compStep, compDb, points }
- */
+/* 按应用、服务和车辆状态构建六张诊断卡与总体提示。build 只计算数据，不访问外部接口，便于测试。返回状态为 ok、wait 或 bad。 */
 
-const DROPS_BAD = 20;      // so viele Aussetzer seit dem Start des Dienstes fallen auf
-const DATA_OLD_MS = 5000;  // so alt ist die letzte Drehzahl noch "jetzt"
+const DROPS_BAD = 20;      // 累计丢帧达到阈值时提示。
+const DATA_OLD_MS = 5000;  // 转速读数在此时限内视为有效。
 
 function db(x) { return (x > 0 ? '+' : '') + String(Math.round(x * 10) / 10).replace('.', ',') + ' dB'; }
 

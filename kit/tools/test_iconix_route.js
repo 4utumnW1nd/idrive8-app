@@ -1,9 +1,7 @@
 'use strict';
 /**
- * Tests für Iconix Sounds 0.6: Audiomanager-Tonweg (car_route.js) gegen einen nachgebauten Audiomanager
- * und die SmartX-Ausgabe des Dienstes (engine.js: Kanal auflösen, Format, Umrechnung).
- *
- *   node kit/tools/test_iconix_route.js
+ * 使用模拟音频管理器验证 car_route.js，并验证 engine.js 的 SmartX 选路、格式识别和采样转换。
+ * 运行 node kit/tools/test_iconix_route.js。
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -14,10 +12,10 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const CarRoute = require(path.join(ROOT, 'apps/iconix_sounds/car_route.js'));
 const E = require(path.join(ROOT, 'tools/iconix-audiod/engine.js'));
 const Clock = require(path.join(ROOT, 'apps/iconix_sounds/clock.js'));
-/** Uhr von App und Dienst stellen (null = nichts ändern); gibt die vorherige zurück. */
+/** 设置应用和服务的时钟并返回旧值。null 表示保留当前时钟。 */
 function setClock(fn) { const old = Clock.now; if (fn) { Clock.now = fn; E.clock.now = fn; } return old; }
 
-// ---- nachgebauter Audiomanager ------------------------------------------------
+// 模拟音频管理器。
 function fakeAm(opts) {
   opts = opts || {};
   const am = { conns: opts.conns || [], nextId: 50, calls: [], avail: {}, vol: 20, state: opts.state };
@@ -37,7 +35,7 @@ function fakeAm(opts) {
         if (opts.refuse) return { amError: 'E_NOT_POSSIBLE', mainConnectionID: null };
         const id = am.nextId++;
         am.conns.push({ mainConnectionID: id, sourceID: params.sourceID, sinkID: params.sinkID, connectionState: am.state != null ? am.state : 2 });
-        if (opts.volJump) am.vol += opts.volJump;     // das Auto hebt die Lautstärke für die "Durchsage" an
+        if (opts.volJump) am.vol += opts.volJump;     // 车机为提示音提升音量。
         return { amError: 'E_OK', mainConnectionID: id };
       }
       if (method === 'disconnect') { am.conns = am.conns.filter((c) => c.mainConnectionID !== params.mainConnectionID); if (opts.volJump) am.vol -= opts.volJump; return { amError: 'E_OK' }; }
@@ -74,7 +72,7 @@ test('bestehende passende Verbindung wird übernommen, verschwundene neu aufgeba
   r.want('overlay', true); await r._step();
   assert.strictEqual(r.conn.id, 9);
   assert.ok(!am.calls.some((c) => c.indexOf('connect {') === 0));
-  am.conns = [];          // z. B. vom System getrennt
+  am.conns = [];          // 模拟系统主动拆除连接。
   r.lastVerify = 0; await r._step();
   assert.strictEqual(r.conn, null);
   await r._step();
@@ -114,7 +112,7 @@ test('liegengebliebene eigene Verbindung desselben Boots wird beim Start getrenn
   const r = new CarRoute(signals, quiet, dir);
   r.want('overlay', true); await r._step();
   if (boot) assert.ok(!am.conns.some((c) => c.mainConnectionID === 33));
-  else assert.ok(am.conns.some((c) => c.mainConnectionID === 33)); // ohne Boot-ID (Windows) nichts anfassen
+  else assert.ok(am.conns.some((c) => c.mainConnectionID === 33)); // Windows 没有 boot ID，保持现有连接。
 });
 
 test('Diagnose listet Verbindungen, Quellen und Senken', async () => {
@@ -135,7 +133,7 @@ test('SmartX: Kanal auflösen, Format aus dem Namen, kein Rückfall auf andere G
   assert.strictEqual(E.resolveSmartx('plughw:0,0', []), 'plughw:0,0');
   assert.deepStrictEqual(E.formatOf('plug:smartx:Media_Overlay_Converter_Source_CF_24_MONO'), { rate: 24000, ch: 1 });
   assert.deepStrictEqual(E.formatOf('plug:smartx:CarLifeMedia_CF_48_STEREO'), { rate: 48000, ch: 2 });
-  process.env.ICONIX_PYTHON = process.execPath; // irgendein vorhandenes Programm als "Python"
+  process.env.ICONIX_PYTHON = process.execPath; // 用任意一个存在的程序模拟 Python。
   const c = E.playerFor('plug:smartx:CarLifeMedia_CF_48_STEREO');
   assert.deepStrictEqual(c.argv.slice(1), ['play', 'plug:smartx:CarLifeMedia_CF_48_STEREO', '48000', '60000', '2']);
   assert.deepStrictEqual(E.playerFor('plug:smartx:Media_Overlay_Converter_Source_CF_24_MONO').argv.slice(3), ['24000', '60000', '1']);
@@ -152,7 +150,7 @@ test('Ausgabeformat: Stereo, Mono gemittelt, Grundpegel, nichts läuft über', (
   assert.strictEqual(E.toPcm(x, 1, 2, 0.5).readInt16LE(0), 8191);
 });
 
-// ---- Synthese (synth.js v2) ----------------------------------------------------
+// 合成器 synth.js v2。
 const Synth = require(path.join(ROOT, 'tools/iconix-audiod/synth.js'));
 const Profiles = require(path.join(ROOT, 'tools/iconix-audiod/profiles.js'));
 function drive(id, sr, secs, fn) {
@@ -168,7 +166,7 @@ function drive(id, sr, secs, fn) {
   }
   return { out, peak };
 }
-function bandShare(x, sr, hz) { // Energieanteil oberhalb hz (einfache DFT über Stichproben-Frequenzen)
+function bandShare(x, sr, hz) { // 用抽样频率上的离散傅里叶变换估计 hz 以上的能量占比。
   let hi = 0, tot = 0;
   for (let f = 20; f < sr / 2; f *= 1.06) {
     let re = 0, im = 0;
@@ -196,7 +194,7 @@ test('Verbrenner: Grundton = Zündfrequenz der virtuellen Drehzahl (Profil-Abbil
   assert.strictEqual(s._virtualRpm(800), p.idleRpm);
   assert.strictEqual(s._virtualRpm(4800), p.maxRpm);
   assert.ok(p.maxRpm <= 6500, 'Drehzahlband nur leicht gestreckt');
-  // Zündfrequenz eines Reihensechsers bei 3000 U/min = 150 Hz: dort deutlich mehr Energie als bei 1000 Hz
+  // 直六发动机 3000 rpm 的点火频率为 150 Hz，该频率上的能量应明显高于 1000 Hz。
   const r = drive('supra', 24000, 1.2, () => ({ rpm: 800 + (3000 - 800) / (6500 - 800) * 4000, load: 0.8, speed: 80 }));
   const x = r.out.subarray(4800);
   const at = (f) => { let re = 0, im = 0; for (let i = 0; i < x.length; i++) { const w = 2 * Math.PI * f * i / 24000; re += x[i] * Math.cos(w); im += x[i] * Math.sin(w); } return Math.hypot(re, im); };
@@ -217,7 +215,7 @@ test('keine Knackser: niedrige Drehzahl unter Last, Schaltknicke, Gas weg (Spitz
       if (t < 4) { const g = t % 1; return { rpm: 1300 + 800 * g, load: g < 0.22 ? 0.25 : 1, speed: 50 }; }
       return { rpm: 2600, load: t < 4.05 ? 1 : 0, overrun: t > 4.05, speed: 80 };
     });
-    // Hochpass über die ganze Fahrt (Filter eingeschwungen), Spitze/RMS je 50 ms ab 0,5 s
+    // 整段驾驶经高通，从 0.5 秒起每 50 毫秒计算峰值与有效值，跳过滤波器稳定前的区间。
     const hp = new Synth.Biquad().set('hp', 1000, 0.7, 24000), y = r.out.map((v) => hp.run(v));
     let worst = 0;
     for (let w = 12000; w + 1200 <= y.length; w += 1200) {
@@ -293,10 +291,10 @@ test('Regelkreis mit Rückmeldung des Players: Vorlauf begrenzt (Start 100 ms), 
   eng.synth.configure({ enabled: true, volume: 0.5 });
   eng.params({ rpm: 2000, load: 0.5, speed: 50, overrun: false });
   eng.t0 = Clock.now() - 5000; eng.written = 0;
-  for (let i = 0; i < 20; i++) eng._tick();               // Kanal spielt nichts ab (z. B. noch nicht verbunden)
+  for (let i = 0; i < 20; i++) eng._tick();               // 通道尚未播放，例如连接未完成。
   const queuedMs = (bytes / 2) / 24000 * 1000;
   assert.ok(queuedMs <= E.FB_LEAD_START + 1 && queuedMs > 50, 'Warteschlange ' + queuedMs.toFixed(0) + ' ms');
-  eng.out.played = bytes / 2;                                // alles gespielt -> genau ein Vorlauf wird nachgelegt
+  eng.out.played = bytes / 2;                                // 所有帧已播放后恰好补一次目标预写量。
   const before = bytes; eng._tick();
   assert.ok(Math.abs((bytes - before) / 2 / 24 - E.FB_LEAD_START) < 2, 'nachgelegt ' + ((bytes - before) / 48).toFixed(0) + ' ms');
 });
@@ -340,12 +338,12 @@ test('Runterschalten: Zwischengas (Drehzahl springt hoch, Moment negativ) klingt
   setClock(() => t);
   try {
     feed.v.torque = -20; feed.v.torqueAt = t; feed.v.speed = 60; feed.v.speedAt = t;
-    for (let i = 0; i < 10; i++) { t += 50; feed.v.rpm = 1800; feed.v.torqueAt = t; feed._sample(); }   // Schub
+    for (let i = 0; i < 10; i++) { t += 50; feed.v.rpm = 1800; feed.v.torqueAt = t; feed._sample(); }   // 收油滑行。
     assert.ok(out[out.length - 1].overrun, 'vorher Schub');
-    for (let i = 0; i < 6; i++) { t += 50; feed.v.rpm = 1800 + 200 * (i + 1); feed.v.torqueAt = t; feed._sample(); } // Zwischengas
+    for (let i = 0; i < 6; i++) { t += 50; feed.v.rpm = 1800 + 200 * (i + 1); feed.v.torqueAt = t; feed._sample(); } // 降挡补油。
     const blip = out[out.length - 1];
     assert.ok(!blip.overrun && blip.load > 0.2, 'beim Zwischengas: overrun ' + blip.overrun + ', Last ' + blip.load.toFixed(2));
-    for (let i = 0; i < 12; i++) { t += 50; feed.v.rpm = 3000; feed.v.torqueAt = t; feed._sample(); }   // wieder Schub
+    for (let i = 0; i < 12; i++) { t += 50; feed.v.rpm = 3000; feed.v.torqueAt = t; feed._sample(); }   // 恢复收油。
     assert.ok(out[out.length - 1].overrun, 'danach wieder Schub');
   } finally { setClock(realNow); }
 });
@@ -371,14 +369,14 @@ test('Vorlauf: Start 160 ms, Aussetzer +30 ms, ruhig wieder knapper – aber nic
     assert.strictEqual(eng.fbLead, E.FB_LEAD_START + 30);
     for (let i = 0; i < 40; i++) { t += 11000; eng.lastParams = t; eng._tick(); }
     assert.strictEqual(eng.fbLead, E.FB_LEAD_START + 20, 'bleibt über dem Wert, der zu knapp war');
-    // ohne Aussetzer sinkt die Untergrenze langsam (alle 10 min) bis zum Minimum
+    // 无欠载时下限每 10 分钟缓慢降低至最小值。
     for (let i = 0; i < 60 * 12; i++) { t += 11000; eng.lastParams = t; eng._tick(); }
     assert.strictEqual(eng.fbLead, E.FB_LEAD_MS);
-    // 33 Minuten Fahrt, Head Unit hängt alle 20 s kurz 85 ms: früher rund alle 30 s ein Aussetzer, jetzt eine Handvoll
+    // 模拟 33 分钟驾驶，车机每 20 秒卡顿 85 毫秒。旧行为约每 30 秒欠载一次，现只允许少量欠载。
     const e2 = new E.Engine({ log() {} }); e2.out = Object.assign({}, eng.out, { underruns: 0 }); e2.synth.configure({ enabled: true });
     for (let s = 0; s < 33 * 60; s++) { t += 1000; e2.lastParams = t; if (s % 20 === 19 && (e2.fbLead || 100) < 85) e2.out.underruns++; e2._tick(); }
     assert.ok(e2.out.underruns <= 3, 'Aussetzer in 33 min: ' + e2.out.underruns);
-    // eine lange Pause zwischen zwei Takten hebt die Untergrenze, bevor sie zum Aussetzer wird
+    // 调度间隔过长时在实际欠载前先提高下限。
     const e3 = new E.Engine({ log() {} }); e3.out = Object.assign({}, eng.out, { underruns: 0 }); e3.synth.configure({ enabled: true });
     e3.lastParams = t; e3._tick(); t += 110; e3.lastParams = t; e3._tick();
     for (let i = 0; i < 60; i++) { for (let k = 0; k < 8; k++) { t += 1300; e3.lastParams = t; e3._tick(); } }
@@ -405,7 +403,7 @@ test('Absenken: Telefon senkt ab, Navigation und Musik nicht, wieder laut wenn w
   assert.strictEqual(r.ducked, true);
   assert.ok(/TEL_HandsFree/.test(r.duckBy));
   am.conns = am.conns.filter((c) => c.sourceID !== 40);
-  am.conns.push({ mainConnectionID: 5, sourceID: 41, sinkID: 1, connectionState: 2 }); // Navi-Ansage: Ton bleibt
+  am.conns.push({ mainConnectionID: 5, sourceID: 41, sinkID: 1, connectionState: 2 }); // 导航播报期间继续播放。
   await r._pollDuck();
   assert.strictEqual(r.ducked, false, 'Navigation darf nicht absenken');
   r.setDuck(false); am.conns.push({ mainConnectionID: 6, sourceID: 40, sinkID: 1, connectionState: 2 });
@@ -447,7 +445,7 @@ test('Profile: Auswahl (Standard Power Four), kein Sechser/Dezent/Elektro mehr',
 });
 
 test('Gaswegnehmen nach Vollgas: in keinem Profil ein Zischen (keine Höhen-Spitze nach dem Lastwechsel)', () => {
-  // Anteil über 1,5 kHz direkt nach dem Gaswegnehmen darf nicht höher sein als unter Last davor
+  // 刚收油时 1.5 kHz 以上能量占比不应超过收油前负载状态。
   const hiRms = (x, a, b) => { let y = 0, p = 0, e = 0; const k = Math.exp(-2 * Math.PI * 1500 / 24000);
     for (let i = a - 2400; i < b; i++) { y = k * (y + x[i] - p); p = x[i]; if (i >= a) e += y * y; } return Math.sqrt(e / (b - a)); };
   for (const id of Profiles.ids) {
@@ -520,7 +518,7 @@ test('Fahrmodus: Schalter-Werte werden erkannt, Eco leiser und dumpfer, Sport la
   assert.strictEqual(M(2), 'sport'); assert.strictEqual(M(28), 'sport'); assert.strictEqual(M(8), 'eco'); assert.strictEqual(M(5), 'comfort');
   assert.strictEqual(M(10), 'comfort'); assert.strictEqual(M(19), 'comfort'); assert.strictEqual(M('SPORT_PLUS'), 'sportplus');
   assert.strictEqual(M('ECO_PRO'), 'eco'); assert.strictEqual(M(''), null); assert.strictEqual(M(undefined), null);
-  const run = (mode) => { const s = new Synth(24000); s.configure({ profile: 'turbo4', volume: 0.45, enabled: true, mode }); s._setProfile('turbo4');   // normale Lautstärke (bei 80 % ist kein Platz mehr nach oben)
+  const run = (mode) => { const s = new Synth(24000); s.configure({ profile: 'turbo4', volume: 0.45, enabled: true, mode }); s._setProfile('turbo4');   // 使用普通音量。80% 时可用增益余量已经不足。
     const f = new Float32Array(480); let sum = 0, n = 0;
     for (let k = 0; k < 400; k++) { s.setParams({ rpm: 2500, load: 0.4, speed: 80 }); s.render(f, 240); if (k > 250) for (let i = 0; i < 480; i += 2) { sum += f[i] * f[i]; n++; } }
     return Math.sqrt(sum / n); };
@@ -562,7 +560,14 @@ const DIAG_BAD = { details: false, lines: [], model: diagOf({ connected: false, 
 test('Umlaute: jede Schrift der Oberfläche hat alle Zeichen der App, die alten Atlanten bleiben unverändert', () => {
   const fonts = require(path.join(ROOT, 'kit/runtime/fonts.js')), { Recorder, atlasById } = require(path.join(ROOT, 'kit/runtime/record.js'));
   let text = fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds/app.json'), 'utf8');
-  ['ui', 'main', 'diagnose', 'car_route', 'audio_link', 'profiles'].forEach((n) => { text += fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds', n + '.js'), 'utf8'); });
+  // 先匹配字符串，保留其中的斜杠，同时排除开发者可见的源码注释。
+  const stringsAndComments = /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g;
+  for (const name of ['ui', 'main', 'diagnose', 'car_route', 'audio_link', 'profiles']) {
+    const source = fs.readFileSync(path.join(ROOT, 'apps/iconix_sounds', name + '.js'), 'utf8');
+    for (const [, literal] of source.matchAll(stringsAndComments)) {
+      if (literal) text += literal;
+    }
+  }
   const chars = Array.from(new Set(text)).filter((c) => c > '~');
   const cjk = require(path.join(ROOT, 'kit/runtime/fonts/cjk.json')).sizes[0];
   ['label', 'bold', 'light'].forEach((fam) => [15, 20, 24, 32, 40, 60].forEach((size) => {
@@ -695,7 +700,7 @@ test('Tempo-Lautstärke: bei 130 km/h um die eingestellten dB lauter, in der Sta
   const p = (v) => ({ rpm: 2200, load: 0.3, speed: v });
   const db = (a, b) => 20 * Math.log10(a / b);
   const city4 = levelAt({ speedVol: 4 }, p(40)), city0 = levelAt({ speedVol: 0 }, p(40));
-  // bei 50 % Lautstärke (oben begrenzt der Begrenzer, dann wirkt die Anhebung schwächer)
+  // 使用 50% 音量。较高电平受限幅约束，增益提升不明显。
   const hwy4 = levelAt({ speedVol: 4, volume: 0.5 }, p(135)), hwy0 = levelAt({ speedVol: 0, volume: 0.5 }, p(135)), hwy6 = levelAt({ speedVol: 6, volume: 0.5 }, p(135));
   assert.ok(Math.abs(db(city4, city0)) < 0.2, 'Stadt unverändert: ' + db(city4, city0).toFixed(2) + ' dB');
   assert.ok(Math.abs(db(hwy4, hwy0) - 4) < 0.8, 'Autobahn +4 dB: ' + db(hwy4, hwy0).toFixed(2));
@@ -714,7 +719,7 @@ test('Startsound: Motor aus -> an spielt Anlassen, Hochdrehen, Leerlauf; aus = k
   assert.ok(Math.abs(on.endRpm - idle) < 60, 'danach Leerlauf: ' + Math.round(on.endRpm));
   assert.ok(off.maxRpm < idle * 1.15, 'ohne Startsound kein Hochdrehen: ' + Math.round(off.maxRpm));
   assert.ok(on.pk <= 1);
-  // läuft der Motor schon, wenn die App startet: kein Startsound
+  // 应用启动前发动机已运行，应跳过启动音效。
   const s = new Synth(24000); s.configure({ profile: 'supra', volume: 0.8, enabled: true }); s._setProfile('supra');
   const f = new Float32Array(480); let mx = 0;
   for (let k = 0; k < 200; k++) { s.setParams({ rpm: 820, load: 0.04, speed: 0 }); s.render(f, 240); mx = Math.max(mx, s.rpm); }
@@ -722,8 +727,7 @@ test('Startsound: Motor aus -> an spielt Anlassen, Hochdrehen, Leerlauf; aus = k
 });
 
 test('Klang-Regler: Bass und Bellen wirken', () => {
-  // Bass: Verhältnis 20–140 Hz zu 140–600 Hz (Frequenzanalyse). Der Kompressor hält die Gesamtlautstärke,
-  // das Verhältnis Bass/Mitten verschiebt sich – das hört man als mehr oder weniger Bass.
+  // 低音测试比较 20～140 Hz 与 140～600 Hz。压缩保持总体响度，低频与中频的比例反映低音变化。
   const lowShare = (cfg) => { const s = new Synth(24000); s.configure(Object.assign({ profile: 'turbo4', volume: 0.5, enabled: true }, cfg)); s._setProfile('turbo4');
     const f = new Float32Array(480), x = [];
     for (let q = 0; q < 300; q++) { s.setParams({ rpm: 1800, load: 0.5, speed: 80 }); s.render(f, 240); if (q > 150) for (let i = 0; i < 480; i += 2) x.push(f[i]); }
@@ -731,7 +735,7 @@ test('Klang-Regler: Bass und Bellen wirken', () => {
     return band(20, 140) / band(140, 600); };
   const lb = lowShare({}), lp6 = lowShare({ bassDb: 6 }), lm6 = lowShare({ bassDb: -6 });
   assert.ok(lp6 > lb * 1.8 && lm6 < lb * 0.55, 'Bass/Mitten: ' + lm6.toFixed(2) + ' < ' + lb.toFixed(2) + ' < ' + lp6.toFixed(2));
-  // Bellen: Anteil 250–1200 Hz gegenüber 40–250 Hz steigt deutlich
+  // 排气亮度提高时，250～1200 Hz 相对 40～250 Hz 的能量比例明显上升。
   const midShare = (cfg) => { const s = new Synth(24000); s.configure(Object.assign({ profile: 'turbo4', volume: 0.4, enabled: true }, cfg)); s._setProfile('turbo4');
     const f = new Float32Array(480), x = [];
     for (let q = 0; q < 300; q++) { s.setParams({ rpm: 3200, load: 0.8, speed: 90 }); s.render(f, 240); if (q > 150) for (let i = 0; i < 480; i += 2) x.push(f[i]); }
@@ -758,9 +762,9 @@ test('Lautstärkeknopf: Drehen gibt den Knopf der Musik (Motorsound stumm, Verbi
   await r._step();
   assert.strictEqual(r.state, 'verbunden');
   assert.ok(r.audible(), 'verbunden + CS_CONNECTED = hörbar');
-  await r._knobTick();                       // Ausgangswert lesen (nach eigenem Verbinden: kurze Ruhezeit)
-  r.knobQuiet = 0;                           // Ruhezeit vorbei
-  am.vol = 23;                               // Knopf gedreht
+  await r._knobTick();                       // 建立自身连接后等待短暂稳定，再读取初始值。
+  r.knobQuiet = 0;                           // 稳定期已结束。
+  am.vol = 23;                               // 转动旋钮。
   await r._knobTick();
   assert.ok(r.knobHeld(), 'Knopf gedreht erkannt');
   assert.ok(!r.audible(), 'Motorsound stumm');
@@ -768,20 +772,20 @@ test('Lautstärkeknopf: Drehen gibt den Knopf der Musik (Motorsound stumm, Verbi
   await r._step();
   assert.strictEqual(am.conns.length, 0, 'Verbindung freigegeben -> Knopf regelt wieder die Musik');
   assert.ok(/Pause/.test(r.state));
-  am.vol = 25; await r._knobTick();          // weiter gedreht: bleibt frei
+  am.vol = 25; await r._knobTick();          // 继续转动，连接仍保持释放。
   await r._step();
   assert.strictEqual(am.conns.length, 0);
-  r.knobAt = Clock.now() - CarRoute.KNOB_REST_MS - 100;   // Ruhe
+  r.knobAt = Clock.now() - CarRoute.KNOB_REST_MS - 100;   // 模拟旋钮停止。
   await r._step();
   assert.strictEqual(am.conns.length, 1, 'nach Ruhe wieder verbunden');
   assert.ok(r.audible());
-  // Einstellung aus: Drehen ändert nichts (Knopf regelt dann den Motorsound, wie im Auto vorgesehen)
+  // 关闭该设置时按车机默认行为，旋钮控制声浪且不释放通道。
   r.setKnob(false); r.knobQuiet = 0; am.vol = 30; await r._knobTick(); await r._step();
   assert.ok(!r.knobHeld() && am.conns.length === 1);
 });
 
 test('Hörbar erst ab CS_CONNECTED (Auto braucht ~6 s); verlorene Verbindung sofort stumm', async () => {
-  const { am, signals } = fakeAm({ state: 1 });  // CS_CONNECTING
+  const { am, signals } = fakeAm({ state: 1 });  // 当前为 CS_CONNECTING。
   const r = new CarRoute(signals, quiet, null);
   r.want('overlay', true);
   await r._step();
@@ -791,17 +795,17 @@ test('Hörbar erst ab CS_CONNECTED (Auto braucht ~6 s); verlorene Verbindung sof
   r.lastVerify = 0; await r._step();
   assert.ok(r.audible(), 'jetzt verbunden: hörbar');
   assert.ok(r.short().includes(': verbunden'));
-  am.conns = [];                              // CarPlay-Navi übernimmt den Overlay-Platz
+  am.conns = [];                              // CarPlay 导航接管叠加路由。
   await r._pollDuck();
   assert.ok(!r.conn && !r.audible(), 'Verbindung weg -> stumm, bis neu verbunden');
   await r._step();
   assert.ok(r.conn, 'gleich neu verbunden (kurze Wartezeit)');
-  // ohne CS_CONNECTED-Meldung: spätestens nach AUDIBLE_AFTER_MS hörbar
+  // 无 CS_CONNECTED 通知时，最晚在 AUDIBLE_AFTER_MS 后视为可听。
   const r2 = new CarRoute(fakeAm({ state: 1 }).signals, quiet, null);
   r2.want('overlay', true); await r2._step();
   r2.conn.at = Clock.now() - CarRoute.AUDIBLE_AFTER_MS - 10;
   assert.ok(r2.audible());
-  // Wege ohne Audiomanager sind immer hörbar
+  // 不经过音频管理器的路由直接视为可听。
   const r3 = new CarRoute(fakeAm().signals, quiet, null); r3.want('mixCarplay', true);
   assert.ok(r3.audible());
 });
@@ -851,7 +855,7 @@ test('Oberfläche im Auto (Kit führt den Bildschirm): kein doppelter Titel, bre
   assert.ok(/hideButton\('BTN_PROFILE'\)/.test(src), 'untere Leiste ohne "Sound wechseln"');
   assert.ok(/cv\.clear\(UI\.colors\.bg\)/.test(src), 'ganze Fläche gefüllt (kein grauer Streifen)');
   assert.ok(/cv\.tabInfo = TAB_INFO/.test(src) && /tabs: \['Sound'\]/.test(src), 'eigener Reiter: zurück aus den Einstellungen');
-  // im Auto verdeckt der Kopf des Kits die oberen 38 px der Seite: dort darf nichts stehen
+  // 实车 Kit 标题栏覆盖顶部 38 像素，应用内容避开这个区域。
   const tops = [];
   const g2 = { rect() {}, rrect(x, y) { if (y > 0) tops.push(y); }, line(x1, y1, x2, y2) { tops.push(Math.min(y1, y2)); },
     arc(cx, cy, r) { tops.push(cy - r - 10); }, text(t, x, y, size) { tops.push(y - size); } };
@@ -864,9 +868,9 @@ test('Dienst: Profilwechsel kurz vor dem Start des Players geht nicht verloren (
   const eng = new E.Engine({ log() {} });
   eng.configure({ profile: 'turbo4', volume: 0.5, enabled: true });
   eng.synth._setProfile('turbo4'); eng.synth.pending = null;
-  eng.configure({ profile: 'v10' });                 // App schickt die Einstellungen ...
+  eng.configure({ profile: 'v10' });                 // 应用发送设置。
   assert.strictEqual(eng.synth.pending, 'v10');
-  eng._rebuildSynth(24000);                          // ... dann startet der Player (24-kHz-Kanal)
+  eng._rebuildSynth(24000);                          // 然后启动 24 kHz 通道播放器。
   assert.strictEqual(eng.synth.cfg.profile, 'v10');
   assert.strictEqual(eng.status().profile, 'v10');
 });
@@ -876,16 +880,16 @@ test('Lautstärkeknopf: Lautstärke-Sprung des Autos beim Verbinden/Trennen ist 
   const r = new CarRoute(signals, quiet, null);
   const expire = () => { r.knobQuiet = 0; };
   r.want('overlay', true);
-  await r._step();                                    // verbinden -> Auto hebt Senke 1 an
+  await r._step();                                    // 建立连接时车机提高输出端 1 的音量。
   await r._knobTick(); expire(); await r._knobTick();
   assert.ok(!r.knobHeld() && am.conns.length === 1, 'eigenes Verbinden löst keine Pause aus');
-  am.vol += 2; await r._knobTick();                   // echter Knopfdreh
+  am.vol += 2; await r._knobTick();                   // 实际转动了旋钮。
   assert.ok(r.knobHeld(), 'echter Dreh erkannt');
-  await r._step();                                    // trennen -> Auto senkt Senke 1
+  await r._step();                                    // 断开时车机降低输出端 1 的音量。
   assert.strictEqual(am.conns.length, 0);
-  await r._knobTick();                                // Sprung durchs Trennen: verlängert höchstens die Pause
+  await r._knobTick();                                // 断开导致的跳变最多延长暂停期。
   r.knobAt = Clock.now() - CarRoute.KNOB_REST_MS - 100;
-  await r._step();                                    // wieder verbinden -> Auto hebt an
+  await r._step();                                    // 重连使车机再次提高音量。
   assert.strictEqual(am.conns.length, 1, 'nach Ruhe wieder verbunden');
   for (let i = 0; i < 4; i++) { await r._knobTick(); expire(); }
   await r._step();
@@ -898,14 +902,14 @@ test('Lautstärkeknopf: Ansage (großer Sprung oder neue Verbindung) ist kein Dr
   const r = new CarRoute(signals, quiet, null);
   r.want('overlay', true);
   await r._step(); await r._pollDuck(); await r._knobTick(); r.knobQuiet = 0;
-  am.vol = 9; await r._knobTick();                    // Log aus dem Auto: 34 -> 23
+  am.vol = 9; await r._knobTick();                    // 实车日志记录了从 34 降至 23 的跳变。
   assert.ok(!r.knobHeld(), 'großer Sprung = Auto');
   am.vol = 20; await r._knobTick();
   assert.ok(!r.knobHeld());
-  am.conns.push({ mainConnectionID: 9, sourceID: 77, sinkID: 1024, connectionState: 2 });   // Ansage, kleine Änderung
+  am.conns.push({ mainConnectionID: 9, sourceID: 77, sinkID: 1024, connectionState: 2 });   // 播报造成小幅变化。
   am.vol = 18; await r._knobTick();
   assert.ok(!r.knobHeld(), 'neue Verbindung = Ansage');
-  r.othersAt = 0; am.vol = 19; await r._knobTick();   // danach ein echter Dreh
+  r.othersAt = 0; am.vol = 19; await r._knobTick();   // 随后手动转动旋钮。
   assert.ok(r.knobHeld());
 });
 
@@ -953,7 +957,7 @@ test('Autostart: Fahrzeugdienst beim Hochfahren noch nicht bereit – Abo wird w
     await fire(VehicleFeed.RETRY_MS[0]); await fire(VehicleFeed.RETRY_MS[1]);
     assert.strictEqual(tries[VehicleFeed.IF.CDS], 3, 'bis es klappt');
     assert.strictEqual(tries[VehicleFeed.IF.FES], 1, 'fehlende Schnittstelle nicht wiederholen');
-    // steht, liefert aber nie eine Drehzahl -> neu abonnieren; danach Ruhe
+    // 服务存在但没有转速数据，重新订阅后等待。
     await fire(VehicleFeed.SILENT_MS[0]);
     assert.strictEqual(tries[VehicleFeed.IF.CDS], 4);
     assert.ok(shut.includes(VehicleFeed.IF.CDS), 'altes Abo beendet (keine doppelten Meldungen)');
@@ -971,7 +975,7 @@ test('Autostart: Beenden gibt den Tonweg frei; springende Uhrzeit stört nicht',
   assert.strictEqual(am.conns.length, 1);
   await r.stop(); await r._step();
   assert.strictEqual(am.conns.length, 0, 'Verbindung getrennt und nicht neu aufgebaut');
-  // die Uhrzeit springt (vor und zurück): Tonweg, Fahrdaten und Dienst merken nichts davon
+  // 系统时钟前后跳变时，音频路由、车况和服务的处理节拍保持连续。
   const f = fakeAm(), r2 = new CarRoute(f.signals, quiet, null), eng = new E.Engine({ log() {} }), real = Date.now;
   try {
     r2.want('overlay', true); await r2._step(); await r2._knobTick();
@@ -1007,7 +1011,7 @@ test('Autostart: Paket, Zeiten im Log und in der Diagnose', () => {
 test('Dienst: langsames Öffnen des Kanals (nach dem Hochfahren) – kein Stau, keine bleibende Verzögerung', () => {
   const eng = new E.Engine({ log() {} });
   const o = new E.Output(() => {}, () => {}, { device: 'x' });
-  let pipe = 0;                                         // was der Player noch nicht gelesen hat (Frames)
+  let pipe = 0;                                         // 统计播放器尚未读取的帧。
   o.child = { stdin: { write: (b) => { pipe += b.length / 2; return pipe < 32768; } } };
   o.fmt = { rate: 24000, ch: 1 }; o.backend = 'x'; o.error = null; o.played = 0; o.gotPos = false; o.sent = 0; o.opened = false;
   eng.out = o;
@@ -1016,7 +1020,7 @@ test('Dienst: langsames Öffnen des Kanals (nach dem Hochfahren) – kein Stau, 
   const run = (ms, player) => { for (let i = 0; i < ms / 10; i++) { t += 10; eng.params({ rpm: 2000, load: 0.5, speed: 50, overrun: false }); eng._tick(); if (player) player(); } };
   try {
     o.startedAt = t; eng.lastTick = t;
-    run(20000);                                         // 20 s bis der Kanal offen ist
+    run(20000);                                         // 模拟打开通道耗时 20 秒。
     assert.ok(pipe <= 24 * (E.FB_LEAD_START + 10), 'nur der Vorlauf wartet: ' + Math.round(pipe / 24) + ' ms');
     assert.ok(eng.status().opening && !eng.status().playing);
     o._open();
@@ -1025,7 +1029,7 @@ test('Dienst: langsames Öffnen des Kanals (nach dem Hochfahren) – kein Stau, 
     const lat = (o.sent - o.played) / 24;
     assert.ok(lat <= E.FB_LEAD_START + 30, 'Verzögerung danach ' + Math.round(lat) + ' ms');
     assert.ok(eng.status().playing && !eng.status().opening);
-    // selbst mit Stau (Player ohne Rückmeldung, dann doch): wird wieder abgebaut
+    // 播放器暂时停止回报后恢复，积压的音频应能清除。
     const e2 = new E.Engine({ log() {} }), p = Object.assign(new E.Output(() => {}, () => {}, { device: 'x' }), { fmt: { rate: 24000, ch: 1 }, backend: 'x', error: null, played: 0, gotPos: false, opened: true, openedAt: t, startedAt: t });
     let q = 0; p.child = { stdin: { write: (b) => { q += b.length / 2; return true; } } };
     e2.out = p; e2.synth.configure({ enabled: true }); e2.lastTick = t;
@@ -1063,7 +1067,7 @@ test('Klang: laut heißt nicht verzerrt – Begrenzer stellt leiser, statt Welle
       if (k > 60) for (let i = 0; i < 480; i += 2) { const y = b.run(a.run(f[i])); hi += y * y; e += f[i] * f[i]; if (Math.abs(f[i]) > 0.8) lim++; n++; } }
     return { db: 10 * Math.log10(hi / e), lim: lim / n }; };
   for (const [v, m, sp] of [[0.5, null, 60], [0.6, null, 60], [0.45, 'sport', 130], [1, null, 60]]) {
-    const r = run(v, m, sp), clean = run(0.2, m, 60);   // Vergleich: derselbe Klang leise (Sport ist von sich aus offener)
+    const r = run(v, m, sp), clean = run(0.2, m, 60);   // 用同样的音色降低响度作比较，运动模式自身频响会更开放。
     assert.ok(r.db < clean.db + 2.5, (v * 100) + ' % ' + (m || '') + ': Höhen ' + r.db.toFixed(1) + ' dB, sauber ' + clean.db.toFixed(1));
     if (v <= 0.6) assert.ok(r.lim < 0.2, 'am Begrenzer ' + (100 * r.lim).toFixed(1) + ' %');
   }
@@ -1079,10 +1083,10 @@ test('Tonweg: fehlgeschlagenes Trennen wird nachgeholt (sonst bliebe die Musik l
   await r._step(); assert.strictEqual(am.conns.length, 1, 'Trennen schlug fehl');
   for (let i = 0; i < 3; i++) { r.sweepAt = 0; await r._step(); }
   assert.strictEqual(am.conns.length, 0, 'nachgeholt'); assert.strictEqual(r.orphans.length, 0);
-  // fremde Verbindung mit derselben Nummer bleibt unangetastet
+  // 保留复用了同一编号的其他音源连接。
   am.conns.push({ mainConnectionID: 77, sourceID: 12, sinkID: 1024, connectionState: 2 }); r.orphans = [77]; r.sweepAt = 0;
   await r._step(); assert.strictEqual(am.conns.length, 1); assert.strictEqual(r.orphans.length, 0);
-  // beim Beenden
+  // 模拟应用退出。
   r.want('overlay', true); await r._step(); broken = 1; await r.stop();
   assert.ok(!am.conns.some((c) => c.sourceID === 1048), 'Beenden trennt trotz Fehler');
 });
@@ -1129,16 +1133,16 @@ test('Tonweg: veraltete Verbindungsliste wirft eine neue Verbindung nicht weg; P
   r.want('overlay', true); await r._step();
   const call = signals.call; let release;
   signals.call = async (p, m, x) => { if (m !== 'getListMainConnections') return call(p, m, x); await new Promise((ok) => { release = ok; }); return { listConnections: [] }; };
-  const poll = r._pollDuck();                          // Abfrage läuft ...
+  const poll = r._pollDuck();                          // 发出列表查询。
   while (!release) await new Promise((ok) => setImmediate(ok));
   signals.call = call;
-  await r._disconnect(); await r._step();              // ... inzwischen getrennt und neu verbunden
+  await r._disconnect(); await r._step();              // 在查询返回前断开并重连。
   const fresh = r.conn;
   release(); await poll;
   assert.ok(fresh && r.conn === fresh, 'neue Verbindung bleibt');
   r.knobAt = Clock.now(); await r._step(); await r._step();
   assert.ok(/Pause/.test(r.state), 'Zustand in der Pause: ' + r.state);
-  // übernommene Verbindung, die noch aufgebaut wird: noch nicht hörbar
+  // 接管仍在建立的连接时，开始阶段不可听。
   const f2 = fakeAm({ conns: [{ mainConnectionID: 4, sourceID: 1048, sinkID: 1024, connectionState: 1 }] });
   const r2 = new CarRoute(f2.signals, quiet, null); r2.want('overlay', true); await r2._step();
   assert.ok(r2.conn && !r2.audible());
@@ -1181,7 +1185,7 @@ test('Synth: schnell zurück zum laufenden Profil – der angefangene Wechsel wi
   const s = new Synth(24000); s.configure({ profile: 'turbo4', enabled: true }); s._setProfile('turbo4');
   s.configure({ profile: 'v10' });
   assert.strictEqual(s.pending, 'v10');
-  s.configure({ profile: 'turbo4' });                 // noch vor dem Ausblenden zurück
+  s.configure({ profile: 'turbo4' });                 // 在完成淡出前切回原音色。
   assert.strictEqual(s.pending, null);
   const f = new Float32Array(4800);
   for (let k = 0; k < 20; k++) { s.setParams({ rpm: 2000, load: 0.3, speed: 50 }); s.render(f, 2400); }
@@ -1192,12 +1196,12 @@ test('Dienst: Ton während des Testsounds eingeschaltet bleibt danach an', () =>
   const eng = new E.Engine({ log() {} });
   eng.configure({ profile: 'turbo4', enabled: false });
   eng.test();
-  eng._tick();                                        // Test hebt "Stumm" auf
+  eng._tick();                                        // 试听临时解除静音。
   assert.ok(eng.synth.cfg.enabled && eng._testUnmuted);
-  eng.configure({ enabled: true });                   // Nutzer schaltet den Ton an
-  eng.testUntil = 0; eng._tick();                     // Test vorbei
+  eng.configure({ enabled: true });                   // 用户主动打开声音。
+  eng.testUntil = 0; eng._tick();                     // 试听结束。
   assert.ok(eng.synth.cfg.enabled, 'nicht wieder stumm');
-  // ohne Einschalten: nach dem Test wieder stumm wie vorher
+  // 用户未主动打开声音时，试听后恢复静音。
   eng.configure({ enabled: false }); eng.test(); eng._tick(); eng.testUntil = 0; eng._tick();
   assert.ok(!eng.synth.cfg.enabled);
   eng.stop();
@@ -1233,13 +1237,13 @@ test('Lautstärkeknopf: Weiterdrehen nach dem Trennen hält die Pause (Sound kom
   const r = new CarRoute(signals, quiet, null);
   r.want('overlay', true);
   await r._step(); await r._knobTick(); r.knobQuiet = 0;
-  am.vol = 24; await r._knobTick();                   // erster Dreh
-  await r._step();                                    // Verbindung frei -> Beruhigungszeit beginnt
+  am.vol = 24; await r._knobTick();                   // 第一次转动旋钮。
+  await r._step();                                    // 释放连接，开始等待稳定。
   assert.strictEqual(am.conns.length, 0);
-  await r._knobTick();                                // Zustand "getrennt" gemerkt (Beruhigung läuft)
+  await r._knobTick();                                // 记录断开状态，同时保持稳定期计时。
   assert.ok(Clock.now() < r.knobQuiet, 'Beruhigung läuft');
-  r.knobAt = Clock.now() - 600;                        // 0,6 s nach dem ersten Dreh ...
-  am.vol = 27; await r._knobTick();                   // ... wird weiter gedreht
+  r.knobAt = Clock.now() - 600;                        // 第一次旋转后经过 0.6 秒。
+  am.vol = 27; await r._knobTick();                   // 再次转动旋钮。
   assert.ok(Clock.now() - r.knobAt < 100, 'Weiterdrehen zählt auch während der Beruhigung');
   await r._step();
   assert.strictEqual(am.conns.length, 0, 'bleibt frei, solange gedreht wird');
@@ -1258,8 +1262,8 @@ test('Lautstärkeknopf: Auto ohne Verbindungszustand – Drehen wird trotzdem er
   assert.ok(r.knobHeld(), 'Dreh erkannt, Knopf gehört der Musik');
 });
 
-// ---- Mischen in den Musikstrom ------------------------------------------------
-/** Ringpuffer-Datei wie von SmartX (Intel IasAudioRingBufferReal), Kopf bei off. */
+// 混入音乐流。
+/** 创建仿 SmartX（Intel IasAudioRingBufferReal）的环形缓冲区，头部位于 off。 */
 function ringFile(dir, channel, o) {
   o = Object.assign({ off: 840, per: 256, num: 4, ch: 2, fmt: 2, r: 0, w: 0, lvl: 0, base: 1024, name: true, twice: false }, o);
   const ss = o.fmt === 2 ? 2 : 4, b = Buffer.alloc(o.base + o.per * o.num * o.ch * ss + 512);
@@ -1356,7 +1360,7 @@ test('Tonweg "auto": CarPlay-Musik -> Mix ohne Audiomanager-Verbindung, Pause/Ra
     assert.ok(r.audible() && !r.knobHeld());
     am.calls.length = 0; await run(10000, true);
     assert.ok(!am.calls.some((c) => /^connect/.test(c)), 'verbindet im Mix nichts');
-    // Knopf: 20 Schritte – keine Pause, keine Verbindung
+    // 转动旋钮 20 个步进，直混模式不暂停或建额外连接。
     for (let i = 0; i < 20; i++) { am.vol++; t += 200; await r._knobTick(); }
     assert.ok(!r.knobHeld() && r.knobTurns === 0);
     assert.strictEqual(await run(1000, false), 'mixCarplay', 'kurze Lücke zwischen zwei Titeln');
@@ -1365,15 +1369,15 @@ test('Tonweg "auto": CarPlay-Musik -> Mix ohne Audiomanager-Verbindung, Pause/Ra
     assert.strictEqual(own(), 1);
     await run(3000, true);
     assert.strictEqual(r.pickId, 'mixCarplay');
-    // Radio gewählt: sofort Overlay, auch wenn der Ringpuffer noch läuft
+    // 切到收音机后立即改用叠加混音，即使音乐流缓冲还活跃。
     am.conns = am.conns.filter((c) => c.sourceID !== 266); am.conns.push({ mainConnectionID: 8, sourceID: 1, sinkID: 1024, connectionState: 2 });
     assert.strictEqual(await run(3000, true), 'overlay');
-    // zurück, dann schlägt das Mischen fehl: eine Weile Overlay, danach neuer Versuch
+    // 切回后若直混失败，先用叠加路由一段时间再重试。
     am.conns = am.conns.filter((c) => c.sourceID !== 1); am.conns.push({ mainConnectionID: 9, sourceID: 266, sinkID: 1024, connectionState: 2 });
     await run(4000, true); assert.strictEqual(r.pickId, 'mixCarplay');
     await run(500, true, 'mmap'); assert.strictEqual(await run(30000, true), 'overlay');
     assert.strictEqual(await run(40000, true), 'mixCarplay');
-    // Telefon: beim Mischen weiterhin leiser
+    // 通话时音乐直混中的声浪仍需衰减。
     am.conns.push({ mainConnectionID: 10, sourceID: 256, sinkID: 1024, connectionState: 2 }); r.srcNames[256] = 'HFPSource_1';
     await run(3000, true); assert.ok(r.ducked);
   } finally { setClock(realNow); }
@@ -1402,7 +1406,7 @@ test('Ausgleich: Motorsound bleibt beim Drehen gleich laut; Ansagen zählen nich
     await tick(CarRoute.COMP_STABLE_MS + 400); assert.strictEqual(r.compDb(), 5);
     am.vol = 0; await tick(CarRoute.COMP_STABLE_MS + 400); assert.strictEqual(r.compDb(), 14, 'nach oben begrenzt');
     am.vol = 25; await tick(CarRoute.COMP_STABLE_MS + 400);
-    // Navi-Ansage: das Auto zeigt deren Lautstärke
+    // 导航播报期间车机显示提示音音量。
     am.conns.push({ mainConnectionID: 8, sourceID: 285, sinkID: 1024, connectionState: 2 }); am.vol = 21;
     await tick(8000); assert.strictEqual(r.compDb(), 0, 'Ansage ändert nichts');
     am.conns = am.conns.filter((c) => c.sourceID !== 285); am.vol = 25; await tick(4000);

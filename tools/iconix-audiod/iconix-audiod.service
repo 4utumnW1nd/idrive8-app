@@ -1,5 +1,5 @@
-# Sound Drive audio service, installed from the Store (tools/iconix-audiod/component.json).
-# Aufbau wie idrive7-renderd.service (kit/renderd/prebuilt) aus idrive7-apps.
+# 模拟声浪音频服务，由商店按照 tools/iconix-audiod/component.json 安装。
+# 配置结构参考 idrive7-apps 的 idrive7-renderd.service。
 [Unit]
 Description=Sound Drive audio service (experimental)
 After=oapcontroller.service
@@ -9,17 +9,16 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=root
-# Socket-Ordner /run/iconix-audiod (die App verbindet sich zu /run/iconix-audiod/audiod.sock)
+# Socket 目录为 /run/iconix-audiod，应用连接 /run/iconix-audiod/audiod.sock。
 RuntimeDirectory=iconix-audiod
 RuntimeDirectoryMode=0755
 ExecStart=/bin/sh /var/opt/iconix-audiod/current/iconix-audiod.sh
 Restart=always
 RestartSec=3
-# Nicht vor der Bedienoberfläche: ohne Slice landet ein Dienst in system.slice, die etwa das dreifache Gewicht der
-# Oberfläche hat und das Hochfahren bremst (gemessen in robertnisipeanu/mgu-store #372). Vorrang gibt es nur, solange Ton
-# läuft: Echtzeit-Priorität, sonst Nice (beides setzt alsa_play.py).
+# 将服务与界面放在适当的调度组。默认 system.slice 的权重约为界面的三倍，可能拖慢车机启动，见 robertnisipeanu/mgu-store #372。
+# 仅播放期间由 alsa_play.py 提高调度优先级，优先使用实时调度，失败时尝试提高普通优先级。
 Slice=standard.slice
-# Echtzeit-Priorität für den Player (alsa_play.py setzt SCHED_RR selbst): erlauben, auch falls nicht als root
+# 允许 alsa_play.py 为播放器申请 SCHED_RR，包含非 root 运行的情况。
 LimitRTPRIO=10
 
 [Install]

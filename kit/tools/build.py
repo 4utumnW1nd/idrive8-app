@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
-"""MGU App Kit build: apps/<id>/app.json + main.js  ->  installable app.
-
-    python3 kit/tools/build.py            # build every app in apps/
-    python3 kit/tools/build.py car_vitals # just one
-
-Produces in dist/:
-    <id>@<ver>.mgu   install bundle for deploy/mgu-app-install.sh (VM and car)
-    <id>@<ver>.tgz   npm-format package (the platform's preinstalled_apps format)
-    <id>/            the staged tree (handy for inspection)
-
-The RHMI layout (application.xml + uiDescription.json) is GENERATED from the
-"screens" + "settings" in app.json, using only widget templates that BMW's own
-apps use on this firmware (see reference/rhmi-widget-cells.md).
+"""
+读取 apps/<id>/app.json 和 main.js，构建可安装的 MGU App Kit 应用。
+运行 python3 kit/tools/build.py 构建全部应用，可追加应用 ID 单独构建。
+dist/ 下输出 <id>@<版本>.mgu 安装包、供平台预装的 npm 格式 .tgz、以及供检查的 <id>/ 构建目录。
+根据 app.json 的 screens 和 settings 生成 RHMI 所需的 application.xml 和 uiDescription.json，使用 BMW 应用在当前固件上支持的控件模板。
 """
 import gzip, json, os, re, shutil, sys, tarfile, tempfile, uuid
 from xml.sax.saxutils import escape
@@ -34,7 +26,7 @@ LANGS = ['ar_AE', 'cs_CZ', 'da_DK', 'de_DE', 'el_GR', 'en_GB', 'en_US', 'es_ES',
 NATIVE = ['certmgr', 'codings', 'ecu', 'nare_logging', 'necemapaths', 'personalization',
           'smrf-native-cpp', 'someip', 'wscpp-client']
 
-# Platform proxies every OAP app needs (same set BMW's apps declare).
+# 所有 OAP 应用都需要声明的平台代理，采用 BMW 应用的配置。
 PLATFORM_PROXIES = {
     "de.bmw.infotainment.hmi.entrypoint.EntryPoint": "*",
     "de.bmw.infotainment.hmi.entrypoint.EntryPointManager": "*",
@@ -61,9 +53,7 @@ PLATFORM_PROXIES = {
     "de.bmw.infotainment.telematic.oap.WakeUpOnDemand": {"instances": ["${userId}"], "methods": ["registerParticipant", "unregisterParticipant"]},
     "de.bmw.infotainment.telematic.oap.WodControl": {"instances": "${userId}", "methods": ["offerService", "stopOfferingService"]},
     "de.bmw.infotainment.telematic.oapcontroller.OAPController": "*",
-    # iDrive 8's platform interfaces: an oap-sdk from an iDrive 8 unit (MainApp-21) builds its RHMI, resources and
-    # entry point on these and stops when their files are missing from the app's someipInterfaces (issue #152).
-    # Both units' catalogs have them (as the MGU Store's own app lists them).
+    # iDrive 8 的 MainApp-21 版 oap-sdk 使用这些接口创建 RHMI、资源和应用入口。若 someipInterfaces 缺配置就会停止（问题 #152）。两代车机的清单均有这些接口，MGU Store 也使用它们。
     "de.bmw.infotainment.hmi.entrypoint2.EntryPoint2": "*",
     "de.bmw.infotainment.hmi.entrypoint2.EntryPointManager2": "*",
     "de.bmw.infotainment.hmi.remote2.RemoteHmi2": "*",
@@ -86,45 +76,42 @@ PLATFORM_SERVICES = {
     "de.bmw.infotainment.telematic.oap.TriggersControl": {"instances": ["${userId}"]},
 }
 
-# property ids (RhmiConstants): Enabled=1 Visible=2 Focusable=3 ParentState=9
+# RhmiConstants 属性编号：Enabled=1、Visible=2、Focusable=3、ParentState=9。
 WIDGETS = {
     'graphic':   ('label', 'LT_Label_1Graphic_Scalable', {2: 1, 3: 0}),
-    # Focusable=3: the HMI then reports focus changes (the kit's slim bar shows the focused button)
+    # Focusable=3 让 HMI 上报焦点变化，Kit 用它高亮窄按钮栏中的项目。
     'barbutton': ('button', 'LT_Button_1Row_Laptimer', {3: 3}),
     'header':    ('label', 'LT_Label_Header_1Row', {2: 1, 3: 0}),
     'text':      ('label', 'LT_Label_1Row', {2: 1, 3: 0}),
     'text3':     ('label', 'LT_Label_3Row_1TextDyn', {2: 1, 3: 0}),
-    # menu rows: Visible=1, Focusable=2 - as in BMW's smartinterior menus
+    # 菜单行跟随 BMW smartinterior 配置，Visible=1、Focusable=2。
     'button':    ('button', 'LT_Button_1Row', {2: 1, 3: 2}),
     'iconbutton': ('button', 'LT_Button_1Row_1IconLeft', {2: 1, 3: 2}),
     'twocol':    ('button', 'LT_Button_1Row_2Col7030_2Text', {2: 1, 3: 2}),
-    # settings: label on the 1st row, value on the 2nd, each the full width (BMW's parking app
-    # settings use it in an LT_State_Wide); the 70/30 one-row columns cut both off
+    # 设置信息分为全宽的两行，标签在上、值在下，参考 BMW 泊车应用的 LT_State_Wide，避免 70/30 单行两列截断文字。
     'tworow':    ('button', 'LT_Button_2Row_2Text', {2: 1, 3: 2}),
     'checkbox':  ('checkBox', 'LT_CheckBox_1Row', {2: 1, 3: 2}),
     'scroll':    ('label', 'LT_ScrollLabel_UnlimitedRow_TextDyn', {2: 1, 3: 1}),
     'laptimer':  ('label', 'LT_Label_Laptimer', {3: 0}),
 }
 
-# iDrive 8 (Hmi8): only the widgets the MGU Store's own app runs with there - LT_State_Wide_List states,
-# LT_Button_MediaEntry_1Row buttons (cells PrimaryText / FrequencyText ...), LT_ScrollLabel labels and a
-# label without a widget for a picture. Every button is a list row: a state has no button bar.
+# iDrive 8 采用 MGU Store 已验证的 Hmi8 控件。LT_State_Wide_List 为列表页，LT_Button_MediaEntry_1Row 为按钮，字段包括 PrimaryText 和 FrequencyText。LT_ScrollLabel 显示文本，图像用无 widget 的标签。每个按钮是列表行，页面无原生按钮栏。
 STATE8 = 'LT_State_Wide_List'
 BUTTON8 = ('button', 'LT_Button_MediaEntry_1Row', {2: 1, 3: 3})
 LABEL8 = ('label', 'LT_ScrollLabel', {2: 1, 3: 0})
 WIDGETS8 = dict({k: LABEL8 for k in ('header', 'text', 'text3', 'scroll', 'laptimer')},
                 **{k: BUTTON8 for k in ('barbutton', 'button', 'iconbutton', 'twocol', 'tworow', 'checkbox')},
                 graphic=('label', None, {2: 1, 3: 0}))
-# a hidden label in the first state of the iDrive 8 description: the app knows by it which cells to write
+# iDrive 8 首个页面的隐藏标签供运行时识别，以选择正确的单元格名。
 HMI8_MARK = 'KIT_HMI_ID8'
-HMI8_MARK_ID = 990      # outside the ids build_ui counts up (one space for states, groups and components)
-# iDrive 7 cells -> iDrive 8's (kit/runtime/mgu.js maps the app's writes the same way)
+HMI8_MARK_ID = 990      # 标记编号在 build_ui 为状态、组和组件共用的编号范围之外。
+# 将 iDrive 7 字段映射到 iDrive 8，kit/runtime/mgu.js 按同一规则处理运行时写入。
 CELLS8 = {'Text': 'PrimaryText', 'Text1stRow': 'PrimaryText', 'Text1stCol': 'PrimaryText',
           'Text2ndRow': 'FrequencyText', 'Text2ndCol': 'FrequencyText'}
 
 
 def row8(row, button):
-    """An iDrive 7 row's cells as iDrive 8's: a button's as LT_Button_MediaEntry_1Row's, a label keeps Text."""
+    """将 iDrive 7 行转换成 iDrive 8 行。按钮使用 LT_Button_MediaEntry_1Row 的单元格，标签保留 Text。"""
     if not button:
         return {k: v for k, v in row.items() if k != 'Graphic'}
     out = {CELLS8.get(k, k): v for k, v in row.items()}
@@ -154,22 +141,21 @@ def sid(app, key):
 
 
 def hmi_text(s):
-    """Keep Unicode: unicode_resources converts these cells to StringId before packaging."""
+    """保留 Unicode，打包前由 unicode_resources 将这些单元格转成 StringId。"""
     return str(s)
 
 
 def setting_options(s):
-    """(values, labels) of a choice / number setting, in order - the drop-down's rows.
-    "markDefault": true adds " (default)" to the default's row; "labels": {"0": "Auto"} names
-    single number values (shown as is, no unit)."""
+    """
+    返回选择或数字设置的选项值与标签，顺序与下拉行一致。单独的数字按原值显示，不追加单位。
+    """
     if s['type'] == 'choice':
         values, labels = [o[0] for o in s['options']], [o[1] for o in s['options']]
     else:
         steps = s.get('steps') or []
         unit = (' ' + s['unit']) if s.get('unit') else ''
         named = s.get('labels') or {}
-        # "unitBy" + "units" (kit/runtime/sheet.js numberText): the HMI's rows are fixed here, so they name
-        # the value in every unit ("215 kW / 288 hp / 292 PS")
+        # unitBy 和 units 的行为见 kit/runtime/sheet.js。HMI 选项固定，在这里列出各单位的取值，例如 215 kW / 288 hp / 292 PS。
         alts = [u for u in (s.get('units') or {}).values()] if s.get('unitBy') else []
         def text(v):
             if alts and isinstance(v, (int, float)):
@@ -183,7 +169,7 @@ def setting_options(s):
 
 
 def fetch_assets(adir, assets):
-    """Large files an app needs but git doesn't keep (app.json "assets"): downloaded once, checked by SHA-256."""
+    """app.json 的 assets 指定不纳入 Git 的大文件。下载后按 SHA-256 校验并缓存。"""
     import hashlib, io, urllib.request, zipfile
     sha = lambda b: hashlib.sha256(b).hexdigest()
     for a in assets:
@@ -202,8 +188,9 @@ def fetch_assets(adir, assets):
 
 
 def build_ui(spec, language='en', hmi='ID7'):
-    """screens/settings -> (application.xml, uiDescription.json, strings, screen meta) for hmi 'ID7' or 'ID8'
-    (the same ids and names on both)"""
+    """
+    将 screens 和 settings 转换为指定 ID7 或 ID8 的 XML、界面描述、字符串、页面元数据，两种 HMI 使用相同 ID 和名称。
+    """
     id8 = hmi == 'ID8'
     app = spec['id']
     nid = Ids()
@@ -211,7 +198,7 @@ def build_ui(spec, language='en', hmi='ID7'):
     xml = ['<?xml version="1.0" encoding="UTF-8"?>', '<application>']
     ui = {'schemaVersion': '1.3.0', 'containers': {}}
     screens = list(spec.get('screens', []))
-    # a "menu" screen with "settings": true shows the settings itself: no separate settings screen
+    # menu 页如果设置 settings=true，则由它显示设置，不需要独立设置页。
     if spec.get('settings') and not any(sc.get('settings') is True for sc in screens):
         screens.append({'name': 'SETTINGS', 'kind': 'settings', 'title': 'Settings'})
     state_ids = {}
@@ -250,12 +237,11 @@ def build_ui(spec, language='en', hmi='ID7'):
             name = 'SET_' + s['key'].upper()
             if s['type'] == 'bool':
                 row = text_row('SET_' + s['key'], s['label'])
-                if id8:     # a row with the label and On / Off (the app writes it)
+                if id8:     # iDrive 8 用一行显示标题和开关状态，值由应用更新。
                     row = {'Text1stRow': row['Text'], 'Text2ndRow': {'value': '', 'type': 'Text'}}
                 items.append(comp('checkbox', name, rows=[row]))
             elif s['type'] in ('choice', 'number'):
-                # a drop-down with every value, as BMW's parking app settings: rows = options
-                # (ItemText), HeaderText = the setting, SelectedItem = the chosen row (mgu.js sets it)
+                # 按 BMW 泊车应用的设置使用下拉框。每个候选值为 ItemText，HeaderText 为设置名，SelectedItem 由 mgu.js 更新。
                 values, labels = setting_options(s)
                 if id8:
                     items.append(comp('tworow', name, rows=[{'Text1stRow': {'value': hmi_text(s['label']), 'type': 'Text'},
@@ -272,7 +258,7 @@ def build_ui(spec, language='en', hmi='ID7'):
                 strings[sid(app, 'SET_' + s['key'])] = s['label']
                 items.append(comp('tworow', name, rows=[{'Text1stRow': {'value': s['label'], 'type': 'Text'},
                                                         'Text2ndRow': {'value': '', 'type': 'Text'}}]))
-        # Translated builds with a credit file only: credit for the translation (localize.py keeps its title)
+        # 仅在有署名文件的翻译包中显示译者署名，标题由 localize.py 保留。
         if credit(language):
             name = credit_name(language)
             credit_title, credit_link = sid(app, name + '_TITLE'), sid(app, name + '_LINK')
@@ -281,7 +267,7 @@ def build_ui(spec, language='en', hmi='ID7'):
                 'Text1stRow': {'value': credit_title, 'type': 'StringId'},
                 'Text2ndRow': {'value': credit_link, 'type': 'StringId'},
             }]))
-        # the project's own credit, last row
+        # 最后一行是项目署名。
         repo_title, repo_link = sid(app, 'REPO_CREDITS_TITLE'), sid(app, 'REPO_CREDITS_LINK')
         strings[repo_title] = 'iDrive 7 custom apps'
         strings[repo_link] = 'GitHub cauliflowermossgrape · github.com/cauliflowermossgrape/idrive7-apps'
@@ -294,17 +280,13 @@ def build_ui(spec, language='en', hmi='ID7'):
         cid = nid()
         state_ids[scr['name']] = cid
         kind = scr.get('kind', 'list')
-        # canvas = M Laptimer's state; menus = the state BMW uses for its
-        # clickable lists (LT_State_Wide only renders a single text block)
-        # settings: the wide state (full screen width), as BMW's own settings lists
-        # menu: an app's own main menu (buttons, then its settings), in the same wide state
+        # canvas 使用 M Laptimer 的页面模板。菜单使用 BMW 可点击列表模板，普通 LT_State_Wide 只能显示一段文字。设置和带设置的应用菜单使用全宽状态。
         widget = 'LT_State_Laptimer' if kind == 'canvas' else 'LT_State_Wide' if kind in ('settings', 'menu') else 'LT_State_Regular_ContentHidden'
         if id8:
             widget = STATE8
         cont = {'type': 'state', 'name': scr['name'], 'components': {}}
         x = [f'    <container id="{cid}" type="state" widget="{widget}">']
-        # iDrive 8: no state has a parent (Hmi8 refuses a description with a parent that has one of its own,
-        # and its BACK closes a parent with the state)
+        # iDrive 8 不设置 ParentState。Hmi8 拒绝父状态自己还有父状态的描述，BACK 也会同时关闭父子状态。
         if main_id is not None and scr.get('parent', True) and not id8:
             x.append(f'        <property id="9" value="{main_id}"/>')
             cont['properties'] = {'ParentState': {'value': main_id, 'type': 'UInt'}}
@@ -320,14 +302,14 @@ def build_ui(spec, language='en', hmi='ID7'):
                 bar.append((bid, bx, bc))
             if bar and id8:
                 items += bar
-                nid()           # the Bar group's id on iDrive 7: every later id the same on both
+                nid()           # 保留 iDrive 7 的按钮组编号，使后续控件编号在两代界面一致。
             elif bar:
                 groups.append(('Bar', bar))
         elif kind == 'settings':
             items = []
             settings_items(items)
             groups.append(('List', items))
-        else:   # list / menu: components from "items" (a menu adds the settings after them)
+        else:   # 列表与菜单按 items 添加组件，菜单在组件之后添加设置。
             items = []
             for it in scr.get('items', []):
                 kindi, name = it[0], it[1]
@@ -390,21 +372,16 @@ def manifest_for(spec):
     return {'proxies': proxies, 'services': PLATFORM_SERVICES}
 
 
-# The interface catalog BMW's installer checks an app's SOME/IP manifest against (on iDrive 7). The Store builds our
-# apps on the head unit itself, where it is; elsewhere (a PC build) there is none and nothing is taken out.
+# BMW 安装器在 iDrive 7 用此接口清单验证应用的 SOME/IP 清单。商店在车机上构建时可读取，电脑构建时没有清单就保留原声明。
 UNIT_CATALOG = os.environ.get('MGU_SOMEIP_CATALOG', '/etc/oap/someip/someip-interfaces.json')
 
 
 def fit_to_unit(manifest, spec, catalog=None):
-    """Takes out of manifest (in place) what this unit's interface catalog lacks, so BMW's installer accepts the app:
-    BMW's generator refuses the whole app for one field, method, broadcast or instance its firmware's version of an
-    interface doesn't have, or a field asked for with an access it lacks (issue #145: "Requested field
-    'statusBattery2' not found in interface CDS", "Requested read for statusBattery2 but no getter available").
-    Of any interface: missing fields, methods, broadcasts and instances go, and a field's r / s / w goes without
-    its getter / notifier / setter (the field with none left). An interface the unit lacks altogether goes when
-    app.json marks it "_optional" (any other is left for the Store, which drops it, or the installer, which says
-    so). An interface left with nothing to use, or with no instance, goes too. Returns {what is missing: what the app loses}, for kit/missing-interfaces.json;
-    {} without a catalog."""
+    """
+    就地移除当前固件接口目录不包含的字段、方法、广播或实例，防止 BMW 生成器因单项不符拒绝整个应用，见问题 #145。
+    对字段分别根据 getter、notifier、setter 保留 r、s、w，没有剩余权限则移除字段。接口完全缺失时，仅自动移除 app.json 标有 _optional 的接口，其余由商店或安装器处理。无成员或实例的接口也移除。
+    返回缺失项及对应功能影响，写入 kit/missing-interfaces.json。无目录时返回空字典。
+    """
     path = catalog or UNIT_CATALOG
     if not os.path.isfile(path):
         return {}
@@ -441,7 +418,7 @@ def fit_to_unit(manifest, spec, catalog=None):
         if not isinstance(entry, dict):
             continue
         gone = []
-        # instances by name ('*' and the app's own '${userId}' are not looked up)
+        # 以名称查找实例，跳过 * 与应用自身的 ${userId}。
         inst = entry.get('instances')
         if instance_ids is not None and inst not in (None, '*'):
             known_inst = instance_ids.get(iface)
@@ -455,7 +432,7 @@ def fit_to_unit(manifest, spec, catalog=None):
                     missing[iface + ': ' + ', '.join(gone)] = reason.get(iface) or 'these signals'
                     continue
                 entry['instances'] = keep if isinstance(inst, list) else keep[0]
-        # a field's access: r needs its getter, s its notifier, w its setter
+        # r、s、w 分别要求字段有 getter、notifier、setter。
         attrs = entry.get('attributes')
         if isinstance(attrs, dict):
             fields = unit.get('fields') if isinstance(unit.get('fields'), dict) else {}
@@ -499,7 +476,7 @@ def make_icon(spec, out):
     if os.path.exists(src):
         shutil.copy(src, out)
         return
-    # rendered by the kit's own canvas (node) so no extra tooling is needed
+    # 用 Kit 的 Node 画布渲染图标，无需其他工具。
     os.system(f'node "{os.path.join(HERE, "make_icon.js")}" "{spec.get("iconGlyph", spec["title"][:2])}" "{out}"')
 
 
@@ -507,20 +484,11 @@ WIDGET_COMPONENT_ID = 501
 
 
 def build_start_widget(spec, app_id, icon_src, out, pkg_out=None):
-    """app.json "startWidget" -> rhmiDataStartWidget/ (installed format), the home-screen widget.
-
-    With pkg_out, also the package format inside source/ (application.json with uiDescriptions
-    and variantGroups, like the package's rhmiData). MainApp's AppManagement installs it the way
-    it installs rhmiData (its config "rhmiDataStartWidget": source -> installed, then
-    mergeVariants), so an app installed through MainApp from the .tgz alone, as the MGU Store
-    does, gets its widget too. VERIFIED on a G05 (2026-11-03): after a Store install the widget
-    is in the home screen's widget list. deploy/mgu-app-install.sh still copies the installed
-    format beside source/ from the .mgu, as before.
-
-    Same shape as BMW's own widgets on this firmware (Drive Recorder, Weather, News): a logical
-    container with one startWidget component whose "Widget" cell names an HMI layout template.
-    MainApp finds the folder by itself and offers the widget in the home screen's widget list;
-    the app fills each placed widget (one "spawn" per widget) at runtime (kit/runtime/mgu.js)."""
+    """
+    将 app.json 的 startWidget 构建为已安装格式的 rhmiDataStartWidget/。
+    若传 pkg_out，则同时在 source/ 中构建包内的 application.json、uiDescriptions 和 variantGroups。MainApp AppManagement 通过 rhmiDataStartWidget 配置与 mergeVariants 安装，允许 MGU Store 从 .tgz 安装组件。2026-11-03 在 G05 上验证组件出现在主页列表。deploy/mgu-app-install.sh 仍可从 .mgu 复制安装格式。
+    布局参考当前固件的 BMW 行车记录仪、天气和新闻。容器中的 startWidget 通过 Widget 字段指定 HMI 布局。MainApp 自动读取，应用在运行时给各个 spawn 写入内容，见 kit/runtime/mgu.js。
+    """
     sw = spec['startWidget']
     name = sw.get('name', spec['title'])
     comp = app_id.upper() + '_WIDGET'
@@ -586,7 +554,7 @@ def build(app_id, language=None, preview_only=False):
     spec.setdefault('id', app_id)
     ver = spec['version']
     stage = os.path.join(DIST, app_id)
-    # The source folder may use display casing; keep the installed identity stable.
+    # 源目录可用展示用大小写，安装标识保持稳定。
     app_id = spec['id']
     shutil.rmtree(stage, ignore_errors=True)
     src = os.path.join(stage, 'source')
@@ -601,7 +569,7 @@ def build(app_id, language=None, preview_only=False):
     xml, uidesc, strings, state_ids = build_ui(spec, language)
     unicode_resources(uidesc, strings, language)
     xml8, uidesc8, strings8, state_ids8 = build_ui(spec, language, 'ID8')
-    # its own slot names: the iDrive 7 description numbers more cells (the drop-downs' rows)
+    # iDrive 7 的下拉行占用更多文字字段，各描述使用独立的动态槽编号。
     unicode_resources(uidesc8, strings8, language, 'SID_CN_STATIC8_')
     assert state_ids8 == state_ids, 'iDrive 8 description must keep the iDrive 7 state ids'
     strings.update(strings8)
@@ -610,7 +578,7 @@ def build(app_id, language=None, preview_only=False):
     for lang, tbl in spec.get('strings', {}).items():
         strings.update(tbl)
 
-    # --- source/ (the npm package) ---
+    # source/ 下的 npm 包。
     pkg = {
         'name': app_id, 'version': ver, 'description': spec.get('description', spec['title']),
         'main': 'javascript/app.js', 'private': False, 'author': spec.get('vendor', 'custom'), 'license': 'UNLICENSED',
@@ -622,38 +590,33 @@ def build(app_id, language=None, preview_only=False):
             'userLoginRequired': False, 'backgroundPriority': 200, 'someipManifest': 'manifest.json',
         },
     }
-    # app.json "autostart": the platform starts the app by itself (the Store's deploy tool lists it so); its
-    # impl.background runs then, without screens
+    # autostart=true 时商店部署工具登记为平台自动启动，由 impl.background 在无界面时执行。
     if spec.get('autostart'):
         pkg['mguAppStartType'] = 'autostart'
     json.dump(pkg, open(os.path.join(src, 'package.json'), 'w', encoding='utf-8', newline='\n'), indent=2)
     json.dump(manifest, open(os.path.join(src, 'manifest.json'), 'w', encoding='utf-8', newline='\n'), indent=2)
     shutil.copy(os.path.join(KIT, 'platform', 'permissions.json'), os.path.join(src, 'permissions.json'))
     json.dump({'name': app_id, 'version': ver, 'lockfileVersion': 1}, open(os.path.join(src, 'npm-shrinkwrap.json'), 'w', encoding='utf-8', newline='\n'))
-    # the SDK merges this over its own config. Newer SDKs (27.x, extracted from a newer donor app) build the app's
-    # screens and entry point only with these on, and some donors ship them off: the app then has no screens and
-    # crashed (issue #39). Older SDKs (24.x) ignore them.
+    # SDK 将此配置合并到自身配置。较新的 27.x SDK 需要开启这些字段才生成页面和入口。某些来源关闭了它们，导致缺少页面并崩溃，见问题 #39。旧版 24.x 忽略这些字段。
     json.dump({'rhmiLoadingEnabled': True, 'entryPointLoadingEnabled': True, 'settings': {app_id: spec.get('config', {})}},
               open(os.path.join(src, 'config', 'base.json'), 'w', encoding='utf-8', newline='\n'), indent=2)
-    # app code
+    # 应用源码。
     fetch_assets(adir, spec.get('assets', []))
     for f in os.listdir(adir):
         if f.endswith('.js'):
             shutil.copy(os.path.join(adir, f), os.path.join(src, 'javascript', 'app.js' if f == 'main.js' else f))
         elif f.endswith(('.wasm', '.wad')) or f in ('LICENSE', 'NOTICE') or (f.endswith('.png') and f != 'icon.png'):
-            # files the app reads as they are (doom: the game as WebAssembly, its data, its licences;
-            # m_cluster: emblem.png); icon.png goes its own way (resources)
+            # 保留应用直接读取的文件，例如 Doom 的 WebAssembly、数据和许可，或仪表盘图标。icon.png 作为资源另行处理。
             shutil.copy(os.path.join(adir, f), os.path.join(src, 'javascript', f))
         elif os.path.isdir(os.path.join(adir, f)):
-            # data folders go along as one compressed file, read with kit/runtime/pack.js
-            # (e.g. dtc_scanner/dtc_db, the fault text database -> dtc_db.pack)
+            # 数据目录压成一个文件，由 kit/runtime/pack.js 读取，例如将 dtc_scanner/dtc_db 构建为 dtc_db.pack。
             raw, size, _ = pack_data.pack(os.path.join(adir, f), os.path.join(src, 'javascript', f + '.pack'))
             print('  %s/: %.1f MB packed to %.2f MB' % (f, raw / 1e6, size / 1e6))
         elif f.endswith('.pack') and not os.path.isdir(os.path.join(adir, f[:-5])):
-            # a committed pack (e.g. dtc_scanner/dtc_db.pack); a local folder of the same name replaces it
+            # 本地同名目录可替换已入库的数据压缩包。
             shutil.copy(os.path.join(adir, f), os.path.join(src, 'javascript', f))
             print('  %s (committed)' % f)
-    # kit runtime
+    # Kit 运行时。
     if app_id == 'dtc_scanner' and language in ('zh-CN', 'ru'):
         module = 'build_diagnostic_zh' if language == 'zh-CN' else 'build_diagnostic_ru'
         catalog = __import__(module).catalog
@@ -672,10 +635,10 @@ def build(app_id, language=None, preview_only=False):
         else:
             shutil.copy(p, os.path.join(src, 'javascript', 'kit', f))
     if missing:
-        # what fit_to_unit took out: the app logs it at each start (kit/runtime/mgu.js)
+        # 记录 fit_to_unit 移除的接口，用于应用启动日志。
         json.dump(missing, open(os.path.join(src, 'javascript', 'kit', 'missing-interfaces.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
     if app_id != 'redline':
-        # Barlow is only the gear on Redline's HUD layouts: other apps don't carry its atlas
+        # Barlow 仅用于 Redline 抬头显示的挡位，其余应用不带这套字形。
         for name in ('gear_barlow.json', 'OFL-Barlow.txt'):
             p = os.path.join(src, 'javascript', 'kit', 'fonts', name)
             if os.path.exists(p):
@@ -686,7 +649,7 @@ def build(app_id, language=None, preview_only=False):
             if os.path.exists(p):
                 os.remove(p)
     if language != 'es':
-        # the Spanish catalog only in Spanish packages: the others keep main's file set
+        # 仅西语构建包含西语翻译表，其他版本保留主分支的打包文件集。
         for name in ('es.json', 'es.tsv'):
             p = os.path.join(src, 'javascript', 'kit', 'locales', name)
             if os.path.exists(p):
@@ -700,33 +663,31 @@ def build(app_id, language=None, preview_only=False):
         shutil.copy(os.path.join(KIT, 'localization', 'fonts', 'cyrillic-ru.json'),
                     os.path.join(src, 'javascript', 'kit', 'fonts', 'cyrillic.json'))
     if language == 'es':
-        # The Latin atlases with the Spanish letters added (kit/tools/bake_spanish.py); their own cacheKey
-        # keeps them apart from an English app's atlases in the shared renderer.
+        # 扩展的拉丁字形包含西语字母，由 kit/tools/bake_spanish.py 生成。独立 cacheKey 让共享渲染器与英文图集区分。
         for name in ('label.json', 'bold.json', 'light.json', 'num.json'):
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', 'es', name),
                         os.path.join(src, 'javascript', 'kit', 'fonts', name))
     if language == 'ko':
-        # Korean and Chinese are separate fixed-language packages. Loading both large
-        # atlases could fragment the renderer's two 1024x4096 glyph shelves.
+        # 韩语和中文使用固定语言包。同时加载两套大型图集可能让渲染器两个 1024 × 4096 字形区产生碎片。
         os.remove(os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json'))
         for name in ('korean.json', 'OFL-NotoSansKR.txt'):
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', name),
                         os.path.join(src, 'javascript', 'kit', 'fonts', name))
     if language == 'zh-TW':
         fonts = os.path.join(src, 'javascript', 'kit', 'fonts')
-        # Keep the cjk family so the runtime splits this tall atlas into GPU pieces.
+        # 保留 cjk 字体家族名，以便运行时对较高图集进行切块上传。
         for name, target in (('cjk-zh-TW.json', 'cjk.json'), ('OFL-NotoSansTC.txt', 'OFL-NotoSansTC.txt')):
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', name), os.path.join(fonts, target))
     if language == 'zh-CN':
-        # Store aliases change app_id. Ship CJK with the other runtime fonts.
+        # 商店别名可以更改 app_id，因此随运行时字体一起打包 CJK。
         if not os.path.isfile(os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json')):
             raise RuntimeError('Missing Simplified Chinese font atlas')
-        # Diagnostic glyphs are Chinese-only; keep the English runtime atlas intact.
+        # 诊断的扩展字形仅用于中文版，保留英文运行时的原始图集。
         if app_id == 'dtc_scanner':
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', 'diagnostic-zh-CN.json'),
                         os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json'))
     if credit(language):
-        # The translation credit in the installed entry code, as plain comments.
+        # 将译者署名作为纯注释写入安装入口。
         entry = os.path.join(src, 'javascript', 'app.js')
         comment = ''.join('// %s\n' % line for line in credit(language)['comment'])
         with open(entry, 'rb') as file:
@@ -746,7 +707,7 @@ def build(app_id, language=None, preview_only=False):
     shutil.copy(os.path.join(SDK, 'index.js'), os.path.join(src, 'node_modules', 'oap-sdk', 'index.js'))
     shutil.copy(os.path.join(SDK, 'package.json'), os.path.join(src, 'node_modules', 'oap-sdk', 'package.json'))
 
-    # --- rhmiData: package format (inside source/) and installed format ---
+    # 构建包内 source/ 和已安装结构的 rhmiData。
     icon = spec['id'] + '_icon.png'
     app_json = {
         'schemaVersion': '1.3.0',
@@ -766,7 +727,7 @@ def build(app_id, language=None, preview_only=False):
     os.makedirs(os.path.join(pr, 'variantGroups', 'Common', 'texts'))
     os.makedirs(os.path.join(pr, 'variantGroups', 'Common', 'images'))
     pj = json.loads(json.dumps(app_json))
-    # MainApp installs the uiDescription and variantGroups for the HMI the car reports (ID7 / ID8)
+    # MainApp 按车机上报的 ID7 或 ID8 安装对应的 uiDescription 和 variantGroups。
     pj['application']['uiDescriptions'] = [{'applicationFilePath': './uiDescriptions/%s/application.xml' % h,
                                             'uiDescriptionFilePath': './uiDescriptions/%s/uiDescription.json' % h, 'hmi': [h]}
                                            for h in ('ID7', 'ID8')]
@@ -802,17 +763,16 @@ def build(app_id, language=None, preview_only=False):
                                   os.path.join(src, 'rhmiDataStartWidget'))
         print('  home-screen widget: %s (%s)' % (info['component'], info['layout']))
 
-    # --- installer helpers + metadata ---
+    # 安装辅助文件及元数据。
     shutil.copytree(os.path.join(KIT, 'tools', 'oapgen'), os.path.join(stage, 'oapgen'))
     meta = {'id': app_id, 'version': ver, 'title': spec['title'], 'native': NATIVE, 'kit': 1}
-    # app.json signals with "_optional": "<what the app loses>": a unit without that interface
-    # still installs the app, without it (deploy/mgu-app-install.sh says what is missing)
+    # 若 app.json 将信号标为 _optional 并注明功能影响，缺少相应接口的车机仍能安装。deploy/mgu-app-install.sh 会报告缺失项。
     optional = {i: f['_optional'] for i, f in spec.get('signals', {}).items() if isinstance(f, dict) and f.get('_optional')}
     if optional:
         meta['optional'] = optional
     json.dump(meta, open(os.path.join(stage, 'meta.json'), 'w', encoding='utf-8', newline='\n'), indent=1)
 
-    # --- archives ---
+    # 生成归档。
     os.makedirs(DIST, exist_ok=True)
     bundle = os.path.join(DIST, f'{app_id}@{ver}.mgu')
     with gz_header_free(bundle) as gz, tarfile.open(fileobj=gz, mode='w') as tf:
@@ -827,9 +787,10 @@ def build(app_id, language=None, preview_only=False):
 
 
 def gz_header_free(path):
-    """A gzip stream whose header carries no clock time (mtime 0). The header holds 32 bits, so on a
-    head unit whose clock is past 2106 (a car once showed 2179) every build failed.
-    Use: with gz_header_free(p) as gz, tarfile.open(fileobj=gz, mode='w') as tf"""
+    """
+    使用 mtime=0 的 gzip 流。标头时间只有 32 位，车机时间超过 2106 年时会导致构建失败，实测有车机显示 2179 年。
+    与 tarfile.open(fileobj=gz, mode='w') 一同使用。
+    """
     return gzip.GzipFile(path, 'wb', mtime=0)
 
 
