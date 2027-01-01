@@ -11,6 +11,7 @@
  * 安全：只有拿到新鲜车速信号且车速 ≤ 0.5 km/h 时才允许开始/恢复视频；行驶中自动暂停，信号丢失按不允许处理。
  */
 const path = require('path');
+const { URL } = require('url');
 const qr = require('./kit/qr');
 const mgu = require('./kit/mgu');
 const UI = require('./ui');
@@ -76,7 +77,7 @@ mgu.run({
     let qrTimer = null;
     let lastDraw = 0;
     let lastPoll = 0, pollBusy = false, playSeq = 0;
-    let proxy = null, proxyPromise = null;
+    let proxy = null;
 
     function setting(key, def) {
       try {
@@ -215,13 +216,11 @@ mgu.run({
       await closeProxy();
     }
 
-    function ensureProxy() {
-      if (proxy) return Promise.resolve(proxy);
-      if (!proxyPromise) {
-        proxyPromise = CdnProxy.start(dataDir, log).then((p) => { proxy = p; proxyPromise = null; return p; },
-          (e) => { proxyPromise = null; throw e; });
-      }
-      return proxyPromise;
+    async function ensureProxy(allow) {
+      await closeProxy();
+      const p = await CdnProxy.start(dataDir, log, allow);
+      proxy = p;
+      return p;
     }
     async function closeProxy() {
       const p = proxy; proxy = null;
@@ -272,8 +271,19 @@ mgu.run({
           if (!ok) markNotice('音频通道未就绪，先只播放画面');
         }
         if (!parked()) throw new Error(speedFresh() ? '车辆开始移动，已取消播放' : '车速信号不可用，已取消播放');
+        // B 站常返回非 443 端口的 PCDN 主机（如 *.mountaintoys.cn:4483、*.mcdn.bilivideo.cn:8082），
+        // 把本次 playurl 的视频/音频主地址和备用地址的主机+端口都告诉本机代理。
+        const urls = [pu.video.url].concat(pu.video.backup || []);
+        if (useAudio && pu.audio) urls.push(pu.audio.url, ...(pu.audio.backup || []));
+        const allow = [];
+        urls.forEach((u) => {
+          try {
+            const x = new URL(u);
+            if (x.hostname) allow.push((x.hostname + ':' + (x.port || (x.protocol === 'https:' ? '443' : '80'))).toLowerCase());
+          } catch (e) { /* 忽略无法解析的备用地址 */ }
+        });
         let px;
-        try { px = await ensureProxy(); } catch (e) { throw new Error('无法启动本地 CDN 代理: ' + (e && e.message || e)); }
+        try { px = await ensureProxy(allow); } catch (e) { throw new Error('无法启动本地 CDN 代理: ' + (e && e.message || e)); }
         if (!st.playback || st.playback.token !== token) return;
         st.playback.phase = 'starting'; st.playback.message = '正在启动播放器…'; st.playback.audio = audioOn; st.playback.at = Date.now(); st.dirty = true;
         const req = {

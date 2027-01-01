@@ -32,7 +32,7 @@ import struct
 import sys
 import time
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 MAGIC = 0x4656474D          # 'MGVF'
 NSLOT = 3
 HDR = 64
@@ -151,6 +151,8 @@ class Player:
         self.audio_task = None
         self.stderr_tasks = []
         self.last_seq = 0
+        self.video_err = []
+        self.audio_err = []
 
     # ---------- 时间与状态 ----------
     def _elapsed(self):
@@ -219,6 +221,9 @@ class Player:
     def _video_args(self):
         r = self.req
         args = self._ffmpeg_base() + ['-headers', self._header_arg()]
+        proxy = (r or {}).get('proxy') or ''
+        if proxy:
+            args += ['-http_proxy', proxy]
         if self.start_media > 0.05:
             args += ['-ss', '%.3f' % self.start_media]
         args += ['-i', r['videoUrl'], '-an', '-sn', '-dn',
@@ -229,6 +234,9 @@ class Player:
     def _audio_args(self, rate, channels):
         r = self.req
         args = self._ffmpeg_base() + ['-headers', self._header_arg()]
+        proxy = (r or {}).get('proxy') or ''
+        if proxy:
+            args += ['-http_proxy', proxy]
         if self.start_media > 0.05:
             args += ['-ss', '%.3f' % self.start_media]
         args += ['-i', r['audioUrl'], '-vn', '-sn', '-dn',
@@ -300,6 +308,8 @@ class Player:
         self.gen += 1
         gen = self.gen
         await self._kill_procs()
+        self.video_err = []
+        self.audio_err = []
         # 视频
         proc = await asyncio.create_subprocess_exec(
             *self._video_args(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
@@ -329,6 +339,11 @@ class Player:
                     text = line.decode('utf-8', 'replace').strip()
                     if text:
                         log('%s: %s' % (what, text[:400]))
+                        tail = self.video_err if what == 'video' else (self.audio_err if what == 'audio-ffmpeg' else None)
+                        if tail is not None:
+                            tail.append(text[:300])
+                            if len(tail) > 12:
+                                del tail[0]
             except Exception:
                 pass
         t = asyncio.ensure_future(run())
@@ -375,6 +390,14 @@ class Player:
                 alsa.stdin.close()
             except Exception:
                 pass
+        # 音频 ffmpeg 非零退出（例如 CDN 403）时提示，视频继续。
+        try:
+            arc = await ffa.wait()
+        except Exception:
+            arc = 0
+        if gen == self.gen and arc not in (0, None) and self.audio != 'error':
+            self.audio = 'error'
+            log('audio ffmpeg exit code %s%s' % (arc, (': ' + self.audio_err[-1]) if self.audio_err else ''))
 
     async def _video_loop(self, gen, proc):
         fsize = self.w * self.h * 3 // 2
@@ -426,7 +449,8 @@ class Player:
             return
         if rc != 0:
             self.state = 'error'
-            self.error = '视频解码中断（ffmpeg 退出码 %s）' % rc
+            tail = self.video_err[-1] if self.video_err else ''
+            self.error = '视频解码中断（ffmpeg 退出码 %s）%s' % (rc, ('：' + tail[:160]) if tail else '')
         else:
             self.state = 'ended'
         if self.run_clock is not None and not self.paused:

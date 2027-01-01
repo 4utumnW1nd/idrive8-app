@@ -21,6 +21,7 @@ const fonts = app('kit/fonts');
 const ui = app('ui');
 const { _internal } = app('bili.js');
 const { PlayerClient } = app('player_client.js');
+const CdnProxy = app('cdn_proxy.js');
 const spec = app('kit/app-spec.json');
 const fixtures = require(path.join(__dirname, 'bilibili-fixtures.json'));
 const QR = app('kit/qr');
@@ -236,6 +237,56 @@ const vrec2 = new Recorder(200, 100); vrec2.append(vrec);
 assert(vrec2.videos.has(3), 'append 应带上视频标识');
 vrec.reset(); assert.strictEqual(vrec.videos.size, 0, 'reset 应清空视频标识');
 
+/* ---------- CDN 代理：按 playurl 返回的主机+端口动态放行（支持 PCDN 非 443 端口） ---------- */
+function testCdnProxy() {
+  return new Promise((resolve, reject) => {
+    const echo = net.createServer((sock) => { sock.on('data', (d) => { try { sock.write(d); } catch (e) { /* ignore */ } }); sock.on('error', () => {}); });
+    echo.on('error', reject);
+    echo.listen(0, '127.0.0.1', () => {
+      const echoPort = echo.address().port;
+      CdnProxy.start(os.tmpdir(), { warn: () => {} }, ['127.0.0.1:' + echoPort]).then((proxy) => {
+        const target = '127.0.0.1:' + echoPort;
+        // 未放行的主机:端口必须被拒绝
+        const denied = net.connect(proxy.port, '127.0.0.1', () => {
+          denied.write('CONNECT 127.0.0.1:' + (echoPort + 1) + ' HTTP/1.1\r\nHost: x\r\n\r\n');
+        });
+        let dbuf = '';
+        denied.on('data', (d) => {
+          dbuf += d;
+          if (dbuf.indexOf('\r\n\r\n') < 0) return;
+          denied.destroy();
+          try { assert(/^HTTP\/1\.1 403/.test(dbuf), '代理应拒绝未放行主机: ' + dbuf.slice(0, 80)); }
+          catch (e) { echo.close(); proxy.close(); reject(e); return; }
+          // 放行的非 443 端口（模拟 PCDN）应建立隧道并透传数据
+          const tunnel = net.connect(proxy.port, '127.0.0.1', () => {
+            tunnel.write('CONNECT ' + target + ' HTTP/1.1\r\nHost: ' + target + '\r\n\r\n');
+          });
+          let tbuf = '', established = false, done = false;
+          const finish = (err) => {
+            if (done) return; done = true;
+            tunnel.destroy();
+            Promise.resolve(proxy.close()).then(() => echo.close(() => err ? reject(err) : resolve()), () => echo.close(() => err ? reject(err) : resolve()));
+          };
+          tunnel.on('error', (e) => finish(e));
+          tunnel.on('data', (d) => {
+            tbuf += d.toString('latin1');
+            if (!established) {
+              const i = tbuf.indexOf('\r\n\r\n');
+              if (i < 0) return;
+              if (!/^HTTP\/1\.1 200/.test(tbuf)) { finish(new Error('代理未建立隧道: ' + tbuf.slice(0, 80))); return; }
+              established = true;
+              tbuf = tbuf.slice(i + 4);
+              tunnel.write('hello-through-proxy');
+            }
+            if (tbuf.indexOf('hello-through-proxy') >= 0) finish(null);
+          });
+        });
+        denied.on('error', (e) => { try { echo.close(); } catch (e2) { /* ignore */ } try { proxy.close(); } catch (e2) { /* ignore */ } reject(e); });
+      }, (e) => { try { echo.close(); } catch (e2) { /* ignore */ } reject(e); });
+    });
+  });
+}
+
 /* ---------- 入口状态机（假客户端 / 假播放器 / 假音频路由） ---------- */
 async function testStateMachine() {
   const Module = require('module');
@@ -269,6 +320,7 @@ async function testStateMachine() {
     }
   };
   const routeState = { connects: 0, disconnects: 0 };
+  let proxyAllow = null;
   function FakeRoute() {
     this.connect = () => { routeState.connects++; return Promise.resolve(true); };
     this.disconnect = () => { routeState.disconnects++; return Promise.resolve(); };
@@ -304,7 +356,7 @@ async function testStateMachine() {
     if (from === appFile && request === './bili') return { BiliClient: function () { return fake; }, UA: 'TestUA' };
     if (from === appFile && request === './player_client') return { PlayerClient: function () { return fakePlayer; }, UNREACHABLE: '播放器组件未运行' };
     if (from === appFile && request === './audio_route') return FakeRoute;
-    if (from === appFile && request === './cdn_proxy') return { start: () => Promise.resolve({ url: 'http://127.0.0.1:45999', close: () => Promise.resolve() }) };
+    if (from === appFile && request === './cdn_proxy') return { start: (dir, log, allow) => { proxyAllow = allow; return Promise.resolve({ url: 'http://127.0.0.1:45999', close: () => Promise.resolve() }); } };
     return origLoad.apply(this, arguments);
   };
   const realSetTimeout = global.setTimeout, realClearTimeout = global.clearTimeout;
@@ -382,6 +434,8 @@ async function testStateMachine() {
     assert.strictEqual(p1.headers.Referer, 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid);
     assert(p1.decodeWidth % 2 === 0 && p1.decodeHeight % 2 === 0 && p1.decodeHeight <= 480, '解码尺寸应取偶数且不超过设置高度: ' + p1.decodeWidth + 'x' + p1.decodeHeight);
     assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(p1.proxy), '播放请求缺少本机 CDN 代理: ' + p1.proxy);
+    assert(Array.isArray(proxyAllow) && proxyAllow.indexOf('v.example.invalid:443') >= 0 && proxyAllow.indexOf('a.example.invalid:443') >= 0,
+      'CDN 代理未收到本次 playurl 的主机+端口白名单: ' + JSON.stringify(proxyAllow));
     assert.strictEqual(p1.fps, 24);
     assert(routeState.connects >= 1, '没有连接音频通道');
     assert.strictEqual(playurls[0].qn, 32, '默认 480P 应请求 qn=32');
@@ -626,7 +680,7 @@ if (process.argv.includes('--daemon-only')) {
     process.exitCode = missing.size ? 1 : 0;
   }).catch((e) => { console.error(e && e.stack || e); process.exitCode = 1; });
 } else {
-  testStateMachine().then(() => testPlayerDaemon()).then(() => {
+  testCdnProxy().then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
     if (missing.size) {
       console.log('MISSING GLYPHS: ' + Array.from(missing.entries()).map((x) => x[0] + 'x' + x[1]).join(' '));
       process.exitCode = 1;

@@ -13,7 +13,12 @@ const uplink = require('./uplink');
 
 const ALLOW_HOST = /(^|\.)(bilivideo\.com|bilivideo\.cn|hdslb\.com|biliapi\.net|biliapi\.com|bilibili\.com|akamaized\.net|szbdyd\.com)$/i;
 
-function start(dataDir, log) {
+/**
+ * allow：本次 playurl 返回的 URL 主机+端口列表（如 'cbf929o.edge.mountaintoys.cn:4483'），
+ * 用于放行 B 站 PCDN 使用的非 443 端口和第三方域名；固定的 B 站域名则允许任意端口。
+ */
+function start(dataDir, log, allow) {
+  const allowed = new Set((allow || []).map((s) => String(s).toLowerCase()));
   return new Promise((resolve, reject) => {
     const sockets = new Set();
     const server = http.createServer((req, res) => {
@@ -26,7 +31,9 @@ function start(dataDir, log) {
       const i = target.lastIndexOf(':');
       const host = i > 0 ? target.slice(0, i) : target;
       const port = Number(i > 0 ? target.slice(i + 1) : 443) || 443;
-      if (port !== 443 || !ALLOW_HOST.test(host)) {
+      const key = (host + ':' + port).toLowerCase();
+      if (!ALLOW_HOST.test(host) && !allowed.has(key)) {
+        if (log && log.warn) log.warn('bilibili: CDN proxy denied CONNECT ' + key);
         try { clientSock.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); } catch (e) { /* ignore */ }
         clientSock.destroy();
         return;

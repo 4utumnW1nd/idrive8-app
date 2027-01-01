@@ -28,8 +28,8 @@ if 'fail' in url:
     sys.stderr.write('fake ffmpeg: simulated failure for %s\n' % url)
     sys.exit(1)
 
-if 'needproxy' in url and not os.environ.get('http_proxy'):
-    sys.stderr.write('fake ffmpeg: http_proxy is required for %s\n' % url)
+if 'needproxy' in url and not value('-http_proxy'):
+    sys.stderr.write('fake ffmpeg: -http_proxy is required for %s\n' % url)
     sys.exit(3)
 
 out = sys.stdout.buffer
