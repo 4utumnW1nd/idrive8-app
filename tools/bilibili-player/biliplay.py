@@ -32,11 +32,12 @@ import struct
 import sys
 import time
 
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 MAGIC = 0x4656474D          # 'MGVF'
 NSLOT = 3
 HDR = 64
 MAX_FRAME_BYTES = 12 * 1024 * 1024
+MIX_CHANNELS = ('CarPlayMain_CF_48_STEREO', 'AndroidAutoMedia_CF_48_STEREO')
 
 
 def log(msg):
@@ -153,6 +154,7 @@ class Player:
         self.last_seq = 0
         self.video_err = []
         self.audio_err = []
+        self.audio_source = 'off'
 
     # ---------- 时间与状态 ----------
     def _elapsed(self):
@@ -176,7 +178,8 @@ class Player:
             'ok': True, 'version': VERSION, 'id': self.id, 'state': self.public_state(),
             'position': round(self.position(), 3), 'duration': self.duration,
             'width': self.w, 'height': self.h, 'fps': self.fps, 'frames': self.frames,
-            'audio': self.audio, 'error': self.error, 'at': int(time.time() * 1000)
+            'audio': self.audio, 'error': self.error, 'at': int(time.time() * 1000),
+            'source': self.audio_source
         }
         self._write_status(st)
         return st
@@ -195,6 +198,28 @@ class Player:
             self._write_status(self.status())
         except Exception:
             pass
+
+    async def probe_mix(self):
+        """检测正在播放的 CarPlay / Android Auto 音乐环形缓冲（alsa_play.py rings，约 0.6 秒）。"""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, self.alsa, 'rings', stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(proc.communicate(), 4.0)
+            j = json.loads(out.decode('utf-8', 'replace') or '{}')
+            rings = j.get('rings') or []
+            active = []
+            for r in rings:
+                if (r.get('bar') == 'smartx' and r.get('alive') and r.get('name') in MIX_CHANNELS
+                        and int(r.get('ch') or 0) == 2 and r.get('fmt') in ('h', 'i')):
+                    active.append(r.get('name'))
+            active = [n for n in MIX_CHANNELS if n in active]
+            return {
+                'ok': True, 'active': active, 'preferred': active[0] if active else None,
+                'rings': [{'name': r.get('name'), 'alive': bool(r.get('alive')), 'ch': r.get('ch'), 'fmt': r.get('fmt')}
+                          for r in rings if r.get('bar') == 'smartx'][:12]
+            }
+        except Exception as e:
+            return {'ok': False, 'error': str(e), 'active': [], 'preferred': None}
 
     # ---------- ffmpeg 参数 ----------
     def _header_arg(self):
@@ -320,12 +345,17 @@ class Player:
         dev = self.req.get('audioDevice') or 'off'
         if dev != 'off' and self.req.get('audioUrl'):
             try:
-                await self._start_audio(gen, dev)
+                if dev.startswith('mix:'):
+                    await self._start_mix(gen, dev[4:])
+                else:
+                    await self._start_audio(gen, dev)
             except Exception as e:
                 self.audio = 'error'
+                self.audio_source = dev
                 log('audio start failed: %s' % e)
         else:
             self.audio = 'off'
+            self.audio_source = 'off'
         self._touch()
         log('run %d started: %dx%d @ %.1f fps, audio=%s' % (gen, self.w, self.h, self.fps, self.audio))
 
@@ -362,8 +392,27 @@ class Player:
         self.audio_procs.append(alsa)
         self._drain('alsa', alsa.stderr)
         self.audio = 'on'
+        self.audio_source = 'alsa:' + str(dev)
         self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa))
         log('audio -> %s (%d Hz, %d ch)' % (resolved, rate, channels))
+
+    async def _start_mix(self, gen, channel):
+        """把 24 kHz 双声道 S16LE 混入正在播放的 CarPlay / Android Auto 音乐环形缓冲（48 kHz 立体声）。"""
+        if channel not in MIX_CHANNELS:
+            raise ValueError('unsupported music channel: ' + channel)
+        ffa = await asyncio.create_subprocess_exec(
+            *self._audio_args(24000, 2), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+        self.audio_procs.append(ffa)
+        self._drain('audio-ffmpeg', ffa.stderr)
+        alsa = await asyncio.create_subprocess_exec(
+            sys.executable, self.alsa, 'mix', channel, '24000',
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        self.audio_procs.append(alsa)
+        self._drain('alsa-mix', alsa.stderr)
+        self.audio = 'on'
+        self.audio_source = 'mix:' + channel
+        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa))
+        log('audio mix -> %s (24 kHz stereo input)' % channel)
 
     async def _audio_loop(self, gen, ffa, alsa):
         try:
@@ -395,9 +444,16 @@ class Player:
             arc = await ffa.wait()
         except Exception:
             arc = 0
-        if gen == self.gen and arc not in (0, None) and self.audio != 'error':
+        if gen == self.gen and self.state not in ('idle', 'ended', 'error') and arc not in (0, None) and self.audio != 'error':
             self.audio = 'error'
             log('audio ffmpeg exit code %s%s' % (arc, (': ' + self.audio_err[-1]) if self.audio_err else ''))
+        try:
+            arc2 = await alsa.wait()
+        except Exception:
+            arc2 = 0
+        if gen == self.gen and self.state not in ('idle', 'ended', 'error') and arc2 not in (0, None) and self.audio != 'error':
+            self.audio = 'error'
+            log('alsa helper exit code %s%s' % (arc2, (': ' + self.audio_err[-1]) if self.audio_err else ''))
 
     async def _video_loop(self, gen, proc):
         fsize = self.w * self.h * 3 // 2
@@ -579,6 +635,8 @@ async def dispatch(player, req):
         return {'ok': True, 'version': VERSION, 'ffmpeg': player.ffmpeg_ok(), 'state': player.public_state()}
     if op == 'status':
         return player.status()
+    if op == 'audio_probe':
+        return await player.probe_mix()
     if op == 'play':
         return await player.play(req)
     if op == 'pause':

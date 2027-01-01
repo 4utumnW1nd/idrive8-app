@@ -296,13 +296,31 @@ mgu.run({
         let dw = even(srcW * dh / srcH); if (dw < 16) dw = 16;
         if (dh > 2048) dh = 2048;
         if (dw > 2048) dw = 2048;
-        const useAudio = String(setting('audio', 'overlay')) === 'overlay' && pu.audio && pu.audio.url;
+        // 音频模式：默认 mix（混入正在播放的 CarPlay / Android Auto 音乐流，48 kHz 立体声效果，不压低音乐）。
+        // 探测不到活动音乐流时回退叠加通道（24 kHz 单声道，走音频管理器 1048→1024）；overlay 设置则直接走叠加通道。
+        const audioPref = String(setting('audio', 'mix'));
+        let useAudio = false, mixChannel = null;
+        if (audioPref !== 'off' && pu.audio && pu.audio.url) {
+          useAudio = true;
+          if (audioPref === 'mix') {
+            let probe = null;
+            try { probe = await player.send({ op: 'audio_probe' }); } catch (e) { log.warn('bilibili: audio probe: ' + (e && e.message || e)); }
+            if (!st.playback || st.playback.token !== token) return;
+            if (probe && probe.ok && probe.preferred && /^[A-Za-z0-9_]+$/.test(String(probe.preferred))) mixChannel = String(probe.preferred);
+          }
+        }
         const audioOn = !!useAudio;
         if (useAudio) {
           st.playback.audio = true;
-          st.playback.message = '正在连接音频通道（约需数秒）…'; st.dirty = true;
-          markNotice('正在连接音频通道（约需数秒）…');
-          beginAudioRoute(token);
+          if (mixChannel) {
+            st.audioRouteReady = true;
+            st.playback.message = '正在混入当前音乐流…'; st.dirty = true;
+            markNotice('音频将混入当前 ' + (mixChannel.indexOf('CarPlay') >= 0 ? 'CarPlay' : 'Android Auto') + ' 音乐流');
+          } else {
+            st.playback.message = '正在连接音频通道（约需数秒）…'; st.dirty = true;
+            markNotice(audioPref === 'mix' ? '未检测到正在播放的音乐流，改用叠加通道' : '正在连接音频通道（约需数秒）…');
+            beginAudioRoute(token);
+          }
         }
         if (!parked()) throw new Error(speedFresh() ? '车辆开始移动，已取消播放' : '车速信号不可用，已取消播放');
         // 本机媒体代理：App 用 Node https（租约 DNS，可访问 PCDN 非 443 端口）取上游流，再以普通 HTTP 给 ffmpeg。
@@ -318,7 +336,7 @@ mgu.run({
           op: 'play', id: token, title: full.title || v.title || '',
           videoUrl: px.url('video'), audioUrl: audioOn ? px.url('audio') : '',
           headers: vh,
-          audioDevice: audioOn ? AUDIO_DEVICE : 'off',
+          audioDevice: audioOn ? (mixChannel ? 'mix:' + mixChannel : AUDIO_DEVICE) : 'off',
           decodeWidth: dw, decodeHeight: dh, fps: Number(setting('fps', '24')) || 24,
           duration: Number(pu.timelength ? pu.timelength / 1000 : 0) || Number(full.duration) || 0,
           startAt: 0

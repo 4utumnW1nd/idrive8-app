@@ -310,7 +310,7 @@ async function testStateMachine() {
   let authed = false, pollState = 'wait', loggedOut = false;
   let speedHandler = null, videoReg = null;
   const user = { isLogin: true, uname: '哔哩哔哩用户', mid: 1, face: '', vip: '大会员' };
-  const playerState = { lastPlay: null, state: 'idle', pos: 0, requests: [], sentPlays: 0 };
+  const playerState = { lastPlay: null, state: 'idle', pos: 0, requests: [], sentPlays: 0, mixActive: [] };
   const fakePlayer = {
     send(req) {
       playerState.requests.push(req);
@@ -325,6 +325,9 @@ async function testStateMachine() {
           width: playerState.lastPlay.decodeWidth, height: playerState.lastPlay.decodeHeight,
           audio: playerState.lastPlay.audioDevice === 'off' ? 'off' : 'on'
         });
+      }
+      if (req.op === 'audio_probe') {
+        return Promise.resolve({ ok: true, active: playerState.mixActive || [], preferred: (playerState.mixActive && playerState.mixActive[0]) || null });
       }
       if (req.op === 'pause') { if (playerState.state === 'playing' || playerState.state === 'loading') playerState.state = 'paused'; return Promise.resolve({ ok: true }); }
       if (req.op === 'resume') { if (playerState.state === 'paused') playerState.state = 'playing'; return Promise.resolve({ ok: true }); }
@@ -531,6 +534,19 @@ async function testStateMachine() {
     handlers.BTN_BACK(); await flush(8); await frame();
     assert(key('hero-search'), '第二次返回后不在搜索结果');
 
+    // 默认 mix 模式：探测到 CarPlay 音乐流时直接混入音乐流，不建立叠加通道连接，也不显示音频连接中提示。
+    playerState.mixActive = ['CarPlayMain_CF_48_STEREO'];
+    await press('hero-search');
+    const connectsBeforeMix = routeState.connects;
+    await press('primary');
+    await flush(14); await frame(); await frame();
+    assert.strictEqual(playerState.lastPlay.audioDevice, 'mix:CarPlayMain_CF_48_STEREO', 'CarPlay 在播时应混入 CarPlayMain 音乐流');
+    assert.strictEqual(routeState.connects, connectsBeforeMix, 'mix 模式不应连接叠加通道');
+    assert(lastLabels.indexOf('音频连接中…') < 0, 'mix 模式不应显示音频连接中提示');
+    handlers.BTN_BACK(); await flush(8); await frame();
+    assert(key('hero-search'), 'mix 流程返回后不在搜索结果');
+    playerState.mixActive = [];
+
     handlers.BTN_BACK(); await flush(); await frame();
     assert(key('hot-0'), '搜索结果按返回应回到热搜');
     handlers.BTN_BACK(); await flush(); await frame();
@@ -620,6 +636,9 @@ async function testPlayerDaemon() {
     }
     assert(ping && ping.ok, '播放器服务未启动:\n' + out.slice(-2000));
     assert.strictEqual(typeof ping.ffmpeg, 'boolean');
+    const probe = await client.send({ op: 'audio_probe' });
+    assert(probe && probe.ok === true && Array.isArray(probe.active), 'audio_probe 失败: ' + JSON.stringify(probe));
+    assert.strictEqual(probe.active.length, 0, '测试环境不应检测到 CarPlay 音乐流: ' + JSON.stringify(probe));
 
     const play = await client.send({
       op: 'play', id: 'test-1', title: 'test', videoUrl: 'https://example.invalid/video', audioUrl: '',
@@ -690,6 +709,23 @@ async function testPlayerDaemon() {
       if (viaStatus.state === 'playing' || viaStatus.state === 'error' || viaStatus.state === 'ended') break;
     }
     assert(viaStatus.state === 'playing' || viaStatus.state === 'ended', 'ffmpeg 没有拿到代理环境变量: ' + JSON.stringify(viaStatus) + '\n' + out.slice(-800));
+    assert((await client.send({ op: 'stop' })).ok);
+
+    // mix 模式：视频照常解码；测试环境（Windows）没有 /dev/shm，alsa_play.py mix 会失败 → audio=error，但不影响视频。
+    const mixPlay = await client.send({
+      op: 'play', id: 'mix-1', videoUrl: 'https://example.invalid/video', audioUrl: 'https://example.invalid/audio',
+      headers: {}, audioDevice: 'mix:CarPlayMain_CF_48_STEREO', decodeWidth: 160, decodeHeight: 96, fps: 20, duration: 6, startAt: 0
+    });
+    assert(mixPlay && mixPlay.ok, 'mix 模式 play 应返回 ok: ' + JSON.stringify(mixPlay));
+    let mixStatus = null;
+    for (let i = 0; i < 30; i++) {
+      await realDelay(100);
+      mixStatus = await client.send({ op: 'status' });
+      if (mixStatus.audio === 'error' || mixStatus.state === 'ended' || mixStatus.state === 'error') break;
+    }
+    assert(mixStatus.state === 'playing' || mixStatus.state === 'ended', 'mix 模式音频失败不应影响视频解码: ' + JSON.stringify(mixStatus));
+    assert.strictEqual(mixStatus.source, 'mix:CarPlayMain_CF_48_STEREO', '音频源应记录为 CarPlay mix: ' + JSON.stringify(mixStatus));
+    assert.strictEqual(mixStatus.audio, 'error', '无 /dev/shm 的测试环境下 mix 音频应报错: ' + JSON.stringify(mixStatus));
     assert((await client.send({ op: 'stop' })).ok);
 
     // 非法尺寸与失败 URL
