@@ -1,22 +1,12 @@
 'use strict';
-// Vor dem Laden des Kits: Das Kit hält sonst den iDrive-Controller, solange es den Bildschirm führt (GPU-Renderer),
-// und das Drehrad wandert über unsere Knöpfe statt die Musik zu regeln. Bedienung der Seite per Touch.
+// 在加载 Kit 之前设置。否则 GPU 渲染器控制屏幕时，Kit 会接管 iDrive 旋钮，旋转会切换按钮焦点，无法调节音乐音量。页面通过触摸操作。
 process.env.MGU_NO_GRAB = '1';
 /*
- * Sound Drive – App für den mgu-store (Format: idrive7-apps-Kit, mgu.run)
- *
- * Aufgaben der App:
- *   - Fahrzeugdaten lesen (vehicle_feed.js) und an den Audio-Daemon schicken (audio_link.js)
- *   - Bildschirm zeichnen (ui.js – identisch zum PC-Simulator)
- *   - Bedienung: iDrive drehen = Lautstärke, drücken = nächster Sound, Buttons, Einstellungen
- *
- * Der Ton selbst entsteht im Tool "iconix-audiod" (Root-Dienst) und wird in einen SmartX-Kanal geschrieben.
- * Hörbar wird er erst, wenn der BMW-Audiomanager die passende Quelle mit den Lautsprechern verbindet – das
- * fordert die App an (car_route.js), sobald der Dienst Ton ausgeben will. Der Weg ist in den Einstellungen
- * wählbar ("Tonweg"), damit sich im Auto mehrere Varianten nacheinander testen lassen.
- *
- * Die Kit-Aufrufe sind gegen idrive7-apps (kit/runtime/mgu.js, record.js, display.js, signals.js,
- * apps/redline/main.js) abgeglichen.
+ * 模拟声浪是面向 MGU Store 的应用，使用 idrive7-apps Kit 和 mgu.run 格式。
+ * 应用通过 vehicle_feed.js 读取车辆数据，由 audio_link.js 发给音频服务。ui.js 负责绘制，与电脑端模拟器共用。
+ * 播放操作包括旋钮调音量、按下切换音色，以及页面按钮和设置。
+ * 以 root 身份运行的 iconix-audiod 生成音频并写入 SmartX 通道。服务请求输出时，应用通过 car_route.js 请求 BMW 音频管理器将对应音源接入扬声器。可在设置中选择音频路由，方便在车上逐一测试。
+ * Kit 调用参考 idrive7-apps 的 mgu.js、record.js、display.js、signals.js 和 apps/redline/main.js。
  */
 const os = require('os');
 const mgu = require('./kit/mgu');
@@ -27,16 +17,14 @@ const VehicleFeed = require('./vehicle_feed');
 const CarRoute = require('./car_route');
 const Diagnose = require('./diagnose');
 const Clock = require('./clock');
+const Demo = require('./demo');
 
-const VERSION = '1.4.7'; // Audio service protocol and minimum daemon version
-// eigener Reiter "Sound" neben "Settings" im Kopf des Kits (führt aus den Einstellungen zurück)
+const VERSION = '1.4.7'; // 音频服务协议与最低版本要求。Kit 顶栏在「设置」旁有独立的「声浪」选项卡，可退出设置并返回声浪页。
 const TAB_INFO = { tabs: ['Sound'], sel: 0, badges: [] };
-// Audiomanager-Verbindung: Sie braucht im Auto ~6 s, bis sie hörbar ist (CS_CONNECTED). Darum wird sie schon beim
-// Aufwachen des Autos aufgebaut (erste Fahrzeugdaten) und gehalten, solange der Motor läuft oder kürzlich lief –
-// sonst fehlten bei jedem Motorstart und nach jeder Pause ein paar Sekunden Ton.
-const ROUTE_KEEP_MS = 120000;  // so lange nach dem letzten Lebenszeichen (Ton, laufender Motor, Aufwachen) halten
-const BMW_SHOW_MS = 1800;      // so lange bleibt das Fenster für BMWs Lautstärkebalken nach dem letzten Dreh offen
-const WAKE_GAP_MS = 300000;    // so lange ohne Fahrzeugdaten = das Auto hat geschlafen
+// 实车上音频管理器约需 6 秒才能进入可听的 CS_CONNECTED 状态。收到车辆唤醒后的首批数据就提前连接，发动机运行期间及停机后短时间内维持连接，避免每次启动或暂停后丢失前几秒声音。
+const ROUTE_KEEP_MS = 120000;  // 收到最后一次播放、发动机运行或车辆唤醒信号后，保持音频连接的时长。
+const BMW_SHOW_MS = 1800;      // 最后一次转动旋钮后，继续给 BMW 音量条留出显示区域的时长。
+const WAKE_GAP_MS = 300000;    // 超过这个时长没有收到车况数据，视为车机已休眠。
 const DEFAULTS = {
   enabled: true, profile: Profiles.DEFAULT, volume: 80, intensity: 70, overrunLevel: 0, overrunTone: 'crisp', overrunPattern: 'series', shiftLevel: 0, sport: false,
   muteParked: false, duck: true, knobMusic: true, radio: true, knobComp: 1, followMode: true, narrow: false, speedVol: 4, startSound: true, bassDb: 0, bark: 100, loadSource: 'auto', route: 'auto', knobCal: 'off', bmwVolume: true, maxTorque: 400, carIdle: 800, carRedline: 4800
@@ -51,8 +39,7 @@ function num(v, d) { const n = Number(v); return isFinite(n) ? n : d; }
 function bool(v) { return v === true || v === 'true' || v === 1 || v === '1'; }
 
 // ---------------------------------------------------------------------------
-// Kern: Fahrzeugdaten -> Audio-Daemon. Läuft einmal pro Prozess, im Vordergrund
-// und (mit "autostart") im Hintergrund, damit der Sound auch ohne offene App spielt.
+// 核心流程将车况发送给音频服务。每个进程只运行一份，前台和自动启动的后台共用，关闭页面后仍可播放。
 // ---------------------------------------------------------------------------
 let core = null;
 
@@ -61,14 +48,14 @@ function startCore(host) {
   const log = host.log || console;
   const settings = host.settings;
 
-  // Einstellungen werden nur bei Änderungen gelesen und dann zwischengespeichert –
-  // nicht in jedem Frame bzw. bei jedem Drehzahl-Update.
+  // 只在设置变化时读取并缓存，避免每帧或每次转速更新时读文件。
   let parkedMute = false;
-  let driveMode = null;      // Fahrerlebnisschalter: eco | comfort | sport | sportplus
+  let driveMode = null;      // 驾驶模式取值为 eco、comfort、sport、sportplus。
   let last = null;
   let feedCfg = null, synthCfgCache = null, uiCfg = null;
-  let effRoute = CarRoute.DEFAULT_ROUTE;   // gerade benutzter Tonweg ("auto" wechselt ihn, siehe CarRoute.pick)
-  let volPreview = null;     // Lautstärke (0..100), solange der Regler gezogen wird – erst beim Loslassen gespeichert
+  let effRoute = CarRoute.DEFAULT_ROUTE;   // 当前音频路由。自动模式可切换，见 CarRoute.pick。
+  let volPreview = null;     // 滑块拖动期间的音量（0～100），松手后再保存。
+  let demo = null;           // 试听：脚本化驾驶的样本列表、当前索引与定时器。
 
   const refresh = () => {
     const g = k => setting(settings, k);
@@ -78,7 +65,7 @@ function startCore(host) {
       carIdle: num(g('carIdle'), 800)
     };
     synthCfgCache = {
-      enabled: bool(g('enabled')) && !parkedMute,
+      enabled: (bool(g('enabled')) && !parkedMute) || !!demo,
       profile: Profiles.ids.indexOf(String(g('profile'))) >= 0 ? String(g('profile')) : Profiles.DEFAULT,
       volume: Math.min(100, volPreview != null ? volPreview : num(g('volume'), 80)) / 100,
       intensity: num(g('intensity'), 70) / 100,
@@ -96,9 +83,9 @@ function startCore(host) {
       bassDb: num(g('bassDb'), 0),
       barkPct: num(g('bark'), 100) / 100
     };
-    // Gerät für den Dienst: SmartX-Kanal des Tonwegs
+    // 传给音频服务的设备名，指向当前路由的 SmartX 通道。
     const rt = CarRoute.route(effRoute);
-    // der Dienst soll beobachten, ob in CarPlay / Android Auto gerade Musik läuft
+    // 让音频服务检测 CarPlay 或 Android Auto 是否正在播放音乐。
     synthCfgCache.mixProbe = synthCfgCache.route === 'auto' ? CarRoute.MIX_CHANNELS : [];
     synthCfgCache.device = rt.device;
     synthCfgCache.steady = String(g('knobCal')) === 'on' && feed.speed() < 1;
@@ -109,13 +96,13 @@ function startCore(host) {
   const feed = new VehicleFeed(host.signals, log, () => feedCfg);
   refresh();
   const synthCfg = () => synthCfgCache;
-  let ducked = false, held = true;   // held: Kanal gerade nicht hörbar (noch nicht verbunden, weg, Knopf gedreht) -> leise
-  let outDb = 0;             // Ausgleich des Lautstärkeknopfs (CarRoute.compDb)
+  let ducked = false, held = true;   // held 表示通道暂时不可听，例如连接中、已断开或正在转动旋钮，此时淡出。
+  let outDb = 0;             // 旋钮音量补偿，见 CarRoute.compDb。
   const pushCfg = () => {
     refresh(); synthCfgCache.outDb = outDb; synthCfgCache.duck = ducked; synthCfgCache.hold = held; link.configure(synthCfgCache);
     if (core) { core.route.setDuck(uiCfg.duck); core.route.setKnob(uiCfg.knobMusic); core.route.setRadio(uiCfg.radio); core.route.setComp(uiCfg.knobComp); calMode(); }
   };
-  // Abgleich der Lautstärke (Einstellung): gleichmäßiger Ton, +/− stellt den Motorsound bei der jetzigen Auto-Lautstärke nach
+  // 音量校准时播放稳定音，使用加减按钮校准当前车机音量下的模拟声浪。
   let calOn = false;
   const setSetting = (k, v) => { try { settings.set(k, v); } catch (e) { log.warn('iconix: settings.set ' + k + ': ' + e.message); } };
   const calMode = () => {
@@ -127,8 +114,7 @@ function startCore(host) {
   let calAnchor = false;
   let lastActivity = 0, lastData = 0, pendingTest = 0;
 
-  // Autostart nachvollziehen: wann nach dem Hochfahren des Head Units kam die App, die Drehzahl, der Tonweg, der Ton?
-  // Steht im Log (QR-Log) und in der Audio-Diagnose.
+  // 在 QR 日志和音频诊断中记录车机启动到应用、转速、音频路由和声音就绪的时间。
   const marks = [];
   const mark = (name, text) => {
     if (marks.some(x => x.name === name)) return;
@@ -141,27 +127,27 @@ function startCore(host) {
   feed.on('sample', s => {
     const now = Clock.now();
     if (!lastData) mark('data', 'erste Drehzahl (' + Math.round(s.rpm) + ')');
-    // Aufwachen (erste Daten nach Schlaf/Start) oder laufender Motor halten den Tonweg bereit
+    // 首批唤醒数据或发动机正在运行时，提前准备音频路由。
     if (now - lastData > WAKE_GAP_MS || s.rpm > 300) lastActivity = now;
     lastData = now;
     last = s;
-    link.params(s);
+    if (!demo) link.params(s);
     const shouldMute = uiCfg.muteParked && s.speed < 0.5;
     if (shouldMute !== parkedMute) { parkedMute = shouldMute; pushCfg(); }
   });
 
-  // Fahrmodus: Sound wird in Eco dezenter, in Sport aggressiver (Einstellung "Sound folgt dem Fahrmodus")
+  // 启用声浪随驾驶模式变化后，节能模式较轻，运动模式较激进。
   feed.on('mode', m => { driveMode = m; log.info('iconix: Fahrmodus ' + m); pushCfg(); });
 
   pushCfg();
   link.connect();
   feed.start();
 
-  // Audiomanager-Verbindung: ab dem Aufwachen und solange der Motor läuft (oder Ton gewünscht ist) – siehe ROUTE_KEEP_MS
+  // 从车机唤醒起，发动机运行或请求输出时维持音频管理器连接，见 ROUTE_KEEP_MS。
   const route = new CarRoute(host.signals, log, host.dataDir);
   let switching = null;
   const wantRoute = () => bool(setting(settings, 'enabled')) && lastActivity > 0 && Clock.now() - lastActivity < ROUTE_KEEP_MS;
-  // hörbar oder nicht (verbindet noch, Verbindung weg, Lautstärkeknopf gedreht): Ton weich aus- bzw. einblenden
+  // 根据通道能否播放淡入或淡出，处理连接中、断开和旋钮调整。
   const syncRouteHold = () => {
     if (switching) return;
     const nextHold = !route.audible();
@@ -177,7 +163,7 @@ function startCore(host) {
     if (calOn) {
       lastActivity = now;
       if (!calAnchor && route.compVol !== null) { calAnchor = true; route.calStart(); }
-      // losgefahren: Abgleich beenden
+      // 车辆开始行驶时退出校准。
       if (feed.speed() > 3) { uiCfg.cal = 'off'; setSetting('knobCal', 'off'); pushCfg(); }
     }
     if (link.connected) mark('daemon', 'Audio-Dienst verbunden');
@@ -185,7 +171,7 @@ function startCore(host) {
     if (ds && ds.playing) mark('play', 'Ton läuft' + (ds.openMs > 3000 ? ' (Kanal öffnete erst nach ' + Math.round(ds.openMs / 1000) + ' s)' : ''));
     if (ds && (ds.wants || ds.playing || ds.opening) && last && last.rpm > 100) lastActivity = now;
     const next = route.pick(synthCfgCache.route, ds && ds.mix, ds && ds.device === CarRoute.route(effRoute).device ? ds.error : null);
-    // Wechsel des Wegs: erst ausblenden, dann umschalten
+    // 切换路由前先淡出。
     if (next !== effRoute && !switching) {
       const apply = () => {
         switching = null;
@@ -201,37 +187,66 @@ function startCore(host) {
       route.want(effRoute, wantRoute());
       syncRouteHold();
     }
-    // Telefon, Navi-Ansage, Parkpiepser: Motorsound absenken (CarRoute beobachtet den Audiomanager)
+    // 通话、导航播报和泊车提示音出现时降低声浪，由 CarRoute 监控音频管理器。
     if (route.ducked !== ducked) { ducked = route.ducked; synthCfgCache.duck = ducked; link.configure(synthCfgCache); }
-    // wartender Testsound: starten, sobald der Tonweg hörbar ist (spätestens nach 10 s)
-    if (pendingTest && (route.audible() || now - pendingTest > 10000)) { pendingTest = 0; link.test(); }
+    // 等待中的试听在通道可听时开始，最长等 10 秒。
+    if (pendingTest && (route.audible() || now - pendingTest > 10000)) { pendingTest = 0; startDemo(); }
   }, 500);
   route.setDuck(uiCfg.duck);
   route.setKnob(uiCfg.knobMusic);
   route.setRadio(uiCfg.radio);
-  // am Knopf gedreht: Motorsound sofort gegenregeln, damit er gleich laut bleibt
+  // 转动旋钮时立即补偿模拟声浪音量，尽量保持听感一致。
   route.onComp = db => { if (db === outDb) return; outDb = db; synthCfgCache.outDb = db; link.configure(synthCfgCache); };
   route.setComp(uiCfg.knobComp);
-  // ein vergessener Abgleich läuft nach einem Neustart nicht weiter
+  // 重启后结束此前遗留的校准状态。
   if (uiCfg.cal !== 'off') { setSetting('knobCal', 'off'); pushCfg(); }
   route.start();
-  // die Plattform beendet die App (Update, Abschalten): Tonweg sauber freigeben
-  if (host.app && typeof host.app.on === 'function') host.app.on('shutdown', () => { route.stop(); });
+  // 平台因更新或关机退出应用时释放音频路由。
+  if (host.app && typeof host.app.on === 'function') host.app.on('shutdown', () => { if (demo) clearInterval(demo.timer); route.stop(); });
   log.info('iconix: Kern gestartet, Version ' + ((host.spec && host.spec.version) || VERSION) + ', Tonweg ' + synthCfgCache.route);
 
-  // Testsound: Tonweg sofort bereitstellen; ist er noch nicht hörbar (verbindet ~6 s), startet der Test, sobald er es ist
-  const test = () => { lastActivity = Clock.now(); if (route.audible()) link.test(); else pendingTest = Clock.now(); };
-  // Regler ziehen: Lautstärke sofort hören und sehen, ohne bei jedem Schritt die Einstellungsdatei zu schreiben
+  // 试听循环，每秒 20 次把脚本化驾驶的样本交给 AudioLink。样本先经过 VehicleFeed 的实车事件识别，
+  // 之后走与实车相同的 setParams、synth 音效和输出通道，避免固定扫频与实车规则脱节。
+  const demoTick = () => {
+    if (!demo) return;
+    if (demo.index >= demo.list.length) {
+      clearInterval(demo.timer);
+      demo = null;
+      lastActivity = Clock.now();
+      pushCfg();
+      return;
+    }
+    const s = demo.list[demo.index++];
+    s.at = Clock.now();
+    demo.current = s;
+    lastActivity = Clock.now();
+    link.params(s);
+  };
+  const startDemo = () => {
+    if (demo) { clearInterval(demo.timer); demo = null; }
+    const list = Demo.samples({
+      loadSource: feedCfg.loadSource, maxTorque: feedCfg.maxTorque, carIdle: feedCfg.carIdle,
+      carRedline: num(setting(settings, 'carRedline'), 4800)
+    });
+    demo = { list: list, index: 0, timer: null, current: null };
+    lastActivity = Clock.now();
+    pushCfg();                 // 试听期间临时启用声音，不修改已保存的开关。
+    demoTick();
+    if (demo) demo.timer = setInterval(demoTick, Demo.TICK_MS);
+  };
+  // 试听时立即申请路由。若通道正在连接，待可听后再开始播放。
+  const test = () => { lastActivity = Clock.now(); if (route.audible()) startDemo(); else pendingTest = Clock.now(); };
+  // 拖动滑块时即时预览音量，避免每步都写入设置文件。
   const previewVolume = v => {
     if (v === volPreview) return;
     const prev = volPreview;
     volPreview = v;
-    // Vorschau endet mit genau dem gespeicherten Wert: hörbar ändert sich nichts, nichts senden
+    // 预览与最终保存的值相同，无需重复发送。
     if (v == null && prev === num(setting(settings, 'volume'), 80)) return;
     pushCfg();
   };
   const cal = () => (calOn ? { vol: route.compVol, db: route.compVol === null ? 0 : route.curveAt(route.compVol), off: !uiCfg.knobComp } : null);
-  core = { link, feed, route, pushCfg, cal, calAdjust: d => route.calAdjust(d), synthCfg, test, previewVolume, ui: () => uiCfg, last: () => last, speed: () => feed.speed(),
+  core = { link, feed, route, pushCfg, cal, calAdjust: d => route.calAdjust(d), synthCfg, test, previewVolume, ui: () => uiCfg, last: () => last, demo: () => (demo && demo.current) || null, speed: () => feed.speed(),
     marks,
     diag: () => Diagnose.build({ connected: link.connected, waiting: link.waiting(), why: link.why(), ds: link.connected ? link.daemonStatus : null, version: VERSION, outdated: outdated(link),
       rpm: last ? last.rpm : null, rpmAge: last ? Clock.now() - last.at : 0, src: last ? last.src : null, gear: last ? last.gear : null, speed: feed.speed(), enabled: bool(setting(settings, 'enabled')), volume: synthCfgCache.volume, route: route.info(), marks }) };
@@ -239,16 +254,15 @@ function startCore(host) {
 }
 
 // ---------------------------------------------------------------------------
-// Grafik-Adapter: ui.js -> Kit-Recorder (kit/runtime/record.js, geprüft gegen idrive7-apps)
-//   fillRect(x, y, w, h, c) · roundRect(x, y, w, h, r, c) · text(str, x, baselineY, size, c, {font, align, literal})
-//   arc(cx, cy, r0, r1, a0, a1, c, opts): Winkel in GRAD, im Uhrzeigersinn ab 12 Uhr
-//   Farben: '#rrggbb' (canvas.js rgba)
-// Umlaute, ß und Anführungszeichen haben die Schriften des Kits seit 1.1.1 (kit/tools/bake_german.py).
+// 图形适配器将 ui.js 的绘图调用转给 kit/runtime/record.js，已与 idrive7-apps 对照。
+// fillRect、roundRect 使用位置和尺寸。text 使用基线坐标，选项含 font、align、literal。
+// arc 使用角度，从 12 点方向开始顺时针绘制。颜色格式为 #rrggbb。
+// Kit 字体自 1.1.1 支持德语变音字母、ß 和引号，见 kit/tools/bake_german.py。
 // ---------------------------------------------------------------------------
 const kitGfx = require('./graphics');
 
 
-/** a < b für Versionen wie "1.0.4" (Teile als Zahlen). */
+/** 按数字逐段比较版本号，判断 a 是否小于 b，例如 1.0.4。 */
 function olderVersion(a, b) {
   const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
@@ -258,13 +272,13 @@ function olderVersion(a, b) {
   return false;
 }
 
-/** Tool älter als die App (nur die App aktualisiert)? Neue Sounds kennt der Dienst dann nicht – darauf hinweisen. */
+/** 若只更新了应用，旧版音频服务可能不认识新增音色，此时显示更新提示。 */
 function outdated(link) {
   const ds = link.connected ? link.daemonStatus : null;
   return ds && ds.version && olderVersion(String(ds.version), VERSION) ? String(ds.version) : '';
 }
 
-// Statuszeile: Tonweg und Dienst; neues Objekt nur, wenn sich etwas ändert
+// 路由与服务状态变化时才生成新的状态栏对象。
 let audioCache = { key: '', val: null };
 function audioStatus(c) {
   const l = c.link, ds = l.connected ? l.daemonStatus : null, r = c.route.short(), old = outdated(l);
@@ -279,7 +293,7 @@ function audioStatus(c) {
   return audioCache.val;
 }
 
-// Diagnosezeilen auf die Breite der Seite umbrechen (~64 Zeichen)
+// 诊断内容按页面宽度换行，每行约 64 字符。
 function wrapLines(lines, width) {
   const W = width || 64;
   const out = [];
@@ -297,16 +311,14 @@ function wrapLines(lines, width) {
 }
 
 mgu.run({
-  // Autostart (app.json "autostart": true): die Plattform startet die App beim Hochfahren ohne Bildschirm;
-  // dann läuft nur der Kern (Fahrzeugdaten -> Dienst, Audiomanager-Verbindung). Öffnet man die App später,
-  // nutzt start() denselben Kern. Laut kit/runtime/mgu.js: bg = { app, log, settings, signals, spec, dataDir }.
+  // app.json 中启用 autostart 后，车机启动即在后台运行。仅启动数据转发和音频路由，之后打开前台时由 start() 复用。
+  // kit/runtime/mgu.js 提供的 bg 包含 app、log、settings、signals、spec、dataDir。
   background(bg) { return startCore(bg); },
   async start(ctx) {
     const c = startCore(ctx);
     const log = ctx.log || console;
     const get = k => setting(ctx.settings, k);
-    // settings.set meldet die Änderung selbst über onChange (-> pushCfg); nur ohne onChange hier nachschieben,
-    // sonst ginge jede Änderung zweimal an den Dienst
+    // settings.set 会调用 onChange 并触发 pushCfg，只有缺少 onChange 时才手动发送，避免发送两次。
     const hasOnChange = !!(ctx.settings && ctx.settings.onChange);
     const set = (k, v) => {
       try { ctx.settings.set(k, v); } catch (e) { log.warn('iconix: settings.set ' + k + ': ' + e.message); }
@@ -322,22 +334,19 @@ mgu.run({
       set('volume', v);
     };
 
-    // Buttons aus app.json
+    // 按钮由 app.json 定义。
     ctx.ui.onClick('BTN_PROFILE', nextProfile);
-    // Wo das Kit den Bildschirm führt: Sound wählt man über die Kacheln, die Einstellungen über den Reiter oben –
-    // "Sound wechseln" aus der unteren Leiste nehmen (Einstellungen blendet das Kit dort ohnehin aus), sonst reicht
-    // die Breite nicht und "Audio-Diagnose" wird abgeschnitten
+    // Kit 接管屏幕时，通过页面按钮切换音色，由顶栏进入设置。底栏移除「切换声浪」，为「音频诊断」腾出宽度。
     if (ctx.hideButton) { ctx.hideButton('BTN_PROFILE'); ctx.hideButton('BTN_MUTE'); }
     ctx.ui.onClick('BTN_MUTE', () => set('enabled', !bool(get('enabled'))));
     ctx.ui.onClick('BTN_TEST', () => c.test());
-    // Audio-Diagnose (an/aus): Übersicht in klaren Worten, auf Wunsch die technischen Zeilen (Audiomanager und Dienst, kommen
-    // asynchron; sie stehen auch im QR-Log)
+    // 切换音频诊断。先显示概况，技术详情异步读取音频管理器和服务状态，也可从 QR 日志查看。
     let menu = false, diag = null, routeLines = [];
     const diagText = () => {
       const ds = c.link.connected && c.link.daemonStatus;
       const failure = ds && (ds.error || ds.lastFailure);
       const lines = failure ? ['Audio: ' + failure] : [];
-      // These records are populated only by the live vehicle path, not by the test sweep.
+      // 仅实车数据路径填充这些记录，试听扫频不会写入。
       for (const fx of ds && ds.driveEffects || []) {
         lines.push('Drive FX: ' + fx.type + ' / ' + (fx.source || '--') + ' / D' + (fx.gear || '--') +
           ' / ' + Math.round(fx.rpm) + ' rpm / load ' + Math.round(fx.load * 100) + '%');
@@ -362,7 +371,7 @@ mgu.run({
     ctx.ui.onClick('BTN_DIAG', () => { if (diag) diag = null; else openDiag(); });
     c.link.on('diag', () => refreshDiag(diag));
 
-    // Bedienbare Flächen (Profil-Chips, Lautstärke −/+, Stumm) – Geometrie aus ui.js
+    // 可操作区域（音色按钮、音量加减、静音）的几何参数来自 ui.js。
     const act = h => {
       if (h.act === 'menu') menu = true;
       else if (h.act === 'back') menu = false;
@@ -374,39 +383,31 @@ mgu.run({
       else if (h.act === 'diagNext' && diag) diag.page++;
       else if (h.act === 'diagClose') diag = null;
     };
-    // Touch-Ziele je Ansicht (schmal: Seitenfenster frei, breit: ganze Seite)
+    // 每个视图的触摸目标，窄屏保留侧窗，宽屏使用整页。
     const mkHits = wide => ({ main: UI.hits(Profiles.list, wide).map(h => Object.assign({ run: () => act(h) }, h)),
       menu: UI.hits(Profiles.list, wide, true).map(h => Object.assign({ run: () => act(h) }, h)),
       diag: UI.hitsDiag(wide, false).map(h => Object.assign({ run: () => act(h) }, h)),
       details: UI.hitsDiag(wide, true).map(h => Object.assign({ run: () => act(h) }, h)) });
     const HITS_BY = { narrow: mkHits(false), wide: mkHits(true) };
 
-    // Zwei Betriebsarten des Kits (kit/runtime/display.js):
-    //  - "Kit führt den Bildschirm" (cv.own: GPU-Renderer mit Touch-Weiterleitung): Touch und der iDrive-Knopf
-    //    gehen über die Ziele aus cv.target(...) – Drehen wandert über Chips/Knöpfe/Leiste, Drücken löst aus.
-    //    ctx.controller.onInput bekommt dann nichts (das Kit wertet den Knopf selbst aus).
-    //  - sonst: Bedienung über die Knöpfe der Seite (Sound wechseln, Stumm, Testsound) und die Einstellungen.
-    // Der iDrive-Knopf wird bewusst NICHT mehr belegt (controller.grab): Er blieb sonst auch außerhalb der App
-    // gefangen und regelte nur noch Sound Drive statt der Musik.
+    // Kit 有两种输入模式，见 kit/runtime/display.js。
+    // GPU 渲染器接管页面（cv.own）时，Kit 通过 cv.target 注册的目标处理触摸和旋钮。旋转切换焦点，按下触发。ctx.controller.onInput 不会再接收这些事件。
+    // 其他模式通过页面按钮和设置操作。应用不调用 controller.grab，避免离开页面后旋钮仍被占用而无法调节音乐。
     let own = false, bounds = null;
-    if (ctx.controller && ctx.controller.grab) { try { ctx.controller.grab(false); } catch (e) { /* egal */ } }
-    // Rückfall: Tippen ohne Ziel (falls ein Kit-Stand Taps nur über onTap liefert)
-    // Reiter im Kopf (wo das Kit den Bildschirm führt): "Sound" = diese Seite; schließt eine offene Einstellungsseite
+    if (ctx.controller && ctx.controller.grab) { try { ctx.controller.grab(false); } catch (e) { /* 忽略异常。 */ } }
+    // 兼容仅通过 onTap 上报触摸的 Kit 版本。Kit 接管屏幕时，点击顶栏「声浪」会关闭设置并返回声浪页。
     if (ctx.onLayout) ctx.onLayout(() => { lastKey = ''; });
     if (ctx.onTab) ctx.onTab(() => { menu = false; diag = null; lastKey = ''; });
-    // Lautstärke-Regler: antippen oder mit dem Finger ziehen (ganze Geste über ctx.onTouch). Rastet in 5-%-Schritten
-    // (wie die Auswahl in den Einstellungen). Beim Ziehen gilt der Wert sofort (Vorschau, höchstens alle 60 ms an den
-    // Dienst), gespeichert wird erst beim Loslassen.
+    // 通过 ctx.onTouch 处理点击和拖动，音量以 5% 为步进。拖动时立即预览，最多每 60 毫秒通知一次音频服务，松手后再保存。
     const volOf = f => Math.round(f * 20) * 5;
     const setVolFrac = f => {
       const v = volOf(f);
-      c.previewVolume(v);                                  // (schon so, wenn gezogen wurde: dann nichts zu senden)
+      c.previewVolume(v);                                  // 若拖动时已应用该值，无需再次发送。
       if (v !== num(get('volume'), 80)) set('volume', v);
       c.previewVolume(null);
     };
     let volDrag = null;
-    // Geste ohne "Loslassen" (z. B. Einstellungen gehen mitten im Ziehen auf): nach 1,5 s ohne Bewegung übernehmen,
-    // sonst bliebe die Vorschau hängen und die gespeicherte Lautstärke wäre wirkungslos
+    // 若未收到松手事件，例如拖动时打开了设置，停止移动 1.5 秒后提交音量，避免预览一直覆盖已保存的设置。
     const endDrag = () => { const d = volDrag; if (!d) return; volDrag = null; clearTimeout(d.timer); setVolFrac(d.f); };
     const armDrag = () => { clearTimeout(volDrag.timer); volDrag.timer = setTimeout(endDrag, 1500); };
     if (ctx.onTouch) {
@@ -429,7 +430,7 @@ mgu.run({
         return true;
       });
     }
-    // BMWs eigener Lautstärkebalken liegt sonst unter unserer Seite: beim Drehen dort ein Fenster öffnen
+    // 转动旋钮时给系统音量条留出显示区域，防止被应用页面盖住。
     c.route.page = true;
     if (ctx.ui.onVisible) ctx.ui.onVisible((name, on) => { if (name === 'MAIN') c.route.page = !!on; });
     c.route.onTurn = () => { if (ctx.peekVolume && bool(get('bmwVolume')) && c.route.page) ctx.peekVolume(BMW_SHOW_MS); };
@@ -442,26 +443,24 @@ mgu.run({
       });
     }
 
-    // Bildschirm (wie apps/redline/main.js): pro Frame ctx.canvas(W, H) holen – das Kit gibt denselben,
-    // zurückgesetzten Recorder zurück – und an das Grafik-Widget "<SCREEN>_GFX" übergeben.
-    // Mit GPU-Renderer ruft das Kit die Schleife bis zu 60x/s; ein Frame ohne Änderung wird nicht gesendet.
-    // Ohne Renderer (PNG-Weg) gilt die angefragte Rate: 20 fps reichen für die Drehzahlanzeige.
-    // Das Zustandsobjekt wird wiederverwendet (keine Allokation pro Frame).
-    // Nur neu zeichnen, wenn sich etwas Sichtbares ändert: höchstens 30 Bilder/s beim Fahren, sonst 1/s.
-    // Der GPU-Renderer ruft die Schleife bis zu 60x/s auf – ohne diese Bremse würde jedes Mal gezeichnet.
+    // 每帧从 ctx.canvas(W, H) 取得已重置的同一个记录器，绘制到 <SCREEN>_GFX，参考 apps/redline/main.js。
+    // GPU 路径每秒最多回调 60 次，只推送发生变化的帧。PNG 路径按请求频率工作，20 帧足够显示转速。
+    // 复用状态对象以减少分配。有可见变化才重绘，行驶时最多 30 帧每秒，其他情况下每秒最多一帧。
     const st = { profiles: Profiles.list };
     let lastKey = '', lastDraw = 0;
     let outputSamples = [], outputEvents = [], lastOutputSample = null, lastOutputEvent = null;
     ctx.loop('MAIN', 20, () => {
-      const s = c.last();
+      // 试听时页面显示脚本化驾驶的转速、挡位和车速，与听到的声音对应。
+      const d = c.demo();
+      const s = d || c.last();
       const cfg = c.synthCfg();
       const a = audioStatus(c), now = Clock.now(), k = c.cal();
       if (diag && now - diag.at >= 500) { const m = c.diag(); if (JSON.stringify(m) !== JSON.stringify(diag.model)) { diag.model = m; diag.at = now; } }
-      // Use measured RPM on screen, not the audio predictor. Stale readings are unavailable.
-      const fresh = s && c.feed.fresh('rpm');
-      const rpm = fresh ? Math.round(c.feed.v.rpm / 10) * 10 : null;
+      // 界面显示实测转速。读数过期时显示为不可用。音频预测转速仅用于合成。
+      const fresh = d || (s && c.feed.fresh('rpm'));
+      const rpm = fresh ? Math.round((d ? s.measuredRpm : c.feed.v.rpm) / 10) * 10 : null;
       const load = fresh ? Math.round(s.load * 100) / 100 : null;
-      const speed = c.feed.speedAvailable() ? Math.round(c.speed()) : null;
+      const speed = d ? Math.round(s.speed) : (c.feed.speedAvailable() ? Math.round(c.speed()) : null);
       const gear = fresh ? s.gear : null;
       const ds = c.link.connected && c.link.daemonStatus;
       const showOutput = c.ui().wide && !menu && !diag;
@@ -497,10 +496,9 @@ mgu.run({
       if (now - lastDraw < 33 || (key === lastKey && now - lastDraw < 1000)) return undefined;
       lastKey = key; lastDraw = now;
       const cv = ctx.canvas(UI.W, UI.H);
-      // ganze Fläche im Seitenhintergrund löschen (nicht nur die Seite): sonst schimmert im Vollbild links unten und am
-      // Rand das HMI grau durch
+      // 用页面背景清除整个画布，避免全屏时底部和边沿露出车机 HMI 的灰底。
       if (cv.clear) cv.clear(UI.colors.bg);
-      // ein eigener Reiter "Sound" neben "Settings": Tippen darauf führt aus den Einstellungen zurück
+      // 点击「设置」旁的「声浪」选项卡可返回主页。
       cv.tabInfo = TAB_INFO;
       const g = kitGfx(cv);
       if (!!cv.own !== own) { own = !!cv.own; log.info('iconix: Kit führt den Bildschirm: ' + own); lastKey = ''; }
@@ -515,7 +513,7 @@ mgu.run({
       st.audio = a; st.cal = k;
       st.diag = diag;
       UI.draw(g, st);
-      // Ziele nach dem Zeichnen registrieren (wie apps/dyno, live_data: nur wenn cv.own)
+      // 绘制后再注册触摸目标。参照 apps/dyno 和 live_data，仅在 cv.own 时注册。
       if (own && typeof cv.target === 'function') {
         const hb = HITS_BY[c.ui().wide ? 'wide' : 'narrow'];
         const list = diag ? (diag.details ? hb.details : hb.diag) : menu ? hb.menu :

@@ -1,16 +1,11 @@
 'use strict';
 /*
- * Sound Drive – Fahrzeugdaten über SOME/IP (ctx.signals des idrive7-apps-Kits)
- *
- * Signale und Skalierung laut idrive7-apps (live_data/signals.js, README Abschnitt 7):
- *   Drehzahl  CDS.statusEngineSpeed2.actualValueRPMEngineCrankshaft      * 0.25      (65535 = ungültig)
- *   Tempo     Vehicle2.statusCarSpeed2.speedVehicleCentreOfGravity        * 0.015625  (65535 = ungültig)
- *   Moment    FES.statusActualValueTorque2.actualValueTorqueCrankshaft    * 0.5 - 1023.5 Nm (4095 = ungültig)
- *   Gaspedal  AcceleratorPedal.AngleAcceleratorPedal.actualValueAngleAcceleratorPedal * 0.025 % (UNBESTÄTIGT)
- *
- * Abgeglichen mit idrive7-apps: kit/runtime/signals.js (watch ist async, liefert das Struct mit Rohwerten,
- * abonniert die Felder – kein Polling nötig) und kit/runtime/car.js (Faktoren, ungültige Rohwerte).
- * Die ersten Rohwerte werden geloggt (data/iconix_sounds.log).
+ * 通过 Kit 的 ctx.signals.watch 异步订阅 SOME/IP 车况。接口和缩放系数参考 idrive7-apps 的 live_data/signals.js 与 kit/runtime/car.js。
+ * 转速取 CDS.statusEngineSpeed2.actualValueRPMEngineCrankshaft，原值 × 0.25，65535 无效。
+ * 车速取 Vehicle2.statusCarSpeed2.speedVehicleCentreOfGravity，原值 × 0.015625，65535 无效。
+ * 扭矩取 FES.statusActualValueTorque2.actualValueTorqueCrankshaft，原值 × 0.5 − 1023.5 N·m，4095 无效。
+ * 踏板取 AcceleratorPedal.AngleAcceleratorPedal.actualValueAngleAcceleratorPedal，原值 × 0.025%，比例尚待实车验证。
+ * 每种信号的首批原始值写入 data/iconix_sounds.log。
  */
 const EventEmitter = require('events');
 const Clock = require('./clock');
@@ -23,21 +18,18 @@ const IF = {
   GEAR: 'de.bmw.infrastructure.VehicleInformation'
 };
 const FRESH_MS = 1500;
-// Das Tempo kommt nur bei Änderung: länger gültig, sonst stünde bei gleichmäßiger Fahrt 0 km/h da
+// 车速仅在变化时上报，延长有效期可避免匀速时误显示 0 km/h。
 const SPEED_FRESH_MS = 8000;
-// Gear and RPM arrive in different callbacks. Retain the candidate long enough
-// to see the RPM response, while using a short history to find the pre-shift RPM.
+// 挡位和转速走不同的回调。保留候选换挡，同时用短期转速历史找出换挡前转速。
 const SHIFT_WINDOW_MS = 300, SHIFT_LOOKBACK_MS = 180, UPSHIFT_SETTLE_MS = 80;
-// Conservative starting points for the car test, expressed in measured RPM.
+// 实车初始门槛，均以实测转速为准。
 const UPSHIFT_MIN_DROP = 120, DOWNSHIFT_MIN_RISE = 200;
 const DOWNSHIFT_MIN_BEFORE = 2100, DOWNSHIFT_MIN_AFTER = 2500, CLOSED_THROTTLE_MS = 150;
-// Beim Autostart (Head Unit fährt noch hoch) kann ein Fahrzeugdienst fehlen. Das Kit versucht ein Abo nur einmal – darum
-// hier wiederholen, sonst bliebe es still, bis die App neu startet. Abstände in ms, der letzte gilt danach weiter.
+// 车机自动启动时，车辆服务可能尚未就绪。按毫秒间隔重试订阅，最后一个间隔持续使用。
 const RETRY_MS = [3000, 5000, 10000, 20000, 60000];
-// Abo steht, aber es kam noch nie eine Drehzahl: nach so langer Zeit neu abonnieren (danach immer seltener)
+// 转速订阅成功却没有收到数据时，逐步延长重订间隔。
 const SILENT_MS = [30000, 60000, 120000, 300000];
-// Vorhersage: die Drehzahl um so viel voraus schätzen (Steigung der letzten ~250 ms), wie Ton im Puffer steht –
-// so wirkt der Sound weniger verzögert. Begrenzt, damit Schaltknicke nicht überschießen.
+// 用最近约 250 毫秒的斜率预测转速，以补偿音频缓冲延迟；限制幅度，防止换挡时过冲。
 const PREDICT_S = 0.04, PREDICT_MAX = 250;
 
 function pick(v, member) {
@@ -48,9 +40,9 @@ function pick(v, member) {
 function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
 
 /**
- * Fahrerlebnisschalter (FES.statusFESVehicleDynamicSwitchHMI.actualValueModeDrivingExperience) -> Fahrmodus.
- * Zahlen wie im Kit-Projekt (apps/redline/hud.js): 1-3, 15, 16, 23, 28 Sport/Boost; 4-6, 10 Comfort/Adaptiv;
- * 7-9 Eco Pro; 17-22 Hybrid/Elektro (wie Comfort). Texte: SPORT_PLUS -> sportplus.
+ * 将 FES.statusFESVehicleDynamicSwitchHMI.actualValueModeDrivingExperience 转成驾驶模式。
+ * 1～3、15、16、23、28 为运动或增强，4～6、10 为舒适或自适应，7～9 为节能，17～22 为混动或电动。
+ * 文本枚举 SPORT_PLUS 映射为 sportplus。
  */
 function driveModeOf(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return null;
@@ -64,15 +56,17 @@ function driveModeOf(raw) {
 
 class VehicleFeed extends EventEmitter {
   /**
-   * @param signals  ctx.signals (Kit)
-   * @param log      ctx.log
-   * @param getCfg   () => { loadSource, maxTorque, carIdle }
+   * @param signals Kit 的 ctx.signals。
+   * @param log 应用上下文的 ctx.log。
+   * @param getCfg 返回负载来源、最大扭矩和怠速配置（loadSource、maxTorque、carIdle）。
+   * @param clock 可选时钟，默认使用单调时钟 Clock。试听回放会传入模拟时钟。
    */
-  constructor(signals, log, getCfg) {
+  constructor(signals, log, getCfg, clock) {
     super();
     this.signals = signals;
     this.log = log;
     this.getCfg = getCfg;
+    this.clock = clock || Clock;
     this.v = { rpm: 0, rpmAt: 0, speed: 0, speedAt: 0, torque: 0, torqueAt: 0, pedal: 0, pedalAt: 0 };
     this.rpmHist = [];
     this.load = 0;
@@ -91,7 +85,7 @@ class VehicleFeed extends EventEmitter {
         const raw = pick(v, 'actualValueRPMEngineCrankshaft');
         this._first('rpm', v);
         if (raw === null || raw === 65535) return;
-        this.v.rpm = raw * 0.25; this.v.rpmAt = Clock.now();
+        this.v.rpm = raw * 0.25; this.v.rpmAt = this.clock.now();
         this._sample();
       }
     });
@@ -100,7 +94,7 @@ class VehicleFeed extends EventEmitter {
         const raw = pick(v, 'speedVehicleCentreOfGravity');
         this._first('speed', v);
         if (raw === null || raw === 65535) return;
-        this.v.speed = raw * 0.015625; this.v.speedAt = Clock.now();
+        this.v.speed = raw * 0.015625; this.v.speedAt = this.clock.now();
       }
     });
     this._watch(IF.FES, {
@@ -113,8 +107,8 @@ class VehicleFeed extends EventEmitter {
       statusActualValueTorque2: v => {
         const raw = pick(v, 'actualValueTorqueCrankshaft');
         this._first('torque', v);
-        if (raw === null || raw >= 4095) return; // 12 Bit, 4095 = kein Wert (car.js)
-        this.v.torque = raw * 0.5 - 1023.5; this.v.torqueAt = Clock.now();
+        if (raw === null || raw >= 4095) return; // 12 位字段，4095 表示无数据，见 car.js。
+        this.v.torque = raw * 0.5 - 1023.5; this.v.torqueAt = this.clock.now();
       }
     });
     this._watch(IF.GEAR, {
@@ -135,10 +129,9 @@ class VehicleFeed extends EventEmitter {
         else if (raw === 'P' || raw === 'N' || raw === 'NP') this._gear(0);
       }
     });
-    this.startAt = Clock.now();
+    this.startAt = this.clock.now();
     this._watchSilent(0);
-    // Pedal position distinguishes a kickdown from a closed-throttle rev match,
-    // even when torque remains the preferred source for the engine sound.
+    // 即使基础声浪优先用扭矩，也用踏板识别踩油降挡和松油补转。
     this._watchPedal();
   }
 
@@ -153,8 +146,8 @@ class VehicleFeed extends EventEmitter {
         if (raw === null) return;
         const pct = raw * 0.025;
         if (pct < -2 || pct > 102) return;
-        this.v.pedal = clamp(pct, 0, 100); this.v.pedalAt = Clock.now();
-        // Keep short presses even when they fall between two RPM callbacks.
+        this.v.pedal = clamp(pct, 0, 100); this.v.pedalAt = this.clock.now();
+        // 记住发生在两次转速回调之间的短促踩踏。
         if (this.v.pedal > 3) this.demandAt = this.v.pedalAt;
       }
     });
@@ -163,11 +156,11 @@ class VehicleFeed extends EventEmitter {
   stop() {
     this.stopped = true;
     if (this.silentTimer) clearTimeout(this.silentTimer);
-    this.watches.forEach(w => { try { if (w && w.shutdown) w.shutdown(); } catch (e) { /* egal */ } });
+    this.watches.forEach(w => { try { if (w && w.shutdown) w.shutdown(); } catch (e) { /* 忽略关闭异常。 */ } });
     this.watches = [];
   }
 
-  // signals.watch ist async und liefert { iface, available, proxy, error, shutdown }
+  // signals.watch 异步返回 { iface, available, proxy, error, shutdown }。
   _watch(iface, handlers, attempt) {
     const n = attempt || 0;
     const again = () => {
@@ -175,7 +168,7 @@ class VehicleFeed extends EventEmitter {
       const t = setTimeout(() => { if (!this.stopped) this._watch(iface, handlers, n + 1); }, RETRY_MS[Math.min(n, RETRY_MS.length - 1)]);
       if (t.unref) t.unref();
     };
-    // dauerhaft nicht da (Auto/Vorschau ohne diese Schnittstelle): nicht wiederholen
+    // 永久缺失的接口无需重试，例如不支持该信号的车辆或离线预览。
     const never = e => /no SOME\/IP config|native module not available|^preview$/.test(String(e));
     if (iface === IF.CDS) this.cds = handlers;
     let p;
@@ -184,18 +177,18 @@ class VehicleFeed extends EventEmitter {
       if (!w) return;
       if (w.error) {
         if (n < 3 || n % 10 === 0) this.log.warn('iconix: ' + iface + ' nicht verfügbar' + (n ? ' (Versuch ' + (n + 1) + ')' : '') + ': ' + w.error);
-        try { if (w.shutdown) w.shutdown(); } catch (e) { /* egal */ }   // halb eingerichtetes Abo nicht stehen lassen
+        try { if (w.shutdown) w.shutdown(); } catch (e) { /* 忽略关闭异常。 */ }   // 关闭未完成的订阅。
         if (!never(w.error)) again();
         return;
       }
-      if (this.stopped) { try { if (w.shutdown) w.shutdown(); } catch (e) { /* egal */ } return; }
+      if (this.stopped) { try { if (w.shutdown) w.shutdown(); } catch (e) { /* 忽略关闭异常。 */ } return; }
       this.watches.push(w);
       if (iface === IF.CDS) this.cdsWatch = w;
       this.log.info('iconix: ' + iface + ' abonniert' + (n ? ' (Versuch ' + (n + 1) + ')' : ''));
     }).catch(e => { this.log.warn('iconix: watch ' + iface + ' fehlgeschlagen: ' + (e && e.message)); again(); });
   }
 
-  // Abo der Drehzahl steht, liefert aber nie etwas (Dienst beim Abonnieren noch nicht bereit): neu abonnieren
+  // 转速订阅已建立但一直无数据时，重新订阅，车辆服务可能还未就绪。
   _watchSilent(n) {
     this.silentTimer = setTimeout(() => {
       if (this.stopped || this.v.rpmAt) return;
@@ -204,7 +197,7 @@ class VehicleFeed extends EventEmitter {
         this.log.warn('iconix: noch keine Drehzahl – abonniere neu (' + (n + 1) + ')');
         this.cdsWatch = null;
         this.watches = this.watches.filter(w => w !== old);
-        try { if (old.shutdown) old.shutdown(); } catch (e) { /* egal */ }
+        try { if (old.shutdown) old.shutdown(); } catch (e) { /* 忽略关闭异常。 */ }
         this._watch(IF.CDS, this.cds);
       }
       this._watchSilent(n + 1);
@@ -212,19 +205,19 @@ class VehicleFeed extends EventEmitter {
     if (this.silentTimer.unref) this.silentTimer.unref();
   }
 
-  // die ersten Rohwerte ins Log schreiben (zur Kontrolle der Skalierung)
+  // 记录前几条原始值，便于核对比例。
   _first(name, v) {
     const n = this.logged[name] || 0;
     if (n < 3) {
       this.logged[name] = n + 1;
-      try { this.log.info('iconix: raw ' + name + ' = ' + JSON.stringify(v)); } catch (e) { /* egal */ }
+      try { this.log.info('iconix: raw ' + name + ' = ' + JSON.stringify(v)); } catch (e) { /* 忽略日志异常。 */ }
     }
   }
 
-  fresh(key) { return Clock.now() - this.v[key + 'At'] < FRESH_MS; }
+  fresh(key) { return this.clock.now() - this.v[key + 'At'] < FRESH_MS; }
 
-  /** Tempo jetzt (km/h) – unabhängig von der Drehzahl: beim Segeln (Motor aus) kommen keine Drehzahl-Meldungen. */
-  speedAvailable() { return !!this.v.speedAt && Clock.now() - this.v.speedAt < SPEED_FRESH_MS; }
+  /* 当前车速（km/h）独立于转速；发动机关闭滑行时可能不再上报转速。 */
+  speedAvailable() { return !!this.v.speedAt && this.clock.now() - this.v.speedAt < SPEED_FRESH_MS; }
   speed() { return this.speedAvailable() ? this.v.speed : 0; }
 
   _gear(gear) {
@@ -232,7 +225,7 @@ class VehicleFeed extends EventEmitter {
     this.gear = gear;
     if (gear <= 0 || !(previous > 0)) this.gearChange = null;
     else if (gear !== previous) {
-      const at = Clock.now(), up = gear > previous;
+      const at = this.clock.now(), up = gear > previous;
       const recent = this.rpmHist.filter(point => at - point[0] <= SHIFT_LOOKBACK_MS);
       if (!recent.length) { this.gearChange = null; return; }
       const rpmBefore = recent.reduce((rpm, point) => up ? Math.max(rpm, point[1]) : Math.min(rpm, point[1]), recent[0][1]);
@@ -247,8 +240,7 @@ class VehicleFeed extends EventEmitter {
       this.gearChange = null;
       return;
     }
-    // Collect the initial RPM change for an upshift. For a downshift, wait
-    // longer to catch throttle demand that arrives just after the gear event.
+    // 升挡先收集掉转。降挡多等一会儿，以捕捉稍晚到达的踩油信号。
     if (age < (change.up ? UPSHIFT_SETTLE_MS : CLOSED_THROTTLE_MS)) return;
     const drop = change.rpmBefore - rpm;
     if (change.up) {
@@ -264,7 +256,7 @@ class VehicleFeed extends EventEmitter {
     return change.up ? 'shift' : 'downshift';
   }
 
-  // Use measured RPM and unsmoothed load, before the synthetic downshift blip.
+  // 用实测转速和未平滑负载判断事件，避免合成补油影响识别。
   _effect(now, rpm, load, coast, idle, inferred, throttleClosed) {
     const speed = this.speed(), prev = this.effectAt;
     this.effectAt = now;
@@ -276,7 +268,7 @@ class VehicleFeed extends EventEmitter {
     }
     if (this.gearChange) {
       this.pull = null;
-      // Suppress RPM-based effects while classifying a real gear change.
+      // 确认真实换挡时暂停转速推断，避免同一次换挡重复发声。
       this.effectCooldown = Math.max(this.effectCooldown || 0, this.gearChange.at + 400);
       return this._confirmGearEffect(now, rpm, idle, throttleClosed);
     }
@@ -296,7 +288,7 @@ class VehicleFeed extends EventEmitter {
       return;
     }
     if (p.at - p.start < 50) return;
-    // A torque cut can precede a shift. Wait briefly before committing to a lift.
+    // 换挡前也可能短暂断扭矩，稍等再确认收油。
     if (coast && !p.lift) p.lift = now;
     if (!coast) p.lift = 0;
     const drop = p.rpm - rpm;
@@ -308,7 +300,7 @@ class VehicleFeed extends EventEmitter {
     if (event) {
       if (event === 'overrun') this.liftLoad = p.load;
       else {
-        // The fallback captures the same before-RPM and drop as a real gear event.
+        // 回退推断也保留换挡前转速和掉转量。
         this.shiftRpm = p.rpm;
         this.shiftDrop = drop;
       }
@@ -320,11 +312,11 @@ class VehicleFeed extends EventEmitter {
 
   _sample() {
     const cfg = this.getCfg();
-    const now = Clock.now();
+    const now = this.clock.now();
     const rpm = this.v.rpm;
     let load = 0, overrun = false, inferred = false, src = cfg.loadSource;
     if (src === 'auto') src = this.fresh('torque') ? 'torque' : (this.fresh('pedal') ? 'pedal' : 'rpm');
-    // Drehzahlanstieg der letzten ~250 ms (U/min pro s) – für alle Lastquellen
+    // 基于最近约 250 毫秒计算转速变化率（rpm/s），供各负载来源使用。
     this.rpmHist.push([now, rpm]);
     while (this.rpmHist.length > 2 && now - this.rpmHist[0][0] > 250) this.rpmHist.shift();
     const h0 = this.rpmHist[0];
@@ -339,21 +331,18 @@ class VehicleFeed extends EventEmitter {
       overrun = this.v.pedal < 1 && rpm > cfg.carIdle + 400;
     } else {
       inferred = true;
-      // Ersatz: Drehzahlanstieg
+      // 缺少直接负载信号时，用转速变化率估算。
       load = clamp(slope / 1500, 0, 1);
       overrun = slope < -300 && rpm > cfg.carIdle + 400;
     }
     const prev = this.rpmHist[this.rpmHist.length - 2];
-    // With RPM-only load the 250 ms slope still shows deceleration after a shift.
-    // Require a measured rebound before firing. A continued rapid fall is ambiguous.
+    // 仅有转速时，250 毫秒斜率可能滞后。等待掉转后出现回升，持续快速掉转本身不足以判断升挡。
     const recent = prev && now > prev[0] ? (rpm - prev[1]) * 1000 / (now - prev[0]) : 0;
     const useRecent = inferred && this.pull;
-    // Some torque feeds report near-zero instead of negative torque on lift.
+    // 某些车收油时扭矩接近零，而不会报负值。
     const coasting = useRecent ? recent < -220 :
       overrun || (!inferred && load <= 0.025 && recent <= 100);
-    // Use driver demand, before blip compensation and smoothing, to end a lift.
-    // Prefer actual pedal demand. Torque is a conservative fallback because
-    // an automatic rev match can raise torque without the driver pressing.
+    // 用平滑及补油前的驾驶员需求结束连响。优先看真实踏板；没踏板时保守参考扭矩，因为自动补油也可能产生正扭矩。
     const pedalKnown = this.fresh('pedal');
     const liftResume = pedalKnown ? this.v.pedal > 3 : inferred ? recent > 300 : !overrun && load > 0.08;
     const demandKnown = pedalKnown || !inferred;
@@ -366,19 +355,18 @@ class VehicleFeed extends EventEmitter {
     this.effectFromGear = false;
     const effect = this._effect(now, rpm, useRecent ? clamp(recent / 1500, 0, 1) : load,
       coasting, cfg.carIdle, inferred, throttleClosed);
-    // Runterschalten: Das Getriebe gibt Zwischengas, die Drehzahl springt hoch, das Moment bleibt aber klein oder
-    // negativ (Schub). Ohne Ausgleich klang das wie Schub. Schneller Drehzahlanstieg = Gasstoß -> Last und kein Schub.
+    // 降挡补油时转速可能快速上升而扭矩很小。短暂抬高负载，让声底表现出补油。
     if (slope > 900 && rpm > cfg.carIdle + 200) {
-      // laufender Gasstoß: den stärkeren Wert halten; ein abgelaufener zählt nicht mehr (vor dem Verlängern prüfen)
+      // 延长补油前，只保留尚未过期的较高估算值。
       const prev = this.blipUntil > now ? this.blip || 0 : 0;
       this.blipUntil = now + 250;
       this.blip = Math.max(prev, clamp((slope - 900) / 2500, 0.25, 0.75));
     }
     if (this.blipUntil > now) { load = Math.max(load, this.blip); overrun = false; } else this.blip = 0;
-    // leicht glätten, damit Lastsprünge nicht knacken (steigend schneller als fallend)
+    // 平滑负载以避免跳变噪声，负载上升比下降跟得更快。
     this.load += (load - this.load) * (load > this.load ? 0.6 : 0.4);
 
-    // Stop projecting the old trend on a reversal, stall or data gap.
+    // 趋势反转、熄火或数据中断时停止外推。
     const ahead = prev && now - prev[0] <= 220 && rpm > 300 && prev[1] > 300 &&
       (rpm - prev[1]) * slope > 0 ? clamp(slope * PREDICT_S, -PREDICT_MAX, PREDICT_MAX) : 0;
     this.emit('sample', {

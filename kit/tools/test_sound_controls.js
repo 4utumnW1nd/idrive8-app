@@ -1,5 +1,5 @@
 'use strict';
-// Run against the staged app after build.py --preview-only. No car or audio device.
+// 先用 build.py --preview-only 生成应用再测试，无需车辆和音频设备。
 const assert = require('assert');
 const path = require('path');
 const root = path.resolve(__dirname, '../../dist/iconix_sounds/source/javascript');
@@ -86,6 +86,16 @@ function click(key) {
   now += 1000;
   frame();
   assert.strictEqual(cv.targets.find(t=>t.key==='menu').x,323);
+  // 「试听」必须回放经过实车事件识别的脚本化驾驶样本，而不是直接调用音频服务的固定扫频。
+  const sent=[];
+  load('audio_link').prototype.params=function(s){sent.push(s);};
+  load('car_route').prototype.audible=function(){return true;};
+  clicks.BTN_TEST();
+  await new Promise(ok=>setTimeout(ok,180));
+  assert(sent.length>=2,'试听回放应发送多个试听样本');
+  assert.strictEqual(sent[0].speed,0);
+  assert.strictEqual(sent[0].gear,3);
+  assert.strictEqual(values.enabled,true,'试听不修改已保存的声音开关');
   console.log('Home, profile picker, controller, mute, intensity and touch OK');
   process.exit(0);
 })().catch(e=>{console.error(e);process.exit(1);});

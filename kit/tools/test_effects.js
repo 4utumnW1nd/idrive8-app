@@ -2,6 +2,7 @@
 const assert = require('assert');
 const Synth = require('../../tools/iconix-audiod/synth');
 const Feed = require('../../apps/iconix_sounds/vehicle_feed');
+const Demo = require('../../apps/iconix_sounds/demo');
 const Clock = require('../../apps/iconix_sounds/clock');
 
 for (const sr of [24000,48000]) {
@@ -54,7 +55,7 @@ const coastDownshift = [[2300,-10,50,65,5,0],[2410,-4,50,65,4,0],[2680,26,50,65,
   [2790,20,50,65,4,0],[2750,-10,50,65,4,0]];
 assert.deepStrictEqual(drive(coastDownshift), ['downshift']);
 assert.deepStrictEqual(drive(coastDownshift.map(([rpm,...rest])=>[rpm-700,...rest])), []);
-// Kickdown can be visible in the pedal sample before or after the gear event.
+// 油门信号在降挡事件前或之后都可能表明发生强制降挡。
 for (const pedalIndex of [0,1,2,3]) {
   const kickdown = coastDownshift.map((sample,i)=>i===pedalIndex ? sample.slice(0,5).concat(75) : sample);
   assert.deepStrictEqual(drive(kickdown), []);
@@ -70,7 +71,7 @@ assert.deepStrictEqual(drive(pull.concat([[2400,220,600]])),[]);
 assert.deepStrictEqual(drive(pull.concat([[2400,220,50,54]])),[]);
 assert.deepStrictEqual(drive([[2100,-20],[2700,-10],[2800,-20],[2100,-20]]),[]);
 
-// Exercise both SDK event layouts through the registered callbacks.
+// 通过真实注册的回调覆盖两种 SDK 事件格式。
 const gearbox = new Feed({ watch() {} }, console, () => ({ loadSource: 'auto' }));
 const handlers = {};
 gearbox._watch = (iface, callbacks) => Object.assign(handlers, callbacks);
@@ -89,7 +90,7 @@ try {
   assert.strictEqual(gearbox.gearChange, null);
 } finally { gearbox.stop(); }
 
-// The 500 ms keepalive must never replay a one-shot event.
+// 500 毫秒的保活不得重复触发一次性音效。
 const Link = require('../../apps/iconix_sounds/audio_link');
 const link = new Link(console), packets = [];
 link.send = packet => packets.push(packet);
@@ -153,6 +154,33 @@ for (let ms = 0; ms < 9000; ms += 17) {
   previous = elapsed;
 }
 assert.deepStrictEqual(previewEvents, ['shift', 'overrun', 'shift', 'overrun']);
+
+// 车机「试听」走脚本化驾驶 -> VehicleFeed 事件识别 -> 普通 params，事件与实车共用同一套判定。
+for (const loadSource of ['auto', 'torque', 'pedal', 'rpm']) {
+  for (const car of [{carIdle:800,carRedline:4800,maxTorque:400},
+    {carIdle:650,carRedline:4200,maxTorque:250}, {carIdle:900,carRedline:7000,maxTorque:700}]) {
+    const samples = Demo.samples(Object.assign({loadSource}, car));
+    const effects = samples.filter(s => s.effect).map(s => s.effect);
+    assert.deepStrictEqual(effects, ['shift', 'overrun', 'downshift', 'shift', 'overrun'],
+      loadSource + ' ' + JSON.stringify(car) + ': ' + effects.join(','));
+    assert.strictEqual(samples[0].at, 0);
+    assert.strictEqual(samples[samples.length - 1].at, Demo.DURATION_MS);
+    for (let i = 1; i < samples.length; i++) assert(samples[i].at > samples[i - 1].at);
+  }
+}
+for (const level of [0, 2]) {
+  const s = new Synth(24000), buf = new Float32Array(1200);
+  s.configure({profile:'supra', overrunLevel:level, shiftLevel:level});
+  let lifts = 0, bursts = 0, seenLift = null, seenBurst = null;
+  for (const sample of Demo.samples({loadSource:'auto',carIdle:800,carRedline:4800,maxTorque:400})) {
+    s.setParams(sample);
+    if (s.lift && s.lift !== seenLift) { lifts++; seenLift = s.lift; }
+    if (s.burst && s.burst !== seenBurst) { bursts++; seenBurst = s.burst; }
+    s.render(buf, 1200);
+  }
+  assert.strictEqual(lifts, level ? 2 : 0, 'lift level ' + level);
+  assert.strictEqual(bursts, level ? 3 : 0, 'burst level ' + level);
+}
 
 function attackContrast(profile, level) {
   const s = new Synth(24000), buf = new Float32Array(480);
@@ -258,39 +286,30 @@ for (const profile of ['supra', 'v12']) {
 }
 console.log('Effects OK');
 
-// Replay the same drive twice through the feed and synth for offline listening.
+// 使用车机「试听」同一段脚本化驾驶，经车况输入和合成器执行两次，供离线试听。
 if (process.argv.includes('--preview')) {
-  const fs = require('fs'), sr = 24000, n = sr/20;
-  const frames = [], original = Clock.now;
-  let now=100000;
-  Clock.now=()=>now;
-  try {
-    for (const level of [0,2]) {
-      const synth=new Synth(sr), feed=new Feed(null,console,()=>({loadSource:'auto',carIdle:800,maxTorque:400}));
-      synth.configure({profile:'supra',volume:0.55,shiftLevel:level,overrunLevel:level});
-      feed.on('sample',p=>{
-        if (p.effect) console.log(p.effect,frames.length/sr);
-        synth.setParams(p);
-        const buf=new Float32Array(n*2);
-        synth.render(buf,n);
-        for(let i=0;i<n;i++) frames.push(buf[2*i]);
-      });
-      for(let i=0;i<100;i++) {
-        now+=50;
-        const rpm=i<40 ? 1400+60*i : i===40 ? 3540 : i<70 ? 2680+(i-41)*42 : 3850-(i-70)*34;
-        const torque=i>=70 ? -30 : i===40 ? 0 : 280;
-        Object.assign(feed.v,{rpm,torque,torqueAt:now,speed:35+Math.min(i,70)*0.5,speedAt:now});
-        feed._sample();
-      }
+  const fs = require('fs'), sr = 24000, n = Math.round(sr * Demo.TICK_MS / 1000);
+  const frames = [];
+  for (const level of [0, 2]) {
+    const synth = new Synth(sr), samples = Demo.samples({loadSource:'auto',carIdle:800,carRedline:4800,maxTorque:400});
+    synth.configure({profile:'supra',volume:0.55,shiftLevel:level,overrunLevel:level,
+      carIdle:800,carRedline:4800,maxTorque:400,startSound:false});
+    for (const sample of samples) {
+      if (sample.effect) console.log(sample.effect, (frames.length / sr).toFixed(2));
+      synth.setParams(sample);
+      const buf = new Float32Array(n * 2);
+      synth.render(buf, n);
+      for (let i = 0; i < n; i++) frames.push(buf[2 * i]);
     }
-  } finally { Clock.now=original; }
+  }
   const wav=Buffer.alloc(44+2*frames.length);
   wav.write('RIFF'); wav.writeUInt32LE(wav.length-8,4); wav.write('WAVEfmt ',8);
   wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
   wav.writeUInt32LE(sr,24); wav.writeUInt32LE(2*sr,28); wav.writeUInt16LE(2,32);
   wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(wav.length-44,40);
+  const passFrames = Math.round(sr * Demo.DURATION_MS / 1000) + n;
   frames.forEach((v,i)=>{
-    const t=i%(sr*5), fade=Math.min(1,t/1200,(sr*5-t)/2400);
+    const t=i%passFrames, fade=Math.min(1,t/1200,(passFrames-t)/2400);
     wav.writeInt16LE(Math.round(v*fade*25000),44+2*i);
   });
   fs.mkdirSync('dist',{recursive:true});
