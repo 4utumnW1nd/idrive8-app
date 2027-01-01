@@ -68,6 +68,23 @@ mgu.run({
       }
     } catch (e) { /* 忽略。 */ }
     const cookieFiles = stateDirs.map((d) => path.join(d, 'cookies.json'));
+    // 搜索历史只写到应用自己的 dataDir（最多 8 条），不需要镜像到 OAP data/。
+    const SEARCH_HISTORY_FILE = 'bilibili_search_history.json';
+    const SEARCH_MAX = 60;
+    function readSearchHistory() {
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(dataDir, SEARCH_HISTORY_FILE), 'utf8'));
+        const arr = Array.isArray(j) ? j : (j && Array.isArray(j.items) ? j.items : []);
+        return arr.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim().slice(0, SEARCH_MAX)).slice(0, 8);
+      } catch (e) { return []; }
+    }
+    function saveSearchHistory(items) {
+      try {
+        const f = path.join(dataDir, SEARCH_HISTORY_FILE), tmp = f + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify({ savedAt: Date.now(), items: items.slice(0, 8) }), { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmp, f);
+      } catch (e) { /* 忽略：搜索历史写入失败不影响搜索。 */ }
+    }
     function saveProfile(user) {
       const data = JSON.stringify({ savedAt: Date.now(), user: user || null });
       stateDirs.forEach((d) => {
@@ -101,6 +118,10 @@ mgu.run({
       lists: { popular: emptyList(), ranking: emptyList(), search: emptyList() },
       hot: { items: [], loading: false, error: null, at: 0 },
       searchView: 'hot',
+      searchInput: '',
+      searchHistory: readSearchHistory(),
+      searchDefault: '',
+      suggest: { q: '', items: [], loading: false, error: null },
       detail: null,
       related: { bvid: '', items: [], loading: false, error: null },
       danmaku: { bvid: '', cid: 0, items: [], loading: false, error: null },
@@ -129,6 +150,7 @@ mgu.run({
       onChange: function () { st.dirty = true; }
     });
     let qrTimer = null;
+    let suggestTimer = null;
     let lastDraw = 0;
     let lastPoll = 0, pollBusy = false, playSeq = 0;
     let proxy = null;
@@ -231,8 +253,15 @@ mgu.run({
       if (st.hot.loading) return;
       if (!force && st.hot.items.length && st.hot.at && Date.now() - st.hot.at < TTL.hot) return;
       st.hot.loading = true; st.hot.error = null; st.dirty = true;
-      try { st.hot.items = await client.hotSearch(10); st.hot.at = Date.now(); }
+      // 与 BLBL 相同：热搜取 12 条，另外取服务端默认提示词；提示词失败不影响热搜。
+      const hintP = ((force || !st.searchDefault) && client.searchDefault)
+        ? Promise.resolve().then(() => client.searchDefault()).catch((e) => {
+          log.warn('bilibili: search default: ' + (e && e.stack || e)); return '';
+        })
+        : Promise.resolve(null);
+      try { st.hot.items = await client.hotSearch(12); st.hot.at = Date.now(); }
       catch (e) { st.hot.error = friendly(e); log.warn('bilibili: hot: ' + (e && e.stack || e)); }
+      try { const hint = await hintP; if (hint) st.searchDefault = String(hint).slice(0, SEARCH_MAX); } catch (e) { /* 已在上面记录。 */ }
       st.hot.loading = false; st.dirty = true;
     }
 
@@ -264,6 +293,78 @@ mgu.run({
       if (st.danmakuOn && st.detail && st.detail.full && st.detail.full.cid) {
         ensureDanmaku(st.detail.video.bvid, st.detail.full.cid, false);
       }
+    }
+
+    /* ---------------- 搜索 ---------------- */
+    function recordSearch(term) {
+      term = String(term == null ? '' : term).replace(/\s+/g, ' ').trim().slice(0, SEARCH_MAX);
+      if (!term) return;
+      st.searchHistory = [term].concat((st.searchHistory || []).filter((x) => x !== term)).slice(0, 8);
+      saveSearchHistory(st.searchHistory);
+    }
+
+    function cancelSuggest() {
+      if (suggestTimer) { clearTimeout(suggestTimer); suggestTimer = null; }
+    }
+
+    /** BLBL 的联想逻辑：输入后 200ms 请求一次，只用与当前输入匹配的结果。 */
+    function scheduleSuggest(term) {
+      cancelSuggest();
+      const q = String(term == null ? '' : term).trim();
+      if (!q) { st.suggest = { q: '', items: [], loading: false, error: null }; st.dirty = true; return; }
+      const want = q.toLowerCase();
+      st.suggest = { q: q, items: [], loading: true, error: null };
+      st.dirty = true;
+      suggestTimer = setTimeout(() => {
+        suggestTimer = null;
+        if (st.tab !== 'search' || st.searchView !== 'hot' || String(st.searchInput || '').trim().toLowerCase() !== want) return;
+        Promise.resolve().then(() => (client.suggest ? client.suggest(want) : [])).then((items) => {
+          if (st.tab !== 'search' || st.searchView !== 'hot' || String(st.searchInput || '').trim().toLowerCase() !== want) return;
+          const arr = Array.isArray(items) ? items : [];
+          st.suggest = {
+            q: q, loading: false, error: null,
+            items: arr.map((x) => String(x == null ? '' : x).trim()).filter(Boolean).slice(0, 8)
+          };
+          st.dirty = true;
+        }).catch((e) => {
+          if (st.tab !== 'search' || st.searchView !== 'hot' || String(st.searchInput || '').trim().toLowerCase() !== want) return;
+          st.suggest = { q: q, items: [], loading: false, error: friendly(e) };
+          st.dirty = true;
+          log.warn('bilibili: suggest: ' + (e && e.stack || e));
+        });
+      }, 200);
+    }
+
+    function openSearchInput() {
+      st.tab = 'search'; st.searchView = 'hot'; st.detail = null;
+      st.searchInput = (st.lists.search && st.lists.search.keyword) || st.searchInput || '';
+      st.dirty = true;
+      ensureHot(false);
+      scheduleSuggest(st.searchInput);
+    }
+
+    function runSearch(raw) {
+      let keyword = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+      // 与 BLBL 一致：输入为空时用服务端默认提示词作为本次搜索词。
+      if (!keyword) keyword = String(st.searchDefault || '').trim();
+      keyword = keyword.slice(0, SEARCH_MAX);
+      if (!keyword) { markNotice('请输入搜索关键词'); return; }
+      cancelSuggest();
+      st.tab = 'search'; st.detail = null;
+      st.searchInput = keyword; st.searchView = 'results';
+      st.suggest = { q: '', items: [], loading: false, error: null };
+      recordSearch(keyword);
+      const list = st.lists.search;
+      list.keyword = keyword; list.items = []; list.error = null; list.page = 0; list.apiPage = 0; list.done = false; list.at = 0;
+      st.dirty = true;
+      loadList('search', true);
+    }
+
+    function searchType(ch) {
+      if (!ch) return;
+      if ((st.searchInput || '').length >= SEARCH_MAX) { markNotice('关键词最多 60 个字符'); return; }
+      st.searchInput = (st.searchInput || '') + ch; st.dirty = true;
+      scheduleSuggest(st.searchInput);
     }
 
     /* ---------------- 详情 ---------------- */
@@ -674,13 +775,18 @@ mgu.run({
     /* ---------------- 栏目 ---------------- */
     function switchTab(tab) {
       if (TABS.indexOf(tab) < 0) return;
+      // 已在搜索结果页时再点顶部「搜索」标签，回到输入页修改关键词。
+      if (tab === 'search' && st.tab === 'search' && !st.detail && st.searchView === 'results') { openSearchInput(); return; }
+      if (tab !== 'search') cancelSuggest();
       if (st.playback) stopPlayback();
       st.tab = tab; st.detail = null; st.dirty = true;
       stopQr();
       if (tab === 'popular' || tab === 'ranking') loadList(tab, false);
       else if (tab === 'search') {
-        if (st.searchView === 'results' && st.lists.search.keyword) loadList('search', false);
-        else ensureHot(false);
+        st.searchView = 'hot';
+        st.searchInput = (st.lists.search && st.lists.search.keyword) || st.searchInput || '';
+        ensureHot(false);
+        scheduleSuggest(st.searchInput);
       } else if (tab === 'mine') enterMine();
     }
 
@@ -812,7 +918,11 @@ mgu.run({
 
     function back() {
       if (st.detail) { stopPlayback(); st.detail = null; st.dirty = true; return; }
-      if (st.tab === 'search' && st.searchView === 'results') { st.searchView = 'hot'; st.dirty = true; ensureHot(false); return; }
+      if (st.tab === 'search' && st.searchView === 'results') {
+        st.searchView = 'hot';
+        st.searchInput = st.lists.search.keyword || st.searchInput || '';
+        st.dirty = true; ensureHot(false); scheduleSuggest(st.searchInput); return;
+      }
       if (st.tab !== 'popular') { switchTab('popular'); return; }
     }
 
@@ -823,13 +933,15 @@ mgu.run({
       else if (h.act === 'open-related') openRelated(h.bvid);
       else if (h.act === 'page') turnPage(h.delta);
       else if (h.act === 'danmaku') toggleDanmaku();
-      else if (h.act === 'search') {
-        const list = st.lists.search;
-        list.keyword = h.keyword; list.items = []; list.error = null; list.page = 0; list.apiPage = 0; list.done = false; list.at = 0;
-        st.searchView = 'results'; st.tab = 'search'; st.detail = null;
-        stopQr();
-        loadList('search', true);
-      } else if (h.act === 'refresh') refresh();
+      else if (h.act === 'search') runSearch(h.keyword);
+      else if (h.act === 'search-key') searchType(h.ch);
+      else if (h.act === 'search-space') searchType(' ');
+      else if (h.act === 'search-backspace') { if (st.searchInput) { st.searchInput = st.searchInput.slice(0, -1); st.dirty = true; scheduleSuggest(st.searchInput); } }
+      else if (h.act === 'search-clear') { st.searchInput = ''; st.dirty = true; scheduleSuggest(''); }
+      else if (h.act === 'search-submit') runSearch(st.searchInput);
+      else if (h.act === 'search-edit') openSearchInput();
+      else if (h.act === 'search-history-clear') { st.searchHistory = []; saveSearchHistory(st.searchHistory); st.dirty = true; }
+      else if (h.act === 'refresh') refresh();
       else if (h.act === 'back') back();
       else if (h.act === 'primary') primaryAction();
       else if (h.act === 'seek') seekBy(h.delta);

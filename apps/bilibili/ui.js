@@ -27,29 +27,57 @@ const TABS = [
 ];
 
 /* ---------- 布局 ---------- */
-const PAGE_SIZE = 6;
+const PAGE_SIZE = 9;      // 3 列 × 3 行
 const RAIL = { x: 0, y: 0, w: 80, h: H };
 const RAIL_BOX = TABS.map((t, i) => ({ x: 8, y: 8 + i * 58, w: 64, h: 56 }));
 const RAIL_REFRESH = { x: 8, y: 296, w: 64, h: 28, r: 14 };
 const RAIL_BACK = { x: 8, y: 330, w: 64, h: 28, r: 14 };
 const CONTENT = { x: 96, y: 0, w: 1488, h: H };
 const CENTER = CONTENT.x + CONTENT.w / 2;
-const LIST_GAP = 20;
-const LIST_COL_W = (CONTENT.w - LIST_GAP) / 2;
+const LIST_GAP = 21;
+const LIST_COL_W = (CONTENT.w - 2 * LIST_GAP) / 3;
 const LIST_ROW_STEP = 102;
 const CARD = { coverW: 152, coverH: 86 };
 const CARD_BOX = [];
 for (let i = 0; i < PAGE_SIZE; i++) {
   CARD_BOX.push({
-    x: CONTENT.x + (i % 2) * (LIST_COL_W + LIST_GAP), y: 8 + Math.floor(i / 2) * LIST_ROW_STEP,
+    x: CONTENT.x + (i % 3) * (LIST_COL_W + LIST_GAP), y: 8 + Math.floor(i / 3) * LIST_ROW_STEP,
     w: LIST_COL_W, h: CARD.coverH
   });
 }
 const PAGE_ARROW_L = { x: CENTER - 96, y: 332, w: 32, h: 26, r: 13 };
 const PAGE_ARROW_R = { x: CENTER + 64, y: 332, w: 32, h: 26, r: 13 };
+/* 搜索页（仿 BLBL）：顶部输入框，下面三栏：内置键盘 / 历史+联想 / 热搜 */
+const SEARCH_BAR = { x: CONTENT.x, y: 6, w: CONTENT.w, h: 42, r: 21 };
+const SEARCH_EDIT_BOX = { x: CONTENT.x, y: 330, w: 420, h: 32, r: 16 };
+const SEARCH_MAX = 60;
+const KEY = { x: CONTENT.x, y: 96, w: 600, h: 35, gap: 6, step: 40 };
+const KEY_COL_W = (KEY.w - 5 * KEY.gap) / 6;
+const KEY_ROWS = ['ABCDEF', 'GHIJKL', 'MNOPQR', 'STUVWX', 'YZ1234', '567890'];
+const KEYBOARD = [];
+KEY_ROWS.forEach((row, ri) => {
+  for (let ci = 0; ci < 6; ci++) {
+    KEYBOARD.push({ ch: row[ci], x: KEY.x + ci * (KEY_COL_W + KEY.gap), y: KEY.y + ri * KEY.step, w: KEY_COL_W, h: KEY.h, r: 12 });
+  }
+});
+const SEARCH_TOP_ACTIONS = [
+  { id: 'search-clear', label: '清空', act: 'search-clear' },
+  { id: 'search-backspace', label: '后退', act: 'search-backspace' },
+  { id: 'search-space', label: '空格', act: 'search-space' }
+];
+const ACTION_W = (KEY.w - 2 * KEY.gap) / 3;
+const SEARCH_ACTION_BOX = SEARCH_TOP_ACTIONS.map((a, i) => ({
+  id: a.id, label: a.label, act: a.act, x: KEY.x + i * (ACTION_W + KEY.gap), y: 56, w: ACTION_W, h: 34, r: 12
+}));
+const SEARCH_SUBMIT_BOX = { x: KEY.x, y: 338, w: KEY.w, h: 38, r: 12 };
+const SEARCH_HISTORY_CLEAR = { x: 720, y: 338, w: 420, h: 38, r: 12 };
+const SEARCH_MIDDLE_BOX = [];
+for (let i = 0; i < 8; i++) {
+  SEARCH_MIDDLE_BOX.push({ x: 720, y: 84 + i * 27, w: 420, h: 27 });
+}
 const HOT_BOX = [];
 for (let i = 0; i < 10; i++) {
-  HOT_BOX.push({ x: CONTENT.x + (i < 5 ? 0 : 752), y: 58 + (i % 5) * 58, w: 736, h: 44 });
+  HOT_BOX.push({ x: 1164, y: 84 + i * 27, w: 420, h: 27 });
 }
 const QR_BOX = { x: 1318, y: 36, w: 250, h: 250 };
 const PBOX = { x: 96, y: 8, w: 640, h: 360 };
@@ -352,23 +380,107 @@ function drawList(cv, st, list, label) {
   slice.forEach((v, i) => drawCard(cv, st, v, i, start + i));
   drawPager(cv, pageInfo(st));
   if (label === '搜索' && list.keyword) {
-    T(cv, fit(cv, '搜索「' + list.keyword + '」', 14, CENTER - CONTENT.x - 120), CONTENT.x, 350, 14, C.dim);
+    const box = SEARCH_EDIT_BOX, ty = box.y + 21;
+    cv.roundRect(box.x, box.y, box.w, box.h, box.r, '#181a21');
+    T(cv, fit(cv, '搜索「' + list.keyword + '」', 14, box.w - 92), box.x + 14, ty, 14, C.text);
+    T(cv, '修改', box.x + box.w - 14, ty, 12, C.accent2, { align: 'right' });
   }
 }
 
-/* ---------- 热搜 ---------- */
-function drawHot(cv, st) {
-  T(cv, '大家都在搜', CONTENT.x, 40, 20, C.text);
-  T(cv, '点击关键词查看视频', 1584, 40, 14, C.dim, { align: 'right' });
+/* ---------- 搜索首页：输入框 + 内置键盘 + 历史/联想 + 热搜 ---------- */
+/** BLBL 逻辑：历史里包含当前输入的词，加上服务端联想词，去重后显示。 */
+function searchMiddle(st) {
+  const q = String(st.searchInput || '').trim().toLowerCase();
+  const out = [], seen = Object.create(null);
+  const add = (s, history) => {
+    if (out.length >= 8) return;
+    s = String(s == null ? '' : s).trim();
+    if (!s) return;
+    const k = s.toLowerCase();
+    if (seen[k]) return;
+    seen[k] = true; out.push({ text: s, history: !!history });
+  };
+  (st.searchHistory || []).forEach((kw) => { if (!q || String(kw).toLowerCase().indexOf(q) >= 0) add(kw, true); });
+  const sg = st.suggest;
+  if (q && sg && String(sg.q || '').trim().toLowerCase() === q && sg.items) sg.items.forEach((kw) => add(kw, false));
+  return out;
+}
+
+function drawSearchHome(cv, st) {
+  const input = String(st.searchInput || '');
+  const q = input.trim();
+  const placeholder = st.searchDefault || '输入关键词（字母/数字），或点右侧热搜';
+
+  /* 输入框 */
+  cv.roundRect(SEARCH_BAR.x, SEARCH_BAR.y, SEARCH_BAR.w, SEARCH_BAR.h, SEARCH_BAR.r, '#16181f');
+  cv.strokeRoundRect(SEARCH_BAR.x + 0.5, SEARCH_BAR.y + 0.5, SEARCH_BAR.w - 1, SEARCH_BAR.h - 1, SEARCH_BAR.r, 1.2, input ? '#3a3e4d' : '#242731');
+  iconSearch(cv, SEARCH_BAR.x + 25, SEARCH_BAR.y + 21, C.dim);
+  const shown = fit(cv, input || placeholder, 17, SEARCH_BAR.w - (input ? 118 : 72));
+  T(cv, shown, SEARCH_BAR.x + 48, SEARCH_BAR.y + 27, 17, input ? C.text : C.dim);
+  if (input && shown === input) {
+    cv.fillRect(SEARCH_BAR.x + 48 + Wd(cv, shown, 17) + 2, SEARCH_BAR.y + 12, 2, 19, C.accent2);
+  }
+  if (input) {
+    cv.roundRect(SEARCH_BAR.x + SEARCH_BAR.w - 38, SEARCH_BAR.y + 10, 24, 24, 12, '#272b37');
+    T(cv, '×', SEARCH_BAR.x + SEARCH_BAR.w - 26, SEARCH_BAR.y + 27, 17, C.dim, { align: 'center' });
+  }
+
+  /* 左栏：操作按钮 + A-Z/0-9 键盘 + 底部整宽搜索键（BLBL 的顺序） */
+  SEARCH_ACTION_BOX.forEach((a) => {
+    cv.roundRect(a.x, a.y, a.w, a.h, a.r, '#1c1f27');
+    T(cv, a.label, a.x + a.w / 2, a.y + 23, 14, C.dim, { align: 'center' });
+  });
+  KEYBOARD.forEach((k) => {
+    cv.roundRect(k.x, k.y, k.w, k.h, k.r, '#1b1e26');
+    T(cv, k.ch, k.x + k.w / 2, k.y + 24, 18, C.text, { align: 'center', font: 'bold' });
+  });
+  cv.roundRect(SEARCH_SUBMIT_BOX.x, SEARCH_SUBMIT_BOX.y, SEARCH_SUBMIT_BOX.w, SEARCH_SUBMIT_BOX.h, SEARCH_SUBMIT_BOX.r, C.pink);
+  T(cv, '搜索', SEARCH_SUBMIT_BOX.x + SEARCH_SUBMIT_BOX.w / 2, SEARCH_SUBMIT_BOX.y + 26, 15, C.white, { align: 'center' });
+
+  /* 中栏：搜索历史 + 输入联想 */
+  cv.line(708, 56, 708, 376, 1, '#1b1d24');
+  cv.line(1152, 56, 1152, 376, 1, '#1b1d24');
+  T(cv, q ? '搜索联想' : '搜索历史', 720, 74, 14, C.dim);
+  const mid = searchMiddle(st);
+  if (mid.length) {
+    mid.forEach((row, i) => {
+      const r = SEARCH_MIDDLE_BOX[i];
+      cv.roundRect(r.x, r.y, r.w, r.h, 13, '#14161c');
+      if (row.history) {
+        T(cv, '历史', r.x + 12, r.y + 19, 12, C.accent2);
+        T(cv, fit(cv, row.text, 15, r.w - 66), r.x + 50, r.y + 19, 15, C.text);
+      } else {
+        iconSearch(cv, r.x + 15, r.y + 13, C.faint);
+        T(cv, fit(cv, row.text, 15, r.w - 54), r.x + 36, r.y + 19, 15, C.text);
+      }
+    });
+  } else if (q) {
+    const sg = st.suggest;
+    let msg = '按「搜索」直接搜索';
+    let col = C.dim;
+    if (sg && String(sg.q || '').trim().toLowerCase() === q.toLowerCase() && sg.loading) msg = '正在获取搜索联想…';
+    else if (sg && String(sg.q || '').trim().toLowerCase() === q.toLowerCase() && sg.error) { msg = '搜索联想获取失败'; col = C.amber; }
+    T(cv, msg, 720, 128, 15, col);
+  } else {
+    T(cv, '还没有搜索记录', 720, 128, 15, C.dim);
+  }
+  if (!q && (st.searchHistory || []).length) {
+    const b = SEARCH_HISTORY_CLEAR;
+    cv.roundRect(b.x, b.y, b.w, b.h, b.r, '#1b1e26');
+    T(cv, '清空搜索记录', b.x + b.w / 2, b.y + 25, 14, C.dim, { align: 'center' });
+  }
+
+  /* 右栏：热门搜索 */
+  T(cv, '热门搜索', 1164, 74, 14, C.dim);
   const hot = st.hot || {};
-  if (hot.loading && (!hot.items || !hot.items.length)) return drawState(cv, '正在加载…', '获取热搜');
-  if (hot.error && (!hot.items || !hot.items.length)) return drawError(cv, hot.error, '热搜加载失败');
-  if (!hot.items || !hot.items.length) return drawState(cv, '暂无热搜', '');
+  if (hot.loading && (!hot.items || !hot.items.length)) { T(cv, '正在加载热门搜索…', 1164, 128, 15, C.dim); return; }
+  if (hot.error && (!hot.items || !hot.items.length)) { T(cv, '热门搜索加载失败', 1164, 128, 15, C.amber); return; }
+  if (!hot.items || !hot.items.length) { T(cv, '暂无热门搜索', 1164, 128, 15, C.dim); return; }
   hot.items.slice(0, 10).forEach((item, i) => {
     const r = HOT_BOX[i];
-    cv.card(r.x, r.y, r.w, r.h, 14, [[0, '#191b22'], [1, '#121318']]);
-    T(cv, pad2(i + 1), r.x + 16, r.y + 29, 16, i < 3 ? C.accent2 : C.faint, { font: 'bold' });
-    T(cv, fit(cv, item.show || item.keyword, 16, r.w - 74), r.x + 52, r.y + 29, 16, C.text);
+    cv.roundRect(r.x, r.y, r.w, r.h, 13, '#14161c');
+    iconFlame(cv, r.x + 16, r.y + 15, i < 3 ? C.pink : C.faint, '#14161c');
+    T(cv, fit(cv, item.show || item.keyword, 15, r.w - 54), r.x + 36, r.y + 19, 15, C.text);
   });
 }
 
@@ -715,7 +827,7 @@ function draw(cv, st, now) {
   if (st.detail) drawDetail(cv, st, now);
   else if (st.tab === 'search') {
     if (st.searchView === 'results') drawList(cv, st, st.lists.search, '搜索');
-    else drawHot(cv, st);
+    else drawSearchHome(cv, st);
   } else if (st.tab === 'mine') drawMine(cv, st, now);
   else if (st.tab === 'ranking') drawList(cv, st, st.lists.ranking, '排行');
   else drawList(cv, st, st.lists.popular, '热门');
@@ -761,6 +873,38 @@ function listHits(list, key) {
     out.push({ key: 'page-prev', x: PAGE_ARROW_L.x, y: PAGE_ARROW_L.y, w: PAGE_ARROW_L.w, h: PAGE_ARROW_L.h, r: 13, act: 'page', delta: -1 });
     out.push({ key: 'page-next', x: PAGE_ARROW_R.x, y: PAGE_ARROW_R.y, w: PAGE_ARROW_R.w, h: PAGE_ARROW_R.h, r: 13, act: 'page', delta: 1 });
   }
+  if (key === 'search') {
+    out.push({ key: 'search-edit', x: SEARCH_EDIT_BOX.x, y: SEARCH_EDIT_BOX.y, w: SEARCH_EDIT_BOX.w, h: SEARCH_EDIT_BOX.h, r: 16, act: 'search-edit' });
+  }
+  return out;
+}
+
+function searchHits(st) {
+  const out = [];
+  if (st.searchInput) {
+    out.push({ key: 'search-bar-clear', x: SEARCH_BAR.x + SEARCH_BAR.w - 42, y: SEARCH_BAR.y + 6, w: 32, h: 32, r: 16, act: 'search-clear' });
+  }
+  KEYBOARD.forEach((k) => {
+    out.push({ key: 'search-key-' + k.ch, x: k.x, y: k.y, w: k.w, h: k.h, r: k.r, act: 'search-key', ch: k.ch });
+  });
+  SEARCH_ACTION_BOX.forEach((a) => {
+    out.push({ key: a.id, x: a.x, y: a.y, w: a.w, h: a.h, r: a.r, act: a.act });
+  });
+  out.push({ key: 'search-submit', x: SEARCH_SUBMIT_BOX.x, y: SEARCH_SUBMIT_BOX.y, w: SEARCH_SUBMIT_BOX.w, h: SEARCH_SUBMIT_BOX.h, r: SEARCH_SUBMIT_BOX.r, act: 'search-submit' });
+  searchMiddle(st).forEach((row, i) => {
+    const r = SEARCH_MIDDLE_BOX[i];
+    out.push({ key: 'search-middle-' + i, x: r.x, y: r.y, w: r.w, h: r.h, r: 13, act: 'search', keyword: row.text, history: row.history });
+  });
+  if (!String(st.searchInput || '').trim() && (st.searchHistory || []).length) {
+    out.push({ key: 'search-history-clear', x: SEARCH_HISTORY_CLEAR.x, y: SEARCH_HISTORY_CLEAR.y, w: SEARCH_HISTORY_CLEAR.w, h: SEARCH_HISTORY_CLEAR.h, r: 13, act: 'search-history-clear' });
+  }
+  const hot = st.hot || {};
+  if (hot.items && hot.items.length) {
+    hot.items.slice(0, 10).forEach((item, i) => {
+      const r = HOT_BOX[i];
+      out.push({ key: 'hot-' + i, x: r.x, y: r.y, w: r.w, h: r.h, r: 13, act: 'search', keyword: item.keyword });
+    });
+  }
   return out;
 }
 
@@ -795,14 +939,7 @@ function hits(st, now) {
   if (st.tab === 'popular' || st.tab === 'ranking') return out.concat(listHits(st.lists[st.tab], st.tab));
   if (st.tab === 'search') {
     if (st.searchView === 'results') return out.concat(listHits(st.lists.search, 'search'));
-    const hot = st.hot || {};
-    if (hot.items && hot.items.length) {
-      hot.items.slice(0, 10).forEach((item, i) => {
-        const r = HOT_BOX[i];
-        out.push({ key: 'hot-' + i, x: r.x, y: r.y, w: r.w, h: r.h, r: 14, act: 'search', keyword: item.keyword });
-      });
-    } else if (hot.error) out.push({ key: 'retry-hot', x: 500, y: 120, w: 600, h: 140, r: 20, act: 'refresh' });
-    return out;
+    return out.concat(searchHits(st));
   }
   if (st.tab === 'mine') {
     const L = st.login || {};
@@ -815,6 +952,8 @@ function hits(st, now) {
 module.exports = {
   W: W, H: H, C: C, TABS: TABS, PAGE_SIZE: PAGE_SIZE, RAIL: RAIL, RAIL_BOX: RAIL_BOX, RAIL_REFRESH: RAIL_REFRESH, RAIL_BACK: RAIL_BACK,
   CONTENT: CONTENT, CENTER: CENTER, CARD: CARD, CARD_BOX: CARD_BOX, HOT_BOX: HOT_BOX, QR_BOX: QR_BOX,
+  SEARCH_BAR: SEARCH_BAR, SEARCH_EDIT_BOX: SEARCH_EDIT_BOX, KEYBOARD: KEYBOARD, SEARCH_ACTION_BOX: SEARCH_ACTION_BOX,
+  SEARCH_SUBMIT_BOX: SEARCH_SUBMIT_BOX, SEARCH_MIDDLE_BOX: SEARCH_MIDDLE_BOX, SEARCH_HISTORY_CLEAR: SEARCH_HISTORY_CLEAR,
   PBOX: PBOX, IX: IX, IW: IW, RIX: RIX, RIW: RIW, PRIMARY_BOX: PRIMARY_BOX, SEEK_M15_BOX: SEEK_M15_BOX, SEEK_P15_BOX: SEEK_P15_BOX,
   DANMAKU_BOX: DANMAKU_BOX, REC_BOX: REC_BOX, LOGOUT_BOX: LOGOUT_BOX, PAGE_ARROW_L: PAGE_ARROW_L, PAGE_ARROW_R: PAGE_ARROW_R,
   playbackFor: playbackFor, primaryLabel: primaryLabel, visibleCovers: visibleCovers, playPosition: playPosition,

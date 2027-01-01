@@ -19,7 +19,7 @@ const MAX_STREAMS = 2;
 const MAX_CACHE = 12;
 const RETRY_MS = 60000;
 const SLOT_BASE = 201;
-const MAX_SLOTS = 8;      // 列表 6 张 + 详情页当前视频与后续推荐
+const MAX_SLOTS = 9;      // 列表 9 张（3×3）；详情页当前视频与 4 条推荐共用这些槽位
 
 function coverUrl(pic) {
   const u = String(pic || '');

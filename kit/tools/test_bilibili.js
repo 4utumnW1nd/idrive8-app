@@ -86,6 +86,10 @@ function blankState() {
     },
     hot: { items: fixtures.hot, loading: false, error: null, at: NOW },
     searchView: 'hot',
+    searchInput: '',
+    searchHistory: [],
+    searchDefault: fixtures.searchDefault,
+    suggest: { q: '', items: [], loading: false, error: null },
     detail: null,
     related: { bvid: '', items: [], loading: false, error: null },
     danmaku: { bvid: '', cid: 0, items: [], loading: false, error: null },
@@ -182,11 +186,11 @@ function hasLabel(r, text) { return r.labels.some((x) => x.indexOf(text) >= 0); 
 let r = render('hot', stateWith({}));
 assert(r.hits.some((h) => h.key === 'hero-popular'), '热门页缺少第一张封面卡片');
 assert(r.labels.join('').indexOf(fixtures.popular[0].title) >= 0, '热门页缺少第一条标题');
-assert.strictEqual(r.images, 6, '热门页应绘制 6 张真实封面（2 列 × 3 行）');
-assert(r.labels.includes('1 / 4'), '热门页应显示第 1 / 4 组页码');
+assert.strictEqual(r.images, 9, '热门页应绘制 9 张真实封面（3 列 × 3 行）');
+assert(r.labels.includes('1 / 3'), '热门页应显示第 1 / 3 组页码（20 条 / 每页 9 条）');
 assert(r.hits.some((h) => h.act === 'open' && h.index === 0), '第一张卡片没有打开目标');
 assert(r.hits.some((h) => h.act === 'tab' && h.tab === 'ranking'), '缺少排行标签目标');
-assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 6, '每页应显示 6 个视频');
+assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 9, '每页应显示 9 个视频');
 assert(r.hits.some((h) => h.key === 'page-prev') && r.hits.some((h) => h.key === 'page-next'), '缺少翻页目标');
 assert(r.chrome && r.chrome.tabs && r.chrome.tabs.tabs.join(',') === '热门,排行,搜索,我的' && r.chrome.tabs.sel === 0,
   '顶部标签应交给 Kit 顶栏绘制: ' + JSON.stringify(r.chrome));
@@ -195,11 +199,34 @@ assert(r.chrome && r.chrome.tabs && r.chrome.tabs.tabs.join(',') === '热门,排
 r = render('ranking', stateWith({ tab: 'ranking' }));
 assert(r.hits.some((h) => h.key === 'hero-ranking'), '排行页缺少第一张封面卡片');
 
-/* ---------- 热搜 ---------- */
-r = render('search-hot', stateWith({ tab: 'search', searchView: 'hot' }));
-assert(r.labels.includes('大家都在搜'));
+/* ---------- 搜索首页：输入框 + 内置键盘 + 历史/联想 + 热搜 ---------- */
+const searchHomeState = stateWith({
+  tab: 'search', searchView: 'hot', searchInput: 'tech', searchHistory: ['hello', '原神'],
+  suggest: { q: 'tech', items: fixtures.suggest.items.slice(0, 8), loading: false, error: null }
+});
+r = render('search', searchHomeState);
+assert(r.labels.includes('热门搜索'));
+assert(r.labels.includes('搜索联想'));
+assert(r.labels.includes('tech'), '搜索框应显示当前输入');
+assert(r.labels.includes(fixtures.suggest.items[0]), '输入联想词没有显示');
 assert(r.labels.includes(fixtures.hot[0].show));
-assert.strictEqual(r.hits.filter((h) => h.act === 'search').length, 10);
+assert.strictEqual(r.hits.filter((h) => h.key.indexOf('hot-') === 0).length, 10, '热门搜索应有 10 个点击目标');
+assert(r.hits.some((h) => h.key === 'search-key-A' && h.ch === 'A'), '搜索页缺少字母键盘');
+assert(r.hits.some((h) => h.key === 'search-backspace') && r.hits.some((h) => h.key === 'search-submit'), '搜索页缺少退格/搜索键');
+assert(r.hits.some((h) => h.key === 'search-clear') && r.hits.some((h) => h.key === 'search-bar-clear'), '搜索页缺少清空键');
+assert(r.hits.some((h) => h.key === 'search-middle-0' && h.keyword === fixtures.suggest.items[0]), '搜索联想词缺少点击目标');
+const historyHits = ui.hits(stateWith({
+  tab: 'search', searchView: 'hot', searchInput: '', searchHistory: ['hello', '原神']
+}), NOW);
+assert(historyHits.some((h) => h.key === 'search-middle-0' && h.act === 'search' && h.keyword === 'hello'), '历史记录缺少点击目标');
+assert(historyHits.some((h) => h.key === 'search-middle-1' && h.keyword === '原神'), '历史记录顺序不对');
+assert(historyHits.some((h) => h.key === 'search-history-clear'), '历史记录缺少清空按钮');
+r = render('search-history', stateWith({
+  tab: 'search', searchView: 'hot', searchInput: '', searchHistory: ['科技', '原神', '汽车']
+}));
+assert(r.labels.includes('清空搜索记录') && r.labels.includes('原神'), '搜索历史页缺少记录或清空按钮');
+assert(r.labels.includes(fixtures.searchDefault), '输入为空时应显示服务端默认提示词');
+assert(r.hits.some((h) => h.key === 'search-middle-2' && h.keyword === '汽车'), '搜索历史页缺少点击目标');
 
 /* ---------- 搜索结果 ---------- */
 const searchState = stateWith({ tab: 'search', searchView: 'results' });
@@ -208,6 +235,7 @@ r = render('search-results', searchState);
 assert(hasLabel(r, '搜索「' + fixtures.search.keyword + '」'));
 assert(r.hits.some((h) => h.key === 'hero-search'));
 assert(r.hits.some((h) => h.act === 'open'));
+assert(r.hits.some((h) => h.key === 'search-edit'), '搜索结果页缺少修改关键词入口');
 
 /* ---------- 详情：未播放 ---------- */
 r = render('detail', detailState);
@@ -366,6 +394,29 @@ async function testCookiePersistence() {
   } finally {
     dirs.forEach((d) => { try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) { /* ignore */ } });
   }
+}
+
+/* ---------- 搜索默认词与联想接口的参数/解析（对照 BLBL 的 SearchApi） ---------- */
+async function testSearchApi() {
+  const Bili = app('bili.js');
+  const c = Object.create(Bili.BiliClient.prototype);
+  let seen = null;
+  c._call = (host, path, params) => {
+    seen = { host: host, path: path, params: params };
+    return Promise.resolve({ result: { tag: [{ value: 'techone' }, { value: 'techtwo' }, { value: 'techone' }, { value: '' }] } });
+  };
+  const sug = await c.suggest('Tech');
+  assert(seen && seen.host === 's.search.bilibili.com' && seen.path === '/main/suggest', '联想接口地址不对: ' + JSON.stringify(seen));
+  assert.strictEqual(seen.params.term, 'tech', '联想词应转为小写');
+  assert.strictEqual(seen.params.suggest_type, 'accurate'); assert.strictEqual(seen.params.sub_type, 'tag');
+  assert.deepStrictEqual(sug, ['techone', 'techtwo'], '联想词解析/去重/去空不对: ' + JSON.stringify(sug));
+  c._session = async () => {};
+  c._signed = async (path, params) => {
+    assert.strictEqual(path, '/x/web-interface/wbi/search/default');
+    assert.deepStrictEqual(params, {});
+    return { data: { show_name: '默认热搜' } };
+  };
+  assert.strictEqual(await c.searchDefault(), '默认热搜', '默认提示词解析不对');
 }
 
 /* ---------- 封面：下载地址、解码、槽位发布与失败回退 ---------- */
@@ -635,6 +686,8 @@ async function testStateMachine() {
     async popular(pn) { calls.push('popular:' + pn); return pn === 1 ? fixtures.popular : []; },
     async ranking() { calls.push('ranking'); return fixtures.ranking; },
     async hotSearch() { calls.push('hot'); return fixtures.hot; },
+    async searchDefault() { calls.push('search-default'); return fixtures.searchDefault; },
+    async suggest(term) { calls.push('suggest:' + term); return fixtures.suggest.items; },
     async search(kw, page) { calls.push('search:' + kw + ':' + page); return page === 1 ? fixtures.search.items : []; },
     async view(bvid) {
       calls.push('view:' + bvid);
@@ -690,8 +743,9 @@ async function testStateMachine() {
     set(k, v) { this.values[k] = v; const ls = this._listeners || []; ls.forEach((fn) => fn(k, v)); },
     onChange(fn) { (this._listeners = this._listeners || []).push(fn); }
   };
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-state-'));
   const ctx = {
-    log: log, settings: settings, dataDir: os.tmpdir(),
+    log: log, settings: settings, dataDir: stateRoot,
     ui: { onClick: (id, fn) => { handlers[id] = fn; }, image: () => Promise.resolve() },
     canvas: (w, h) => {
       const cv = new Canvas(w, h);
@@ -739,9 +793,40 @@ async function testStateMachine() {
     handlers.BTN_TAB(); await flush(); await frame();
     assert(calls.includes('hot'), '切换到搜索页没有取热搜');
     assert(key('hot-0'), '热搜目标缺失');
+
+    // 内置键盘：输入、退格、提交；结果页可回到输入页修改，历史记录可再次搜索。
+    assert(key('search-key-A') && key('search-backspace') && key('search-submit'), '搜索页缺少键盘目标');
+    await press('search-key-A');
+    await press('search-key-B');
+    assert(lastLabels.includes('AB'), '键盘输入没有显示在搜索框');
+    await press('search-backspace');
+    assert(!lastLabels.includes('AB'), '退格没有删掉最后一个字符');
+    await press('search-submit');
+    assert(calls.includes('search:A:1'), '键盘输入提交后没有发起搜索');
+    assert(key('search-edit'), '搜索结果页缺少修改关键词入口');
+    await press('search-edit');
+    assert(key('search-key-A') && key('hot-0'), '修改关键词没有回到搜索输入页');
+    assert(key('search-middle-0'), '修改关键词后没有显示历史匹配');
+    await press('search-middle-0');
+    assert(calls.filter((c) => c === 'search:A:1').length >= 2, '点击历史匹配没有再次发起搜索');
+    assert(key('search-edit'));
+    await press('search-edit');
+    assert(key('search-key-A'), '从历史匹配再次搜索后没有回到输入页');
+    await press('search-clear');
+    assert(key('search-history-clear'), '清空输入后应显示清空历史按钮');
+    // 输入为空时按搜索：使用服务端默认提示词（BLBL 的 effectiveKeyword 逻辑）。
+    await press('search-submit');
+    assert(calls.includes('search:' + fixtures.searchDefault + ':1'), '空输入没有使用默认提示词搜索');
+    await press('search-edit');
+    assert(key('search-key-A'));
+    await press('search-clear');
+
     await press('hot-1');
     assert(calls.some((c) => c.indexOf('search:' + fixtures.hot[1].keyword + ':1') === 0), '点击热搜没有发起搜索');
     assert(key('hero-search'), '搜索结果页未显示');
+    const histFile = path.join(stateRoot, 'bilibili_search_history.json');
+    const histSaved = JSON.parse(fs.readFileSync(histFile, 'utf8'));
+    assert(histSaved.items[0] === fixtures.hot[1].keyword && histSaved.items.indexOf('A') >= 0, '搜索历史没有写入 dataDir: ' + JSON.stringify(histSaved));
 
     // 打开详情
     await press('hero-search');
@@ -875,10 +960,10 @@ async function testStateMachine() {
     handlers.BTN_BACK(); await flush(); await frame();
     assert(key('hero-popular'), '热搜按返回应回到热门');
 
-    // 热门翻页：每页 6 条，第 2 组的第一条应是 fixtures.popular[6]
+    // 热门翻页：每页 9 条，第 2 组的第一条应是 fixtures.popular[9]
     handlers.BTN_NEXT(); await flush(); await frame();
     await press('hero-popular');
-    assert(calls.includes('view:' + fixtures.popular[6].bvid), '翻页后打开的不是 [6]');
+    assert(calls.includes('view:' + fixtures.popular[9].bvid), '翻页后打开的不是 [9]');
     handlers.BTN_BACK(); await flush(); await frame();
     for (let i = 0; i < 3; i++) { handlers.BTN_NEXT(); await flush(); await frame(); }
     handlers.BTN_NEXT(); await flush(8); await frame();
@@ -916,6 +1001,7 @@ async function testStateMachine() {
     global.setTimeout = realSetTimeout;
     global.clearTimeout = realClearTimeout;
     Module._load = origLoad;
+    try { fs.rmSync(stateRoot, { recursive: true, force: true }); } catch (e) { /* ignore */ }
   }
 }
 
@@ -1089,7 +1175,7 @@ if (process.argv.includes('--daemon-only')) {
     process.exitCode = missing.size ? 1 : 0;
   }).catch((e) => { console.error(e && e.stack || e); process.exitCode = 1; });
 } else {
-  testCdnProxy().then(() => testCovers()).then(() => testCookiePersistence()).then(() => testNativeImages()).then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
+  testCdnProxy().then(() => testCovers()).then(() => testCookiePersistence()).then(() => testSearchApi()).then(() => testNativeImages()).then(() => testStateMachine()).then(() => testPlayerDaemon()).then(() => {
     if (missing.size) {
       console.log('MISSING GLYPHS: ' + Array.from(missing.entries()).map((x) => x[0] + 'x' + x[1]).join(' '));
       process.exitCode = 1;

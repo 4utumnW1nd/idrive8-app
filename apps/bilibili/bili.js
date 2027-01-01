@@ -395,6 +395,29 @@ class BiliClient {
     return ((j.data && j.data.result) || []).map(normVideo).filter((v) => v.bvid);
   }
 
+  /** 搜索页默认提示词（BLBL 同款 `/wbi/search/default`）。 */
+  async searchDefault() {
+    await this._session();
+    const j = await this._signed('/x/web-interface/wbi/search/default', {}, { referer: 'https://search.bilibili.com/' });
+    return String(j.data && j.data.show_name || '').trim();
+  }
+
+  /** 输入联想（BLBL 同款 s.search.bilibili.com/main/suggest，建议由调用方做 200ms 防抖）。 */
+  async suggest(term) {
+    const t = String(term == null ? '' : term).trim();
+    if (!t) return [];
+    const j = await this._call('s.search.bilibili.com', '/main/suggest', {
+      term: t.toLowerCase(), main_ver: 'v1', func: 'suggest', suggest_type: 'accurate', sub_type: 'tag'
+    }, { referer: 'https://search.bilibili.com/' });
+    const tags = (j.result && j.result.tag) || [];
+    const out = [];
+    tags.forEach((x) => {
+      const v = String(x && x.value || '').trim();
+      if (v && out.indexOf(v) < 0) out.push(v);
+    });
+    return out.slice(0, 10);
+  }
+
   /** 视频详情，补全简介、cid、分P 等信息。 */
   async view(bvid) {
     await this._session();

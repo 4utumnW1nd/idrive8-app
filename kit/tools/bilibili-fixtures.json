@@ -4913,5 +4913,21 @@
    "color": 16777215,
    "text": "金铂天地"
   }
- ]
+ ],
+ "searchDefault": "2027跨年晚会",
+ "suggest": {
+  "term": "tech",
+  "items": [
+   "technology",
+   "techideas",
+   "technodream",
+   "techspot",
+   "technics",
+   "technocolor",
+   "techflow",
+   "technoblade",
+   "technicianshigh",
+   "tech house"
+  ]
+ }
 }
