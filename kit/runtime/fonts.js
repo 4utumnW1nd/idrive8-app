@@ -28,7 +28,7 @@ function get(name, size, text) {
     // 共用补充图集，避免每个数字字号重复存放字形。
     if (text && /[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7ff]/.test(text)) name = 'korean';
     else if (text && /[\u3000-\u9fff\uff00-\uffef]/.test(text)) name = 'cjk';
-    else if (text && /[\u0400-\u04ff]/.test(text)) name = 'cyrillic';
+    else if (text && /[\u0400-\u04ff]/.test(text)) name = family('cyrillic') ? 'cyrillic' : (family('cjk') ? 'cjk' : 'label');
     const fam = family(name) || family('label');
     if (!fam) return null;
     let best = null;

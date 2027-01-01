@@ -7,6 +7,7 @@ idrive8-app 是一个通过 MGU Store 分发的宝马 iDrive 车机应用合集�
 | 应用 | 简介 | 文档 |
 |---|---|---|
 | 模拟声浪（Sound Drive） | 根据车辆转速和负载实时生成发动机声浪，支持多种声浪、收油回火和升挡放炮。 | [模拟声浪 README](apps/iconix_sounds/README.md) |
+| 哔哩哔哩（开发中） | 浏览 B 站热门、排行和热搜，扫码登录，停车时播放视频；播放器需 Bilibili Player 工具。 | [哔哩哔哩 README](apps/bilibili/README.md) |
 
 ## 安装与更新
 

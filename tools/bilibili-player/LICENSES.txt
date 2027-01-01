@@ -1,0 +1,23 @@
+bilibili-player (biliplay.py, biliplay.sh, test helpers)
+    Part of this repository (idrive8-app), MIT License.
+
+alsa_play.py
+    Copied from this repository's tools/iconix-audiod/alsa_play.py (MIT License).
+    It opens ALSA devices through ctypes (libasound.so.2) and plays S16LE PCM from stdin.
+
+ffmpeg 7.1.5 (the bundled `ffmpeg` executable)
+    License: LGPL-2.1-or-later, https://ffmpeg.org/
+    Source: https://ffmpeg.org/releases/ffmpeg-7.1.5.tar.xz
+    The binary was published with the community tool drake1804-ytplay 0.1.16 in the
+    AQ_MGU catalog (tools/_released/drake1804-ytplay/files/ffmpeg), built with FFmpeg
+    7.1.5 using its docker/build_ffmpeg.sh configuration line.
+    x86-64 Linux, static, 7,560,440 bytes,
+    sha256 84cfdce824a07dc575697d1462a7fe64433d4ba0f791e87837366e6de6a24655
+
+OpenSSL 1.1.1 (linked into the ffmpeg executable)
+    License: OpenSSL License (see https://www.openssl.org/source/license-1.1.1.txt),
+    from Ubuntu 18.04's libssl-dev.
+
+Only the parts above are shipped by this tool. The other programs listed in the
+upstream drake1804-ytplay notice (ytplay, QuickJS, yt-dlp, Python) are not part of
+bilibili-player.

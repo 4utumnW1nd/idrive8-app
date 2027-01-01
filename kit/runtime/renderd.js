@@ -13,7 +13,8 @@ const rec = require('./record');
 const SOCKETS = process.env.MGU_RENDERD_SOCKET ? [process.env.MGU_RENDERD_SOCKET] : ['/run/mgu-renderd/renderd.sock', '/run/mgu-render/render.sock'];
 const SOCKET = SOCKETS[0];
 const isSocket = (p) => { try { return fs.statSync(p).isSocket(); } catch (e) { return false; } };
-const M = { HELLO: 1, PLACE: 2, SHOW: 3, ATLAS: 4, RAMP: 5, LAYER: 6, FRAME: 7, DROP_LAYER: 8, IMAGE: 9, GRAB: 10 };
+const M = { HELLO: 1, PLACE: 2, SHOW: 3, ATLAS: 4, RAMP: 5, LAYER: 6, FRAME: 7, DROP_LAYER: 8, IMAGE: 9, GRAB: 10,
+    VIDEO: 13, DROP_VIDEO: 14 };
 const E = { READY: 101, TICK: 102, ERROR: 103, STATS: 104, CCU: 105 };
 // mgu-render 和 IterioDev mgu-renderd 的触摸协议，9 为 CLAIM，105 为 TOUCH，106 为 CLOSED。
 const CLAIM = 9, TOUCH = 105, CLOSED = 106;
@@ -44,7 +45,8 @@ class RenderClient extends EventEmitter {
         this.placement = null;
         this.visible = false;
         this.inbuf = Buffer.alloc(0);
-        this.sent = { atlas: new Set(), ramp: new Set(), layer: new Set(), image: new Map() };
+        this.sent = { atlas: new Set(), ramp: new Set(), layer: new Set(), image: new Map(), video: new Set() };
+        this.videos = new Map();     // 视频标识 -> /dev/shm/mgu-video-<名称>，连接建立后发给渲染器。
         this.stats = null;
         this.waiting = false;        // 已提交一帧，尚未收到下一次 tick。
         this.retry = null;
@@ -160,7 +162,7 @@ class RenderClient extends EventEmitter {
         if (this.sock) this.sock.destroy();
         if (this.fd !== null) { fs.closeSync(this.fd); this.fd = null; }
     }
-    _reset() { this.sent.atlas.clear(); this.sent.ramp.clear(); this.sent.layer.clear(); this.sent.image.clear(); this.waiting = false; }
+    _reset() { this.sent.atlas.clear(); this.sent.ramp.clear(); this.sent.layer.clear(); this.sent.image.clear(); this.sent.video.clear(); this.waiting = false; }
     _write(b) {
         if (this.fd !== null) { fs.writeSync(this.fd, b); return true; }
         return this.sock && this.connected ? this.sock.write(b) : false;
@@ -193,7 +195,7 @@ class RenderClient extends EventEmitter {
             if (type === X.READY && p.length >= 12) {
                 const caps = p.readUInt32LE(8);
                 this.native = true;
-                this.info = { touch: !!(caps & 1), controller: !!(caps & 2), frontGate: !!(caps & 4) };
+                this.info = { touch: !!(caps & 1), controller: !!(caps & 2), frontGate: !!(caps & 4), video: !!(caps & 16) };
                 // 嵌入区域之后报告 HMI 留给应用的区域，单位为屏幕像素。
                 this.area = p.length >= 44 ? { x: p.readInt32LE(28), y: p.readInt32LE(32), w: p.readInt32LE(36), h: p.readInt32LE(40) } : null;
             } else if (type === E.READY) {
@@ -203,6 +205,7 @@ class RenderClient extends EventEmitter {
                 this.log.info('renderd: connected, screen ' + this.screen.w + 'x' + this.screen.h +
                     (this.native ? ', mgu-render/1 ' + JSON.stringify(this.info) : this.opts.native ? ', upstream dialect (no mgu-render/1)' : ''));
                 if (this.native) this._write(this._u32msg(X.MODE, [X_MODE_LAYER]));
+                if (this.native) this._sendVideos();
                 else if (this.grabbing && this.opts.native) this._write(this._u32msg(M.GRAB, [1]));
                 this.emit('ready', this.screen);
                 // ready 中设置位置后再发送 SHOW。先显示后定位或先显示后发 X_MODE，可能使开机后第一个应用显示空白。
@@ -292,6 +295,29 @@ class RenderClient extends EventEmitter {
         if (r.ramps) r.ramps.forEach((id) => this._ensureRamp(id));
         if (r.layersUsed || r.sublayers) (r.layersUsed || r.sublayers).forEach((id) => this._ensureLayer(id));
         if (r.images) r.images.forEach((id) => this._ensureImage(id));
+        if (r.videos) r.videos.forEach((id) => this._ensureVideo(id));
+    }
+    /** 为视频标识登记帧文件（/dev/shm/mgu-video-<名称>）。传 null 取消登记。 */
+    video(id, file) {
+        if (!file) {
+            if (this.videos.delete(id) && this.ready && this.native && this.info && this.info.video) this._write(this._u32msg(M.DROP_VIDEO, [id]));
+            return;
+        }
+        this.videos.set(id, file);
+        if (this.ready && this.native) this._ensureVideo(id);
+    }
+    _sendVideos() { this.videos.forEach((file, id) => this._ensureVideo(id)); }
+    /** 向 mgu-render 声明视频帧文件；渲染器不报告视频能力时不发送，应用层会提示升级。 */
+    _ensureVideo(id) {
+        if (this.sent.video.has(id)) return;
+        if (!this.native || !this.info || !this.info.video) {
+            if (this.native && !this.vidWarned) { this.vidWarned = true; this.log.warn('renderd: the renderer has no video support (mgu-render >= 0.4.0 needed)'); }
+            return;
+        }
+        const file = this.videos.get(id);
+        if (!file) return;
+        this._write(msg(M.VIDEO, Buffer.concat([words(new Uint32Array([id])), Buffer.from(file)])));
+        this.sent.video.add(id);
     }
     /** 当前连接缺少图像的最新版本时上传。 */
     _ensureImage(id) {

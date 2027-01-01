@@ -1,0 +1,107 @@
+{
+  "id": "bilibili",
+  "title": "哔哩哔哩",
+  "description": "浏览 B 站热门、排行榜和热搜，扫码登录账号，停车时播放视频。需安装 Bilibili Player 组件。",
+  "storeLanguage": "zh-CN",
+  "version": "0.2.0",
+  "vendor": "custom",
+  "loggingId": "BILI",
+  "mguHmi": ["ID8"],
+  "internet": true,
+  "requires": {
+    "bilibili-player": "0.1.0"
+  },
+  "signals": {
+    "de.bmw.infotainment.vehicle.Vehicle2": {
+      "statusCarSpeed2": "rs"
+    },
+    "org.genivi.am.commandinterface.CommandControl": {
+      "_instances": "1",
+      "_methods": ["connect", "disconnect", "getListMainConnections"],
+      "_optional": "BMW 音频管理器叠加通道：把播放器声音接到扬声器"
+    }
+  },
+  "cpuLimit": 50,
+  "memoryKB": 262144,
+  "maxDiskUsage": 10485760,
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "哔哩哔哩",
+      "buttons": [
+        ["BTN_NEXT", "下一组"],
+        ["BTN_REFRESH", "刷新"],
+        ["BTN_BACK", "返回"],
+        ["BTN_TAB", "切换栏目"],
+        ["BTN_SETTINGS", "设置"]
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "quality",
+      "label": "视频清晰度",
+      "type": "choice",
+      "default": "480",
+      "options": [
+        ["480", "480P（省资源）"],
+        ["720", "720P（需登录）"],
+        ["1080", "1080P（需大会员）"]
+      ]
+    },
+    {
+      "key": "fps",
+      "label": "播放帧率",
+      "type": "choice",
+      "default": "24",
+      "options": [
+        ["15", "15 帧（最省资源）"],
+        ["24", "24 帧（推荐）"],
+        ["30", "30 帧"]
+      ]
+    },
+    {
+      "key": "audio",
+      "label": "音频输出",
+      "type": "choice",
+      "default": "overlay",
+      "options": [
+        ["overlay", "叠加通道（24 kHz 单声道）"],
+        ["off", "关闭（仅画面）"]
+      ]
+    },
+    {
+      "key": "theme",
+      "label": "配色",
+      "type": "choice",
+      "default": "bilibili",
+      "options": [
+        ["bilibili", "哔哩哔哩粉"],
+        ["m_tricolour", "M Tricolour"],
+        ["ice", "霜白"],
+        ["amber", "夜琥珀"]
+      ]
+    },
+    {
+      "key": "layout",
+      "label": "画面布局",
+      "type": "choice",
+      "default": "full",
+      "options": [
+        ["full", "全屏"],
+        ["standard", "标准"]
+      ]
+    },
+    {
+      "key": "renderer",
+      "label": "渲染方式",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "自动（GPU）"],
+        ["software", "软件"]
+      ]
+    }
+  ]
+}

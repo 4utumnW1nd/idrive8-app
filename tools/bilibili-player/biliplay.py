@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""bilibili-player：为车机上的哔哩哔哩应用解码 B 站视频并交给 mgu-render 显示。
+
+由 MGU Store 以 root 工具安装（systemd 服务 bilibili-player.service），运行在 mgu-python 下。
+职责：
+  - 控制 Socket（默认 /run/bilibili-player/ctl.sock，0666）：一行一个 JSON 请求与响应；
+  - 视频：ffmpeg 解码为 rawvideo I420，按 fps 节奏写入 /dev/shm/mgu-video-bili
+    （mgu-render 视频协议：64 字节头 + 3 个槽的 I420 环形缓冲）；
+  - 音频：另一个 ffmpeg 解码为 S16LE，经 alsa_play.py 写入 plug:smartx:<叠加通道>；
+    是否把该通道接到扬声器由应用的 audio_route.js 通过音频管理器完成；
+  - 暂停/继续用停止读取 + SIGSTOP/SIGCONT；跳转通过重新启动带 -ss 的 ffmpeg 实现。
+
+请求：
+  {"op":"ping"} / {"op":"status"}
+  {"op":"play","id":"...","videoUrl":"...","audioUrl":"...","headers":{"Referer":"...","User-Agent":"..."},
+   "audioDevice":"smartx:Media_Overlay_Converter_Source_CF_24_MONO" 或 "off",
+   "decodeWidth":854,"decodeHeight":480,"fps":24,"duration":405,"startAt":0}
+  {"op":"pause"} / {"op":"resume"} / {"op":"seek","to":12.5} / {"op":"stop"}
+
+为了在没有车机的电脑上测试，支持 --tcp 127.0.0.1:端口、--frame 临时文件与 --ffmpeg 自定义命令；
+这些选项只用于测试，服务单元不使用。
+"""
+import argparse
+import asyncio
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import struct
+import sys
+import time
+
+VERSION = '0.1.0'
+MAGIC = 0x4656474D          # 'MGVF'
+NSLOT = 3
+HDR = 64
+MAX_FRAME_BYTES = 12 * 1024 * 1024
+
+
+def log(msg):
+    sys.stdout.write('%s bilibili-player: %s\n' % (time.strftime('%Y-%m-%dT%H:%M:%S'), msg))
+    sys.stdout.flush()
+
+
+def resolve_device(dev):
+    """smartx:<名称> 解析为 plug:smartx:<实际通道>，与 iconix-audiod 的 engine.resolveSmartx 一致。"""
+    if not dev or dev == 'off':
+        return None
+    if dev.startswith('smartx:'):
+        want = dev[7:]
+        names = []
+        try:
+            for n in os.listdir('/dev/shm'):
+                m = re.match(r'^smartx_(.+)_p_connection$', n)
+                if m:
+                    names.append(m.group(1))
+        except OSError:
+            pass
+        hit = want if want in names else None
+        if not hit:
+            base = re.sub(r'_CF_\d+.*$', '', want)
+            hit = next((n for n in sorted(names) if n == base or n.startswith(base + '_')), None)
+        if not hit:
+            hit = want
+        return 'plug:smartx:' + hit
+    return dev
+
+
+def audio_format(dev):
+    """返回 ALSA 输出的 (采样率, 声道数)。叠加通道为 24 kHz 单声道；其他设备按 48 kHz 双声道。"""
+    if not dev:
+        return None
+    if 'smartx:' in dev:
+        m = re.search(r'_CF_(\d+)', dev)
+        rate = int(m.group(1)) * 1000 if m else 48000
+        return rate, (1 if 'MONO' in dev.upper() else 2)
+    return 48000, 2
+
+
+class FrameWriter:
+    """mgu-render 视频帧文件：64 字节头，随后 NSLOT 个 w*h*3/2 的 I420 帧。"""
+
+    def __init__(self, path, w, h):
+        self.path = path
+        self.w = w
+        self.h = h
+        self.fsize = w * h * 3 // 2
+        self.seq = 0
+        self.slot = NSLOT - 1
+        # Windows 的 os.open 默认是文本模式（会把 0x0A 写成 0D 0A），必须加 O_BINARY 才能按协议写二进制帧。
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o644)
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
+        # magic, version, w, h, seq, slot, nslot, matrix(1=BT.709), range(0=limited), 7 个保留字
+        header = struct.pack('<16I', MAGIC, 1, w, h, 0, self.slot, NSLOT, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        os.write(self.fd, header)
+        os.ftruncate(self.fd, HDR + NSLOT * self.fsize)
+
+    def write(self, data):
+        if len(data) != self.fsize:
+            raise ValueError('frame size %d, expected %d' % (len(data), self.fsize))
+        self.slot = (self.slot + 1) % NSLOT
+        os.lseek(self.fd, HDR + self.slot * self.fsize, os.SEEK_SET)
+        os.write(self.fd, data)
+        # 协议要求：先填槽，再更新 slot，最后 seq + 1。
+        os.lseek(self.fd, 20, os.SEEK_SET)
+        os.write(self.fd, struct.pack('<I', self.slot))
+        self.seq += 1
+        os.lseek(self.fd, 16, os.SEEK_SET)
+        os.write(self.fd, struct.pack('<I', self.seq))
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+class Player:
+    def __init__(self, opts):
+        self.ffmpeg = opts.get('ffmpeg') or 'ffmpeg'
+        self.alsa = opts.get('alsa') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'alsa_play.py')
+        self.frame_path = opts.get('frame') or '/dev/shm/mgu-video-bili'
+        self.status_path = opts.get('status') or '/tmp/bilibili-player.json'
+        self.state = 'idle'
+        self.id = None
+        self.error = None
+        self.frames = 0
+        self.w = 0
+        self.h = 0
+        self.fps = 24.0
+        self.duration = 0.0
+        self.start_media = 0.0
+        self.run_elapsed = 0.0
+        self.run_clock = None
+        self.paused = False
+        self.gen = 0
+        self.req = None
+        self.fw = None
+        self.audio = 'off'
+        self.video_proc = None
+        self.audio_procs = []
+        self.video_task = None
+        self.audio_task = None
+        self.stderr_tasks = []
+        self.last_seq = 0
+
+    # ---------- 时间与状态 ----------
+    def _elapsed(self):
+        if self.paused or self.run_clock is None:
+            return self.run_elapsed
+        return self.run_elapsed + (time.monotonic() - self.run_clock)
+
+    def position(self):
+        pos = self.start_media + self._elapsed()
+        if self.duration and pos > self.duration:
+            pos = self.duration
+        return max(0.0, pos)
+
+    def public_state(self):
+        if self.paused and self.state in ('loading', 'playing'):
+            return 'paused'
+        return self.state
+
+    def status(self):
+        st = {
+            'ok': True, 'version': VERSION, 'id': self.id, 'state': self.public_state(),
+            'position': round(self.position(), 3), 'duration': self.duration,
+            'width': self.w, 'height': self.h, 'fps': self.fps, 'frames': self.frames,
+            'audio': self.audio, 'error': self.error, 'at': int(time.time() * 1000)
+        }
+        self._write_status(st)
+        return st
+
+    def _write_status(self, st):
+        try:
+            tmp = self.status_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(st, f, ensure_ascii=False)
+            os.replace(tmp, self.status_path)
+        except OSError:
+            pass
+
+    def _touch(self):
+        try:
+            self._write_status(self.status())
+        except Exception:
+            pass
+
+    # ---------- ffmpeg 参数 ----------
+    def _header_arg(self):
+        h = (self.req or {}).get('headers') or {}
+        out = ''
+        for k in h:
+            if h[k]:
+                out += '%s: %s\r\n' % (k, h[k])
+        return out
+
+    def _ffmpeg_base(self):
+        cmd = shlex.split(self.ffmpeg)
+        return cmd + ['-hide_banner', '-loglevel', 'error', '-nostdin']
+
+    def _ff_env(self):
+        """ffmpeg 通过应用启动的本机 CDN 代理访问 B 站；代理在 App 的 uid 下联网（mgu-uplink 放行）。"""
+        env = os.environ.copy()
+        proxy = (self.req or {}).get('proxy') or ''
+        if proxy:
+            for k in ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY'):
+                env[k] = proxy
+        return env
+
+    def _video_args(self):
+        r = self.req
+        args = self._ffmpeg_base() + ['-headers', self._header_arg()]
+        if self.start_media > 0.05:
+            args += ['-ss', '%.3f' % self.start_media]
+        args += ['-i', r['videoUrl'], '-an', '-sn', '-dn',
+                 '-vf', 'fps=%s,scale=%d:%d:flags=fast_bilinear' % (self.fps, self.w, self.h),
+                 '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1']
+        return args
+
+    def _audio_args(self, rate, channels):
+        r = self.req
+        args = self._ffmpeg_base() + ['-headers', self._header_arg()]
+        if self.start_media > 0.05:
+            args += ['-ss', '%.3f' % self.start_media]
+        args += ['-i', r['audioUrl'], '-vn', '-sn', '-dn',
+                 '-ac', str(channels), '-ar', str(rate), '-f', 's16le', 'pipe:1']
+        return args
+
+    def ffmpeg_ok(self):
+        try:
+            first = shlex.split(self.ffmpeg)[0]
+        except Exception:
+            return False
+        if os.path.sep in first:
+            return os.path.isfile(first)
+        return shutil.which(first) is not None
+
+    @staticmethod
+    def _int(v, default=0):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return default
+
+    # ---------- 控制 ----------
+    async def play(self, req):
+        try:
+            await self.stop()
+            if not req.get('videoUrl'):
+                raise ValueError('缺少 videoUrl')
+            w = self._int(req.get('decodeWidth'))
+            h = self._int(req.get('decodeHeight'))
+            fps = float(req.get('fps') or 24)
+            if w < 16 or h < 16 or w > 2048 or h > 2048 or w % 2 or h % 2:
+                raise ValueError('解码尺寸必须是 16..2048 的偶数')
+            if w * h * 3 > MAX_FRAME_BYTES:
+                raise ValueError('单帧超过 mgu-render 的 12 MiB 限制')
+            if fps < 1 or fps > 60:
+                raise ValueError('fps 必须在 1..60 之间')
+            if not self.ffmpeg_ok():
+                raise ValueError('ffmpeg 不可用: ' + self.ffmpeg)
+            self.req = req
+            self.id = str(req.get('id') or '')
+            self.duration = float(req.get('duration') or 0)
+            self.fps = fps
+            self.w, self.h = w, h
+            self.start_media = max(0.0, float(req.get('startAt') or 0))
+            self.run_elapsed = 0.0
+            self.run_clock = time.monotonic()
+            self.paused = False
+            self.frames = 0
+            self.error = None
+            self.state = 'loading'
+            self.audio = 'off'
+            self.fw = FrameWriter(self.frame_path, w, h)
+            self._touch()
+            await self._start_run()
+            return {'ok': True, 'id': self.id}
+        except Exception as e:
+            self.state = 'error'
+            self.error = str(e)
+            try:
+                await self._kill_procs()
+            except Exception:
+                pass
+            self._touch()
+            log('play failed: %s' % e)
+            raise
+
+    async def _start_run(self):
+        self.gen += 1
+        gen = self.gen
+        await self._kill_procs()
+        # 视频
+        proc = await asyncio.create_subprocess_exec(
+            *self._video_args(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+        self.video_proc = proc
+        self.video_task = asyncio.ensure_future(self._video_loop(gen, proc))
+        self._drain('video', proc.stderr)
+        # 音频（可选）
+        dev = self.req.get('audioDevice') or 'off'
+        if dev != 'off' and self.req.get('audioUrl'):
+            try:
+                await self._start_audio(gen, dev)
+            except Exception as e:
+                self.audio = 'error'
+                log('audio start failed: %s' % e)
+        else:
+            self.audio = 'off'
+        self._touch()
+        log('run %d started: %dx%d @ %.1f fps, audio=%s' % (gen, self.w, self.h, self.fps, self.audio))
+
+    def _drain(self, what, stream):
+        async def run():
+            try:
+                while True:
+                    line = await stream.readline()
+                    if not line:
+                        break
+                    text = line.decode('utf-8', 'replace').strip()
+                    if text:
+                        log('%s: %s' % (what, text[:400]))
+            except Exception:
+                pass
+        t = asyncio.ensure_future(run())
+        self.stderr_tasks.append(t)
+
+    async def _start_audio(self, gen, dev):
+        resolved = resolve_device(dev)
+        rate, channels = audio_format(dev)
+        ffa = await asyncio.create_subprocess_exec(
+            *self._audio_args(rate, channels), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+        self.audio_procs.append(ffa)
+        self._drain('audio-ffmpeg', ffa.stderr)
+        alsa = await asyncio.create_subprocess_exec(
+            sys.executable, self.alsa, 'play', resolved, str(rate), '200000', str(channels),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        self.audio_procs.append(alsa)
+        self._drain('alsa', alsa.stderr)
+        self.audio = 'on'
+        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa))
+        log('audio -> %s (%d Hz, %d ch)' % (resolved, rate, channels))
+
+    async def _audio_loop(self, gen, ffa, alsa):
+        try:
+            while True:
+                data = await ffa.stdout.read(32768)
+                if not data:
+                    break
+                if gen != self.gen:
+                    break
+                alsa.stdin.write(data)
+                await alsa.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as e:
+            if gen == self.gen:
+                self.audio = 'error'
+                log('audio pipe: %s' % e)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            if gen == self.gen:
+                self.audio = 'error'
+                log('audio loop: %s' % e)
+        finally:
+            try:
+                alsa.stdin.close()
+            except Exception:
+                pass
+
+    async def _video_loop(self, gen, proc):
+        fsize = self.w * self.h * 3 // 2
+        k = 0
+        try:
+            while True:
+                data = await proc.stdout.readexactly(fsize)
+                if gen != self.gen:
+                    return
+                while self.paused and gen == self.gen:
+                    await asyncio.sleep(0.02)
+                if gen != self.gen:
+                    return
+                due = k / self.fps
+                while True:
+                    el = self._elapsed()
+                    if el >= due:
+                        break
+                    await asyncio.sleep(min(0.05, max(0.004, due - el)))
+                    if gen != self.gen:
+                        return
+                if gen != self.gen:
+                    return
+                self.fw.write(data)
+                k += 1
+                self.frames += 1
+                if self.state == 'loading':
+                    self.state = 'playing'
+                    self._touch()
+                    log('playing (first frame %dx%d)' % (self.w, self.h))
+        except asyncio.IncompleteReadError:
+            pass
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            if gen == self.gen:
+                self.state = 'error'
+                self.error = '视频解码失败: %s' % e
+                self._touch()
+                log(self.error)
+            return
+        if gen != self.gen:
+            return
+        try:
+            rc = await proc.wait()
+        except Exception:
+            rc = -1
+        if gen != self.gen:
+            return
+        if rc != 0:
+            self.state = 'error'
+            self.error = '视频解码中断（ffmpeg 退出码 %s）' % rc
+        else:
+            self.state = 'ended'
+        if self.run_clock is not None and not self.paused:
+            self.run_elapsed += time.monotonic() - self.run_clock
+        self.run_clock = None
+        self.paused = False
+        self._touch()
+        log('video done: rc=%s frames=%d state=%s' % (rc, k, self.state))
+        await self._kill_audio()
+
+    async def pause(self):
+        if self.state in ('loading', 'playing') and not self.paused:
+            self.run_elapsed += time.monotonic() - (self.run_clock or time.monotonic())
+            self.run_clock = None
+            self.paused = True
+            for p in self.audio_procs:
+                try:
+                    os.kill(p.pid, signal.SIGSTOP)
+                except (ProcessLookupError, OSError, AttributeError):
+                    pass
+            self._touch()
+        return {'ok': True}
+
+    async def resume(self):
+        if self.paused:
+            self.run_clock = time.monotonic()
+            self.paused = False
+            for p in self.audio_procs:
+                try:
+                    os.kill(p.pid, signal.SIGCONT)
+                except (ProcessLookupError, OSError, AttributeError):
+                    pass
+            self._touch()
+        return {'ok': True}
+
+    async def seek(self, to):
+        if self.state not in ('playing', 'loading', 'paused'):
+            return {'ok': False, 'error': '当前没有可跳转的播放'}
+        if self.duration:
+            to = min(max(0.0, to), self.duration)
+        else:
+            to = max(0.0, to)
+        self.start_media = to
+        self.run_elapsed = 0.0
+        self.run_clock = time.monotonic()
+        self.paused = False
+        self.state = 'loading'
+        self._touch()
+        await self._start_run()
+        return {'ok': True}
+
+    async def stop(self):
+        self.gen += 1
+        await self._kill_procs()
+        for t in ([self.video_task, self.audio_task] + self.stderr_tasks):
+            if t is not None and not t.done():
+                t.cancel()
+        self.video_task = None
+        self.audio_task = None
+        self.stderr_tasks = []
+        self.state = 'idle'
+        self.id = None
+        self.error = None
+        self.paused = False
+        self.run_elapsed = 0.0
+        self.run_clock = None
+        self.start_media = 0.0
+        self.frames = 0
+        self.audio = 'off'
+        self.req = None
+        self._touch()
+        return {'ok': True}
+
+    async def _kill_audio(self):
+        procs = list(self.audio_procs)
+        for p in procs:
+            await self._stop_proc(p)
+        self.audio_procs = []
+        if self.audio_task is not None and not self.audio_task.done():
+            self.audio_task.cancel()
+        self.audio_task = None
+
+    async def _kill_procs(self):
+        procs = list(self.audio_procs)
+        self.audio_procs = []
+        if self.video_proc is not None:
+            procs.insert(0, self.video_proc)
+            self.video_proc = None
+        for p in procs:
+            await self._stop_proc(p)
+        if self.video_task is not None and not self.video_task.done():
+            self.video_task.cancel()
+        if self.audio_task is not None and not self.audio_task.done():
+            self.audio_task.cancel()
+
+    async def _stop_proc(self, p):
+        if p is None or p.returncode is not None:
+            return
+        try:
+            try:
+                os.kill(p.pid, signal.SIGCONT)
+            except (ProcessLookupError, OSError, AttributeError):
+                pass
+            p.terminate()
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            await asyncio.wait_for(p.wait(), 2.0)
+        except asyncio.TimeoutError:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            try:
+                await p.wait()
+            except Exception:
+                pass
+
+
+async def dispatch(player, req):
+    op = req.get('op')
+    if op == 'ping':
+        return {'ok': True, 'version': VERSION, 'ffmpeg': player.ffmpeg_ok(), 'state': player.public_state()}
+    if op == 'status':
+        return player.status()
+    if op == 'play':
+        return await player.play(req)
+    if op == 'pause':
+        return await player.pause()
+    if op == 'resume':
+        return await player.resume()
+    if op == 'seek':
+        return await player.seek(float(req.get('to') or 0))
+    if op == 'stop':
+        return await player.stop()
+    return {'ok': False, 'error': 'unknown op'}
+
+
+async def handle_client(reader, writer, player):
+    try:
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            try:
+                req = json.loads(line.decode('utf-8'))
+                if not isinstance(req, dict):
+                    raise ValueError('bad request')
+                resp = await dispatch(player, req)
+            except Exception as e:
+                resp = {'ok': False, 'error': str(e)}
+            writer.write((json.dumps(resp, ensure_ascii=False) + '\n').encode('utf-8'))
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def amain(args):
+    player = Player({'ffmpeg': args.ffmpeg, 'alsa': args.alsa, 'frame': args.frame, 'status': args.status})
+    log('version %s, ffmpeg %s (%s), frame %s' % (
+        VERSION, args.ffmpeg, 'ok' if player.ffmpeg_ok() else 'MISSING', args.frame))
+    if args.tcp:
+        host, port = args.tcp.rsplit(':', 1)
+        server = await asyncio.start_server(lambda r, w: handle_client(r, w, player), host, int(port))
+        log('listening tcp %s:%s' % (host, port))
+    else:
+        try:
+            os.makedirs(os.path.dirname(args.socket), exist_ok=True)
+        except OSError:
+            pass
+        try:
+            os.unlink(args.socket)
+        except FileNotFoundError:
+            pass
+        server = await asyncio.start_unix_server(lambda r, w: handle_client(r, w, player), path=args.socket)
+        try:
+            os.chmod(args.socket, 0o666)
+        except OSError:
+            pass
+        log('listening %s' % args.socket)
+    async with server:
+        await server.serve_forever()
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = argparse.ArgumentParser(description='Bilibili player daemon for MGU head units')
+    p.add_argument('--socket', default='/run/bilibili-player/ctl.sock')
+    p.add_argument('--tcp', default='', help='测试用：127.0.0.1:端口，代替 Unix Socket')
+    p.add_argument('--frame', default='/dev/shm/mgu-video-bili')
+    p.add_argument('--ffmpeg', default='/var/opt/bilibili-player/current/ffmpeg')
+    p.add_argument('--alsa', default=os.path.join(here, 'alsa_play.py'))
+    p.add_argument('--status', default='/tmp/bilibili-player.json')
+    args = p.parse_args()
+    try:
+        asyncio.run(amain(args))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

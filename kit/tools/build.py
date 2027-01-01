@@ -590,6 +590,9 @@ def build(app_id, language=None, preview_only=False):
             'userLoginRequired': False, 'backgroundPriority': 200, 'someipManifest': 'manifest.json',
         },
     }
+    # 通过 MGU Store 的 mgu-uplink 联网；商店构建脚本（oap_link.js）读取同一字段时也会写入。
+    if spec.get('internet'):
+        pkg['mguInternet'] = True
     # autostart=true 时商店部署工具登记为平台自动启动，由 impl.background 在无界面时执行。
     if spec.get('autostart'):
         pkg['mguAppStartType'] = 'autostart'
@@ -682,6 +685,10 @@ def build(app_id, language=None, preview_only=False):
         # 商店别名可以更改 app_id，因此随运行时字体一起打包 CJK。
         if not os.path.isfile(os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json')):
             raise RuntimeError('Missing Simplified Chinese font atlas')
+        # 动态中文标题需要覆盖常用字；应用自带字库时只替换本应用的 cjk.json，避免撑大其他应用的包和渲染器图集。
+        app_atlas = os.path.join(adir, app_id + '-cjk.json')
+        if os.path.isfile(app_atlas):
+            shutil.copy(app_atlas, os.path.join(src, 'javascript', 'kit', 'fonts', 'cjk.json'))
         # 诊断的扩展字形仅用于中文版，保留英文运行时的原始图集。
         if app_id == 'dtc_scanner':
             shutil.copy(os.path.join(KIT, 'localization', 'fonts', 'diagnostic-zh-CN.json'),

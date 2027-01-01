@@ -36,6 +36,17 @@
         "ID7",
         "ID8"
       ]
+    },
+    {
+      "id": "bilibili-player",
+      "path": "tools/bilibili-player",
+      "title": "Bilibili Player",
+      "description": "哔哩哔哩应用的视频解码与音频输出服务（ffmpeg）",
+      "optional": true,
+      "uninstallable": true,
+      "mguHmi": [
+        "ID8"
+      ]
     }
   ]
 }

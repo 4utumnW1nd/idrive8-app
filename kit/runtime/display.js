@@ -64,6 +64,7 @@ class Display {
         this.gpu = null;
         this.state = null;                 // GPU 渲染器负责显示的首个画布页面。
         this.recorders = new Map();
+        this.videoFiles = new Map();      // ctx.video 登记的视频帧文件，id -> /dev/shm/mgu-video-*。
         this.lastWords = null; this.lastSent = 0;
         this.pressed = null; this.pressedT = 0;   // 最近按下的底栏按钮，用于闪动效果。
         this.focused = null;                         // 当前旋钮焦点所在的底栏按钮。
@@ -139,6 +140,8 @@ class Display {
         // 不绘制像素图像的应用启用 mgu-render/1，Doom 的 chrome 为 false。
         const native = this.screen.chrome !== false && process.env.MGU_RENDERD_PROTO !== 'upstream';
         const gpu = this.gpu = new RenderClient(this.spec.id, this.log, Object.assign({ native }, file ? { file } : {}));
+        // ctx.video 可能早于 GPU 连接登记，连接建立后补发 VIDEO 消息。
+        this.videoFiles.forEach((path, id) => gpu.video(id, path));
         gpu.on('ready', () => { if (this.gpu !== gpu) return; this._place(); this._syncVisible(); this._grab(); });
         gpu.on('tick', () => { if (this.gpu === gpu) { this.tickT = Date.now(); this.tickHandlers.forEach((fn) => fn()); } });
         gpu.on('close', () => { if (this.gpu === gpu) { clearTimeout(this.frontTimer); this.blocked = false; this._lost(); } });
@@ -282,7 +285,7 @@ class Display {
         // 覆盖面板保留应用标签，点击标签离开面板进入对应页面。
         this.app = {
             name: L.name, softImage: L.softImage, w: r.w, h: r.h, textScale: sc, words: new Uint32Array(r.words()),
-            atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []),
+            atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), videos: new Set(r.videos || []),
             tabs: this.tabInfo || { tabs: [], sel: -1, badges: [] }, reaches: r.extraUsed,
         };
         this._send(L.name, this._compose(), L.softImage, false);
@@ -660,7 +663,7 @@ class Display {
         if (this.sheet && this.active() && this.place.full) {
             if (r.chrome) this.saved = Object.assign({}, this.saved || {}, {
                 name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
-                atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), tabs: r.chrome.tabs,
+                atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
                 reaches: r.extraUsed,
             });
             return Promise.resolve();
@@ -679,7 +682,7 @@ class Display {
                 // 保留应用的绘制记录，显示模块可以独立重绘标题和按钮栏。
                 this.app = {
                     name, softImage, w: r.w, h: r.h, textScale: r.textScale, words: new Uint32Array(r.words()),
-                    atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), tabs: r.chrome.tabs,
+                    atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), videos: new Set(r.videos || []), tabs: r.chrome.tabs,
                     reaches: r.extraUsed,
                 };
                 out = this._compose();
@@ -726,6 +729,7 @@ class Display {
         o._grow(a.words.length); o.u.set(a.words, 0); o.n = a.words.length;
         a.atlases.forEach((x) => o.atlases.add(x)); a.ramps.forEach((x) => o.ramps.add(x));
         if (a.images) a.images.forEach((x) => o.images.add(x));
+        if (a.videos) a.videos.forEach((x) => o.videos.add(x));
         if (a.layersUsed.size) { o.layersUsed = o.layersUsed || new Set(); a.layersUsed.forEach((x) => o.layersUsed.add(x)); }
         o.chrome = { tabs: a.tabs };
         this._reach(a.reaches);             // 先更新布局，再由 _drawChrome 按页面位置画焦点。
@@ -748,7 +752,7 @@ class Display {
         const words = new Uint32Array(r.words());
         this.last = {
             name, softImage, w: r.w, h: r.h,
-            frame: { words: () => words, atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []) },
+            frame: { words: () => words, atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []), videos: new Set(r.videos || []) },
         };
         if (!this.keepTimer) {
             this.keepTimer = setInterval(() => {
@@ -891,6 +895,15 @@ class Display {
         return this._btns;
     }
 
+    /** 登记视频帧文件（/dev/shm/mgu-video-<名称>）；由 ctx.video 调用，GPU 连接建立后自动补发。 */
+    video(id, file) {
+        if (file) this.videoFiles.set(id, file); else this.videoFiles.delete(id);
+        if (this.gpu) this.gpu.video(id, file || null);
+    }
+    /** 渲染器是否报告视频能力（mgu-render/1 的 X_READY caps 第 16 位）。 */
+    videoSupported() {
+        return !!(this.gpu && this.gpu.ready && this.gpu.native && this.gpu.info && this.gpu.info.video);
+    }
     onTick(fn) { this.tickHandlers.push(fn); }
     onLayout(fn) { this.layoutHandlers.push(fn); }
 }

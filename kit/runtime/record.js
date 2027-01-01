@@ -10,7 +10,7 @@ const { t } = require('./i18n');
 
 const OP = {
     CLEAR: 1, RECT: 2, GRAD: 3, RRECT: 4, RSTROKE: 5, CARD: 6, RAMPRECT: 7, ARC: 8, LINE: 9,
-    TRIS: 10, GLYPHS: 11, LAYER: 12, CLIP: 13, NOCLIP: 14, QUAD: 15, ALPHA: 16, XF: 17, IMAGE: 18,
+    TRIS: 10, GLYPHS: 11, LAYER: 12, CLIP: 13, NOCLIP: 14, QUAD: 15, ALPHA: 16, XF: 17, IMAGE: 18, VIDEO: 19,
 };
 
 /* 颜色格式为 0xRRGGBBAA。 */
@@ -80,6 +80,7 @@ class Recorder {
         this.atlases = new Set();    // 当前记录使用的字形图集和色阶，由传输层上传一次。
         this.ramps = new Set();
         this.images = new Set();     // 由 setImage 设置并参与绘制的像素图像。
+        this.videos = new Set();     // 本帧引用的视频标识，见 video()。
         this.targets = [];           // 页面可被触摸或旋钮激活的区域，定义为 x、y、w、h、run 和 key。
         this._extra = 0;
         this.extraUsed = false;      // display.js 提供的应用页面下方额外绘图范围。
@@ -88,7 +89,7 @@ class Recorder {
     /** 返回页面底部可用的额外逻辑像素高度，未提供时为零。 */
     get extra() { if (this._extra) this.extraUsed = true; return this._extra; }
     set extra(v) { this._extra = v || 0; }
-    reset() { this.n = 0; this._cnStamped = false; this.targets = []; this.scroll = false; this.extraUsed = false; if (this.layersUsed) this.layersUsed.clear(); this.atlases.clear(); this.ramps.clear(); this.images.clear(); return this; }
+    reset() { this.n = 0; this._cnStamped = false; this.targets = []; this.scroll = false; this.extraUsed = false; if (this.layersUsed) this.layersUsed.clear(); this.atlases.clear(); this.ramps.clear(); this.images.clear(); this.videos.clear(); return this; }
     _grow(k) {
         if (this.n + k <= this.u.length) return;
         let len = this.u.length * 2;
@@ -112,6 +113,17 @@ class Recorder {
         this._grow(7); const f = this.f, i = this.n;
         this.u[i] = OP.IMAGE; this.u[i + 1] = id; this.u[i + 2] = im.ver; f[i + 3] = x; f[i + 4] = y; f[i + 5] = w; f[i + 6] = h;
         this.images.add(id);
+        this.n += 7; return this;
+    }
+    /**
+     * 车机渲染器的视频帧（mgu-render 原生协议 op 19）：把 video id 的最新一帧按比例装入矩形。
+     * 需要先通过 ctx.video(id, '/dev/shm/mgu-video-<名称>') 告诉渲染器帧文件位置；软件路径不显示视频。
+     */
+    video(id, x, y, w, h, r) {
+        if (!(w > 0 && h > 0)) return this;
+        this._grow(7); const f = this.f, i = this.n;
+        this.u[i] = OP.VIDEO; f[i + 1] = x; f[i + 2] = y; f[i + 3] = w; f[i + 4] = h; f[i + 5] = r || 0; this.u[i + 6] = id;
+        this.videos.add(id);
         this.n += 7; return this;
     }
     clear(c) { this._grow(2); this.u[this.n++] = OP.CLEAR; this.u[this.n++] = pack(c || [0, 0, 0, 0]); return this; }
@@ -224,6 +236,7 @@ class Recorder {
         this._grow(w.length); this.u.set(w, this.n); this.n += w.length;
         r.atlases.forEach((a) => this.atlases.add(a)); r.ramps.forEach((a) => this.ramps.add(a));
         if (r.images) r.images.forEach((id) => this.images.add(id));
+        if (r.videos) r.videos.forEach((id) => this.videos.add(id));
         if (r.layersUsed) r.layersUsed.forEach((id) => (this.layersUsed || (this.layersUsed = new Set())).add(id));
         return this;
     }
@@ -412,6 +425,7 @@ function play(words, real) {
         }
         case OP.LAYER: { const L = layerById.get(u[i]); if (L) cv.blit(softLayer(L), f[i + 1], f[i + 2]); i += 3; break; }
         case OP.IMAGE: { const im = imageById.get(u[i]); if (im && cv.drawImage) cv.drawImage(im.data, im.w, im.h, f[i + 2], f[i + 3], f[i + 4], f[i + 5]); i += 6; break; }
+        case OP.VIDEO: i += 6; break;     // 软件路径不显示视频（mgu-render 独占的视频帧）。
         case OP.CLIP: clip = [f[i], f[i + 1], f[i + 2], f[i + 3]]; i += 4; break;     // 软件路径忽略该命令。
         case OP.NOCLIP: clip = null; break;
         case OP.ALPHA: alpha = f[i]; i += 1; break;

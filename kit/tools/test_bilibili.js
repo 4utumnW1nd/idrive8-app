@@ -1,0 +1,607 @@
+'use strict';
+// 离屏预览与测试。先运行：
+//   python kit/tools/build.py bilibili --language zh-CN --preview-only
+// 再运行：
+//   node kit/tools/test_bilibili.js --preview
+// 预览图写在 dist/bilibili/preview-*.png；数据来自 kit/tools/bilibili-fixtures.json（真实接口抓取）。
+// 若设置了 BILIPLAY_PYTHON（或系统有 python / python3 / py），还会启动 tools/bilibili-player/biliplay.py
+// 做一次无网络的播放器集成测试（测试用假 ffmpeg，TCP 控制端口，临时帧文件）。
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const net = require('net');
+const cp = require('child_process');
+const root = path.resolve(__dirname, '../../dist/bilibili/source/javascript');
+const repoRoot = path.resolve(__dirname, '../..');
+const app = (name) => require(path.join(root, name));
+const { Canvas } = app('kit/canvas');
+const { Recorder } = app('kit/record');
+const fonts = app('kit/fonts');
+const ui = app('ui');
+const { _internal } = app('bili.js');
+const { PlayerClient } = app('player_client.js');
+const spec = app('kit/app-spec.json');
+const fixtures = require(path.join(__dirname, 'bilibili-fixtures.json'));
+const QR = app('kit/qr');
+const NOW = 1800000000000;
+
+assert.strictEqual(spec.id, 'bilibili');
+assert(fonts.has('cjk'), '缺少中文字库');
+const cjk = fonts.get('cjk', 32, '哔哩哔哩');
+assert(cjk.glyphs['21734'], '字库缺少「哔」');
+
+const samples = {
+  detail: fixtures.detail,
+  mine: { uname: '哔哩哔哩用户', vip: '大会员', isLogin: true },
+  qrUrl: 'https://account.bilibili.com/h5/account-h5/auth/scan-web?nav=1&key=0123456789abcdef0123456789abcdef'
+};
+
+function pb(bvid, changes) {
+  return Object.assign({
+    bvid: bvid, token: 'tok-1', phase: 'playing', position: 83, duration: 405, width: 854, height: 480,
+    message: '', pausedBy: null, audio: true, at: NOW
+  }, changes || {});
+}
+
+function blankState() {
+  return {
+    tab: 'popular',
+    lists: {
+      popular: { items: fixtures.popular, loading: false, error: null, page: 0, apiPage: 1, at: NOW, keyword: '', done: false },
+      ranking: { items: fixtures.ranking, loading: false, error: null, page: 0, apiPage: 1, at: NOW, keyword: '', done: false },
+      search: { items: [], loading: false, error: null, page: 0, apiPage: 0, at: 0, keyword: '', done: false }
+    },
+    hot: { items: fixtures.hot, loading: false, error: null, at: NOW },
+    searchView: 'hot',
+    detail: null,
+    login: { status: 'idle', qrUrl: '', qrKey: '', matrix: null, user: null, error: null, busy: false },
+    notice: null,
+    logoutArmedUntil: 0,
+    playback: null,
+    videoSupported: true
+  };
+}
+
+function stateWith(changes) {
+  const st = blankState();
+  Object.keys(changes || {}).forEach((k) => { st[k] = changes[k]; });
+  return st;
+}
+
+const detailState = stateWith({ detail: { video: fixtures.detail, full: fixtures.detail, loading: false, error: null } });
+
+const missing = new Map();
+function checkGlyphs(s, size, opts) {
+  s = String(s);
+  const o = opts || {};
+  let family = o.font || 'label';
+  if (/[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7ff]/.test(s)) family = 'korean';
+  else if (/[\u3000-\u9fff\uff00-\uffef]/.test(s)) family = 'cjk';
+  else if (/[\u0400-\u04ff]/.test(s)) family = fonts.has('cyrillic') ? 'cyrillic' : (fonts.has('cjk') ? 'cjk' : 'label');
+  const actual = fonts.has(family) ? family : 'label';
+  const atlas = fonts.get(actual, size, s);
+  for (const ch of s) {
+    if (ch === ' ' || ch === '\n') continue;
+    if (!atlas.glyphs[ch.codePointAt(0)]) missing.set(ch, (missing.get(ch) || 0) + 1);
+  }
+}
+
+function render(name, st) {
+  const cv = new Canvas(ui.W, ui.H);
+  // 软件 Canvas 没有车机视频协议；预览时用渐变块模拟视频画面区域，便于检查叠加控件。
+  cv.video = (id, x, y, w, h, r) => { cv.card(x, y, w, h, r || 0, [[0, '#1d3a5c'], [0.5, '#2a5b83'], [1, '#0d1b2e']]); };
+  const labels = [];
+  const text = cv.text.bind(cv);
+  cv.text = (s, x, y, size, color, opts) => {
+    labels.push(String(s));
+    checkGlyphs(s, size, opts);
+    return text(s, x, y, size, color, opts);
+  };
+  ui.draw(cv, st, NOW);
+  const hits = ui.hits(st, NOW);
+  hits.forEach((h) => {
+    assert(h.w > 0 && h.h > 0 && h.key, 'bad hit ' + JSON.stringify(h));
+    assert(h.x >= 0 && h.y >= 0 && h.x + h.w <= ui.W && h.y + h.h <= ui.H, 'hit out of screen: ' + h.key);
+  });
+  if (process.argv.includes('--preview')) {
+    fs.writeFileSync(path.join(root, '..', '..', 'preview-' + name + '.png'), cv.png());
+  }
+  return { labels: labels, hits: hits };
+}
+function hasLabel(r, text) { return r.labels.some((x) => x.indexOf(text) >= 0); }
+
+/* ---------- 热门 ---------- */
+let r = render('hot', stateWith({}));
+assert(r.labels.includes('热门 · TOP 1'), '热门页缺少头图标签');
+assert(r.labels.includes(fixtures.popular[0].title), '热门页缺少第一条标题');
+assert(hasLabel(r, '第 1 / 4 组'));
+assert(r.hits.some((h) => h.act === 'open' && h.index === 0), '头图没有打开目标');
+assert(r.hits.some((h) => h.act === 'tab' && h.tab === 'ranking'), '缺少排行标签目标');
+assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 5);
+
+/* ---------- 排行 ---------- */
+r = render('ranking', stateWith({ tab: 'ranking' }));
+assert(r.labels.includes('排行 · TOP 1'));
+
+/* ---------- 热搜 ---------- */
+r = render('search-hot', stateWith({ tab: 'search', searchView: 'hot' }));
+assert(r.labels.includes('大家都在搜'));
+assert(r.labels.includes(fixtures.hot[0].show));
+assert.strictEqual(r.hits.filter((h) => h.act === 'search').length, 10);
+
+/* ---------- 搜索结果 ---------- */
+const searchState = stateWith({ tab: 'search', searchView: 'results' });
+searchState.lists.search = { items: fixtures.search.items, keyword: fixtures.search.keyword, loading: false, error: null, page: 0, apiPage: 1, at: NOW, done: false };
+r = render('search-results', searchState);
+assert(hasLabel(r, '搜索「' + fixtures.search.keyword + '」 · TOP 1'));
+assert(r.hits.some((h) => h.act === 'open'));
+
+/* ---------- 详情：未播放 ---------- */
+r = render('detail', detailState);
+assert(r.labels.includes('点击播放'));
+assert(r.labels.includes('视频仅在停车时播放'));
+assert(r.labels.includes('返回列表'));
+assert(r.hits.some((h) => h.act === 'primary' && h.key === 'primary'));
+assert(r.hits.some((h) => h.act === 'back'));
+assert(r.hits.some((h) => h.act === 'primary' && h.key === 'play-box'));
+
+/* ---------- 详情：播放中 ---------- */
+r = render('detail-playing', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid) }));
+assert(r.labels.includes('暂停'), '播放中主按钮应为暂停');
+assert(hasLabel(r, '1:23 / 6:45'), '播放进度时间缺失');
+assert(r.hits.some((h) => h.key === 'seek-15') && r.hits.some((h) => h.key === 'seek+15'), '缺少 ±15 秒目标');
+// 视频区域目标必须最后注册，避免盖住 ±15 秒按钮。
+assert.strictEqual(r.hits[r.hits.length - 1].key, 'play-box');
+
+/* ---------- 详情：行驶中暂停 ---------- */
+r = render('detail-paused', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { phase: 'paused', pausedBy: 'motion', position: 83 }) }));
+assert(r.labels.includes('行驶中已暂停，停车后可继续'));
+assert(r.labels.includes('继续'));
+assert(!r.hits.some((h) => h.key === 'seek-15'), '暂停时不应显示跳转按钮');
+
+/* ---------- 详情：错误 ---------- */
+r = render('detail-error', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { phase: 'error', message: '该视频没有可用的视频流', audio: false }) }));
+assert(r.labels.includes('播放失败'));
+assert(r.labels.includes('该视频没有可用的视频流'));
+assert(r.labels.includes('重试'));
+
+/* ---------- 扫码登录 ---------- */
+const qrState = stateWith({
+  tab: 'mine',
+  login: { status: 'wait', qrUrl: samples.qrUrl, qrKey: 'k', matrix: QR.encode(Buffer.from(samples.qrUrl, 'utf8'), { ecl: 'M' }), user: null, error: null, busy: false }
+});
+r = render('mine-qr', qrState);
+assert(r.labels.includes('扫码登录'));
+assert(r.labels.includes('等待扫码…'));
+assert(r.hits.some((h) => h.act === 'refresh'));
+
+/* ---------- 已登录 ---------- */
+r = render('mine-user', stateWith({
+  tab: 'mine',
+  login: { status: 'ok', qrUrl: '', qrKey: '', matrix: null, user: samples.mine, error: null, busy: false },
+  logoutArmedUntil: NOW + 1000
+}));
+assert(hasLabel(r, samples.mine.uname));
+assert(r.labels.includes('确认退出？'));
+assert(r.hits.some((h) => h.act === 'logout'));
+
+/* ---------- 加载与错误 ---------- */
+const loadingState = stateWith({});
+loadingState.lists.popular = { items: [], loading: true, error: null, page: 0, apiPage: 0, at: 0, keyword: '', done: false };
+r = render('loading', loadingState);
+assert(r.labels.includes('正在加载…'));
+
+const errorState = stateWith({});
+errorState.lists.popular = { items: [], loading: false, error: '网络不可用，请检查车机网络与 MGU Store 的 Internet uplink', page: 0, apiPage: 0, at: 0, keyword: '', done: false };
+r = render('error', errorState);
+assert(r.labels.includes('加载失败'));
+assert(hasLabel(r, 'Internet uplink'));
+assert(r.hits.some((h) => h.act === 'refresh'));
+
+/* ---------- 纯函数与 Recorder 视频指令 ---------- */
+assert.strictEqual(_internal.cleanTitle('<em class="keyword">科技</em> &amp; 生活'), '科技 & 生活');
+assert.strictEqual(_internal.parseDuration('1:02:03'), 3723);
+assert.strictEqual(ui.fmtDuration(3723), '1:02:03');
+assert.strictEqual(ui.compact(12345), '1.2万');
+assert.strictEqual(ui.compact(250000000), '2.5亿');
+const signed = _internal.wbiQuery({ bvid: 'BV1xx411c7mD', cid: 1 }, '0123456789abcdef0123456789abcdef', 1700000000000);
+assert(/wts=1700000000/.test(signed) && /w_rid=[0-9a-f]{32}$/.test(signed));
+assert.strictEqual(ui.clean('科技🎉'), '科技');
+assert.strictEqual(ui.clean('𝐃𝐉 科技'), 'DJ 科技');
+
+const vrec = new Recorder(200, 100);
+vrec.video(3, 10, 20, 160, 90, 8);
+const vw = vrec.words(), vf = vrec.f;
+assert.strictEqual(vw[0], 19, 'VIDEO op 应为 19');
+assert.strictEqual(vw.length, 7);
+assert.strictEqual(vf[1], 10); assert.strictEqual(vf[2], 20); assert.strictEqual(vf[3], 160); assert.strictEqual(vf[4], 90); assert.strictEqual(vf[5], 8);
+assert.strictEqual(vw[6], 3, '视频标识应在第 6 个字');
+assert(vrec.videos.has(3));
+const vrec2 = new Recorder(200, 100); vrec2.append(vrec);
+assert(vrec2.videos.has(3), 'append 应带上视频标识');
+vrec.reset(); assert.strictEqual(vrec.videos.size, 0, 'reset 应清空视频标识');
+
+/* ---------- 入口状态机（假客户端 / 假播放器 / 假音频路由） ---------- */
+async function testStateMachine() {
+  const Module = require('module');
+  const origLoad = Module._load;
+  const appFile = path.join(root, 'app.js').toLowerCase();
+  const calls = [];
+  let authed = false, pollState = 'wait', loggedOut = false;
+  let speedHandler = null, videoReg = null;
+  const user = { isLogin: true, uname: '哔哩哔哩用户', mid: 1, face: '', vip: '大会员' };
+  const playerState = { lastPlay: null, state: 'idle', pos: 0, requests: [], sentPlays: 0 };
+  const fakePlayer = {
+    send(req) {
+      playerState.requests.push(req);
+      if (req.op === 'play') {
+        playerState.lastPlay = req; playerState.state = 'playing'; playerState.pos = 0; playerState.sentPlays++;
+        return Promise.resolve({ ok: true, id: req.id });
+      }
+      if (req.op === 'status') {
+        if (!playerState.lastPlay) return Promise.resolve({ ok: true, id: null, state: 'idle' });
+        return Promise.resolve({
+          ok: true, id: playerState.lastPlay.id, state: playerState.state, position: playerState.pos, duration: 300,
+          width: playerState.lastPlay.decodeWidth, height: playerState.lastPlay.decodeHeight,
+          audio: playerState.lastPlay.audioDevice === 'off' ? 'off' : 'on'
+        });
+      }
+      if (req.op === 'pause') { if (playerState.state === 'playing' || playerState.state === 'loading') playerState.state = 'paused'; return Promise.resolve({ ok: true }); }
+      if (req.op === 'resume') { if (playerState.state === 'paused') playerState.state = 'playing'; return Promise.resolve({ ok: true }); }
+      if (req.op === 'seek') { playerState.pos = req.to; playerState.state = 'playing'; return Promise.resolve({ ok: true }); }
+      if (req.op === 'stop') { playerState.lastPlay = null; playerState.state = 'idle'; return Promise.resolve({ ok: true }); }
+      return Promise.resolve({ ok: true });
+    }
+  };
+  const routeState = { connects: 0, disconnects: 0 };
+  function FakeRoute() {
+    this.connect = () => { routeState.connects++; return Promise.resolve(true); };
+    this.disconnect = () => { routeState.disconnects++; return Promise.resolve(); };
+    this.cleanup = () => Promise.resolve();
+  }
+  const playurls = [];
+  const fake = {
+    load() { return this; },
+    jar: { loggedIn: () => authed },
+    async popular(pn) { calls.push('popular:' + pn); return pn === 1 ? fixtures.popular : []; },
+    async ranking() { calls.push('ranking'); return fixtures.ranking; },
+    async hotSearch() { calls.push('hot'); return fixtures.hot; },
+    async search(kw, page) { calls.push('search:' + kw + ':' + page); return page === 1 ? fixtures.search.items : []; },
+    async view(bvid) { calls.push('view:' + bvid); return fixtures.detail; },
+    async playurl(bvid, cid, qn) {
+      calls.push('playurl:' + bvid + ':' + cid + ':' + qn);
+      playurls.push({ bvid: bvid, cid: cid, qn: qn });
+      return {
+        quality: 64, qualityLabel: '720P 高清', accept: [], isDash: true, timelength: 300000, durl: [],
+        video: { id: 64, codecs: 'avc1.64001F', width: 1280, height: 720, bandwidth: 1000, url: 'https://v.example.invalid/video.m4s', backup: [] },
+        audio: { id: 30280, codecs: 'mp4a.40.2', width: 0, height: 0, bandwidth: 1000, url: 'https://a.example.invalid/audio.m4s', backup: [] }
+      };
+    },
+    async qrGenerate() { calls.push('qr'); return { url: samples.qrUrl, key: 'qrkey' }; },
+    async qrPoll(key) { calls.push('poll'); await Promise.resolve(); return { state: pollState }; },
+    async nav() { calls.push('nav'); await Promise.resolve(); return authed ? user : { isLogin: false, uname: '', mid: 0, vip: '' }; },
+    logout() { loggedOut = true; authed = false; calls.push('logout'); }
+  };
+  let impl = null;
+  Module._load = function (request, parent) {
+    const from = parent && parent.filename ? parent.filename.toLowerCase() : '';
+    if (from === appFile && request === './kit/mgu') return { run: (x) => { impl = x; } };
+    if (from === appFile && request === './bili') return { BiliClient: function () { return fake; }, UA: 'TestUA' };
+    if (from === appFile && request === './player_client') return { PlayerClient: function () { return fakePlayer; }, UNREACHABLE: '播放器组件未运行' };
+    if (from === appFile && request === './audio_route') return FakeRoute;
+    if (from === appFile && request === './cdn_proxy') return { start: () => Promise.resolve({ url: 'http://127.0.0.1:45999', close: () => Promise.resolve() }) };
+    return origLoad.apply(this, arguments);
+  };
+  const realSetTimeout = global.setTimeout, realClearTimeout = global.clearTimeout;
+  const timers = [];
+  global.setTimeout = (fn, ms) => { timers.push({ fn: fn, ms: ms, cleared: false }); return timers.length; };
+  global.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; };
+  const handlers = {};
+  let loopFn = null, targets = [];
+  const noop = () => {};
+  const log = { info: noop, warn: noop, error: noop, debug: noop };
+  const ctx = {
+    log: log, settings: { get: () => undefined, set: noop }, dataDir: os.tmpdir(),
+    ui: { onClick: (id, fn) => { handlers[id] = fn; }, image: () => Promise.resolve() },
+    canvas: (w, h) => {
+      const cv = new Canvas(w, h);
+      targets = [];
+      cv.target = (x, y, w2, h2, run, key, r) => { targets.push({ x: x, y: y, w: w2, h: h2, run: run, key: key, r: r }); };
+      return cv;
+    },
+    loop: (name, fps, fn) => { loopFn = fn; },
+    video: (id, file) => { videoReg = { id: id, file: file }; },
+    videoSupported: () => true,
+    signals: {
+      watch: (iface, inst, h) => { if (h && h.statusCarSpeed2) speedHandler = h.statusCarSpeed2; return Promise.resolve({ available: true }); },
+      proxy: () => Promise.resolve({}), call: () => Promise.resolve({ amError: 'E_OK' })
+    },
+    onTab: noop, onTap: noop, onTouch: noop, onLayout: noop, onScroll: noop, hideButton: noop,
+    settingsRow: noop, controller: { grab: noop, onInput: noop }
+  };
+  async function flush(n) {
+    for (let i = 0; i < (n || 6); i++) await new Promise((r) => setImmediate(r));
+  }
+  async function frame() { await loopFn(); await flush(2); }
+  const key = (k) => targets.find((t) => t.key === k);
+  const press = async (k) => { const t = key(k); assert(t, 'no target ' + k + ' in ' + targets.map((x) => x.key).join(',')); t.run(); await flush(); await frame(); };
+  async function pressTimer() { const t = timers.filter((x) => !x.cleared).pop(); assert(t, 'no pending timer'); t.cleared = true; t.fn(); await flush(); await frame(); }
+  const reqCount = (op) => playerState.requests.filter((x) => x.op === op).length;
+
+  try {
+    require(path.join(root, 'app.js'));
+    assert(impl && impl.start, 'mgu.run 未捕获');
+    await impl.start(ctx);
+    await flush(6);
+    assert(calls.includes('popular:1'));
+    assert(videoReg && videoReg.id === 1 && videoReg.file, '没有登记视频帧文件');
+    speedHandler(0);
+    await frame();
+    assert(key('hero-popular') && key('tab-ranking'), '热门首帧目标缺失');
+
+    // 排行 → 搜索 → 热搜 → 结果
+    await press('tab-ranking');
+    assert(calls.includes('ranking'));
+    assert(key('hero-ranking'), '排行页未显示');
+    handlers.BTN_TAB(); await flush(); await frame();
+    assert(calls.includes('hot'), '切换到搜索页没有取热搜');
+    assert(key('hot-0'), '热搜目标缺失');
+    await press('hot-1');
+    assert(calls.some((c) => c.indexOf('search:' + fixtures.hot[1].keyword + ':1') === 0), '点击热搜没有发起搜索');
+    assert(key('hero-search'), '搜索结果页未显示');
+
+    // 打开详情
+    await press('hero-search');
+    assert(calls.includes('view:' + fixtures.search.items[0].bvid), '打开详情没有取 view');
+    assert(key('primary') && key('back-detail') && key('play-box'), '详情页目标缺失');
+
+    // 播放：playurl → 音频通道 → CDN 代理 → 播放器 play
+    await press('primary');
+    await flush(12); await frame();
+    assert.strictEqual(reqCount('play'), 1, '没有向播放器发送 play');
+    const p1 = playerState.lastPlay;
+    assert.strictEqual(p1.videoUrl, 'https://v.example.invalid/video.m4s');
+    assert.strictEqual(p1.audioUrl, 'https://a.example.invalid/audio.m4s');
+    assert.strictEqual(p1.audioDevice, 'smartx:Media_Overlay_Converter_Source_CF_24_MONO');
+    assert.strictEqual(p1.headers.Referer, 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid);
+    assert(p1.decodeWidth % 2 === 0 && p1.decodeHeight % 2 === 0 && p1.decodeHeight <= 480, '解码尺寸应取偶数且不超过设置高度: ' + p1.decodeWidth + 'x' + p1.decodeHeight);
+    assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(p1.proxy), '播放请求缺少本机 CDN 代理: ' + p1.proxy);
+    assert.strictEqual(p1.fps, 24);
+    assert(routeState.connects >= 1, '没有连接音频通道');
+    assert.strictEqual(playurls[0].qn, 32, '默认 480P 应请求 qn=32');
+    // 状态轮询应把阶段推进到 playing
+    await frame();
+    assert(key('seek+15') && key('seek-15'), '播放中缺少 ±15 秒按钮');
+
+    // 跳转
+    await press('seek+15');
+    assert(playerState.requests.some((x) => x.op === 'seek' && x.to === 15), '没有发送跳转 15 秒');
+    await flush(); await frame();
+
+    // 用户暂停/继续
+    await press('primary');
+    assert.strictEqual(playerState.state, 'paused', '没有暂停播放器');
+    await frame();
+    assert(!key('seek+15'), '暂停时不应有跳转按钮');
+    await press('primary');
+    assert.strictEqual(playerState.state, 'playing', '继续后播放器没有恢复');
+    await flush(); await frame();
+
+    // 行驶自动暂停：车速 30 km/h（原始值 × 0.015625，所以 30 km/h = 1920）
+    speedHandler(1920); await frame();
+    assert.strictEqual(playerState.state, 'paused', '行驶中没有自动暂停');
+    assert.strictEqual(key('primary') && ui.primaryLabel({ phase: 'paused', pausedBy: 'motion' }), '继续');
+    assert(key('play-box'), '暂停遮罩后仍应有播放区目标');
+    let resumes = reqCount('resume');
+    await press('primary'); // 行驶中点击继续应被拒绝
+    assert.strictEqual(reqCount('resume'), resumes, '行驶中不应发送 resume');
+    speedHandler(0); await flush();
+    await press('primary');
+    assert(reqCount('resume') === resumes + 1, '停车后继续没有发送 resume');
+    await flush(); await frame();
+
+    // 返回列表：停止播放并断开音频通道
+    const stopsBefore = reqCount('stop');
+    handlers.BTN_BACK(); await flush(8); await frame();
+    assert(key('hero-search'), '详情返回后不在搜索结果');
+    assert(reqCount('stop') > stopsBefore, '返回时没有停止播放器');
+    assert(routeState.disconnects >= 1, '返回时没有断开音频通道');
+
+    handlers.BTN_BACK(); await flush(); await frame();
+    assert(key('hot-0'), '搜索结果按返回应回到热搜');
+    handlers.BTN_BACK(); await flush(); await frame();
+    assert(key('hero-popular'), '热搜按返回应回到热门');
+
+    // 热门翻页：第 2 组的第一条应是 fixtures.popular[5]
+    handlers.BTN_NEXT(); await flush(); await frame();
+    await press('hero-popular');
+    assert(calls.includes('view:' + fixtures.popular[5].bvid), '翻页后打开的不是 [5]');
+    handlers.BTN_BACK(); await flush(); await frame();
+    for (let i = 0; i < 3; i++) { handlers.BTN_NEXT(); await flush(); await frame(); }
+    handlers.BTN_NEXT(); await flush(8); await frame();
+    assert(calls.includes('popular:2'), '最后一组之后应取第 2 页热门');
+
+    // 扫码登录
+    await press('tab-mine');
+    assert(calls.includes('qr'), '进入「我的」没有生成二维码');
+    assert(key('qr'), '二维码点击目标缺失');
+    pollState = 'ok'; authed = true;
+    await pressTimer();
+    assert(calls.includes('poll'), '没有轮询扫码');
+    assert(key('logout'), '登录成功后应显示退出按钮');
+
+    // 退出登录需要点两次
+    handlers.BTN_BACK(); await flush(); await frame();
+    await press('tab-mine');
+    await press('logout');
+    assert(!loggedOut, '第一次点击就退出了');
+    authed = false; pollState = 'wait';
+    await press('logout'); await flush(6); await frame();
+    assert(loggedOut, '第二次点击没有退出');
+    assert(key('qr'), '退出后应重新显示二维码');
+    console.log('Bilibili state machine OK');
+  } finally {
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+    Module._load = origLoad;
+  }
+}
+
+/* ---------- 播放器 daemon 集成测试（Windows/Linux 均可，无需车机） ---------- */
+function findPython() {
+  const cands = [];
+  if (process.env.BILIPLAY_PYTHON) cands.push({ cmd: process.env.BILIPLAY_PYTHON, prefix: [] });
+  cands.push({ cmd: 'python', prefix: [] }, { cmd: 'python3', prefix: [] }, { cmd: 'py', prefix: ['-3'] });
+  for (const c of cands) {
+    try {
+      const res = cp.spawnSync(c.cmd, c.prefix.concat(['-c', 'import sys; print(sys.version_info[0])']), { timeout: 8000, encoding: 'utf8' });
+      if (res.status === 0 && /^3/m.test(String(res.stdout || '').trim())) return c;
+    } catch (e) { /* try next */ }
+  }
+  return null;
+}
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => { const port = s.address().port; s.close(() => resolve(port)); });
+  });
+}
+const realDelay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function testPlayerDaemon() {
+  const py = findPython();
+  if (!py) { console.log('Bilibili player daemon test skipped (no Python)'); return; }
+  const daemon = path.join(repoRoot, 'tools', 'bilibili-player', 'biliplay.py');
+  const fake = path.join(repoRoot, 'tools', 'bilibili-player', 'test_fake_ffmpeg.py');
+  const frameFile = path.join(os.tmpdir(), 'bili-test-frame-' + process.pid);
+  const statusFile = path.join(os.tmpdir(), 'bili-test-status-' + process.pid + '.json');
+  const quote = (s) => '"' + String(s).replace(/"/g, '\\"') + '"';
+  const ffmpegCmd = [py.cmd].concat(py.prefix).concat([fake]).map(quote).join(' ');
+  const port = await freePort();
+  try { fs.unlinkSync(frameFile); } catch (e) { /* ignore */ }
+  const child = cp.spawn(py.cmd, py.prefix.concat([daemon, '--tcp', '127.0.0.1:' + port, '--frame', frameFile, '--ffmpeg', ffmpegCmd, '--status', statusFile]), {
+    env: Object.assign({}, process.env, { FAKE_FRAMES: '30', FAKE_AUDIO_CHUNKS: '4', PYTHONIOENCODING: 'utf-8' }),
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const client = new PlayerClient({ tcp: '127.0.0.1:' + port, log: { warn: () => {} } });
+  try {
+    let ping = null;
+    for (let i = 0; i < 60 && !(ping && ping.ok); i++) {
+      await realDelay(100);
+      ping = await client.send({ op: 'ping' });
+    }
+    assert(ping && ping.ok, '播放器服务未启动:\n' + out.slice(-2000));
+    assert.strictEqual(typeof ping.ffmpeg, 'boolean');
+
+    const play = await client.send({
+      op: 'play', id: 'test-1', title: 'test', videoUrl: 'https://example.invalid/video', audioUrl: '',
+      headers: { Referer: 'https://www.bilibili.com/', 'User-Agent': 'test' }, audioDevice: 'off',
+      decodeWidth: 160, decodeHeight: 96, fps: 20, duration: 6, startAt: 0
+    });
+    assert(play && play.ok, 'play 失败: ' + JSON.stringify(play) + '\n' + out.slice(-1200));
+    await realDelay(450);
+    let s1 = await client.send({ op: 'status' });
+    assert(s1.state === 'playing' || s1.state === 'loading', 'play 后状态异常: ' + JSON.stringify(s1));
+    const fsize = 160 * 96 * 3 / 2;
+    const hdr = fs.readFileSync(frameFile);
+    assert.strictEqual(hdr.length, 64 + 3 * fsize, '帧文件大小不符');
+    assert.strictEqual(hdr.readUInt32LE(0), 0x4656474d, '帧文件 magic 不符');
+    assert.strictEqual(hdr.readUInt32LE(4), 1);
+    assert.strictEqual(hdr.readUInt32LE(8), 160); assert.strictEqual(hdr.readUInt32LE(12), 96);
+    assert.strictEqual(hdr.readUInt32LE(24), 3, 'nslot 应为 3');
+    assert.strictEqual(hdr.readUInt32LE(28), 1, 'matrix 应为 BT.709');
+    assert.strictEqual(hdr.readUInt32LE(32), 0, 'range 应为 limited');
+    const seq1 = hdr.readUInt32LE(16), slot1 = hdr.readUInt32LE(20);
+    assert(seq1 >= 1 && slot1 < 3, 'seq/slot 无效: ' + seq1 + '/' + slot1);
+    assert.strictEqual(hdr[64 + slot1 * fsize], ((seq1 - 1) * 13) % 200 + 16,
+      '帧数据与 seq 不一致: seq=' + seq1 + ' slot=' + slot1 + ' status=' + JSON.stringify(s1) + ' bytes=' + hdr.length + '\n' + out.slice(-800));
+
+    await realDelay(400);
+    const s2 = await client.send({ op: 'status' });
+    assert(s2.position > s1.position, '播放位置没有前进');
+    assert.strictEqual(s2.state, 'playing');
+    const seq2 = fs.readFileSync(frameFile).readUInt32LE(16);
+    assert(seq2 > seq1, '帧序号没有递增');
+
+    // 暂停：位置与帧序号冻结
+    assert((await client.send({ op: 'pause' })).ok);
+    const p1 = await client.send({ op: 'status' });
+    assert.strictEqual(p1.state, 'paused');
+    await realDelay(300);
+    const p2 = await client.send({ op: 'status' });
+    assert.strictEqual(p2.state, 'paused');
+    assert.strictEqual(fs.readFileSync(frameFile).readUInt32LE(16), seq2, '暂停后仍在写帧');
+    assert(Math.abs(p2.position - p1.position) < 0.08, '暂停后位置仍在前进');
+
+    // 继续与跳转
+    assert((await client.send({ op: 'resume' })).ok);
+    await realDelay(250);
+    const r1 = await client.send({ op: 'status' });
+    assert.strictEqual(r1.state, 'playing');
+    assert((await client.send({ op: 'seek', to: 1.0 })).ok);
+    await realDelay(250);
+    const sk = await client.send({ op: 'status' });
+    assert(sk.position >= 0.95 && sk.position < 2.5, '跳转后的位置不对: ' + sk.position);
+
+    // 30 帧 @20fps = 1.5 秒后自然结束
+    let ended = null;
+    for (let i = 0; i < 30; i++) { await realDelay(100); ended = await client.send({ op: 'status' }); if (ended.state === 'ended') break; }
+    assert.strictEqual(ended.state, 'ended', '播放结束状态未出现: ' + JSON.stringify(ended));
+
+    // 播放请求带 proxy 时，daemon 必须通过环境变量把代理交给 ffmpeg（假 ffmpeg 的 needproxy 检查）。
+    const viaProxy = await client.send({
+      op: 'play', id: 'proxy-1', videoUrl: 'https://example.invalid/needproxy', audioUrl: '',
+      headers: {}, audioDevice: 'off', decodeWidth: 160, decodeHeight: 96, fps: 20, duration: 6, startAt: 0,
+      proxy: 'http://127.0.0.1:45999'
+    });
+    assert(viaProxy && viaProxy.ok, '需要代理的 play 启动失败: ' + JSON.stringify(viaProxy));
+    let viaStatus = null;
+    for (let i = 0; i < 30; i++) {
+      await realDelay(100);
+      viaStatus = await client.send({ op: 'status' });
+      if (viaStatus.state === 'playing' || viaStatus.state === 'error' || viaStatus.state === 'ended') break;
+    }
+    assert(viaStatus.state === 'playing' || viaStatus.state === 'ended', 'ffmpeg 没有拿到代理环境变量: ' + JSON.stringify(viaStatus) + '\n' + out.slice(-800));
+    assert((await client.send({ op: 'stop' })).ok);
+
+    // 非法尺寸与失败 URL
+    const bad = await client.send({ op: 'play', id: 'bad', videoUrl: 'https://example.invalid/v', decodeWidth: 161, decodeHeight: 96, fps: 20 });
+    assert(bad && bad.ok === false && /偶数|尺寸/.test(bad.error), '非法尺寸应被拒绝: ' + JSON.stringify(bad));
+    const bad2 = await client.send({ op: 'play', id: 'bad2', videoUrl: 'https://example.invalid/fail', decodeWidth: 160, decodeHeight: 96, fps: 20, audioDevice: 'off', duration: 5 });
+    assert(bad2 && bad2.ok, '启动失败 URL 的 play 应返回 ok（随后报错）: ' + JSON.stringify(bad2));
+    let errStatus = null;
+    for (let i = 0; i < 30; i++) { await realDelay(100); errStatus = await client.send({ op: 'status' }); if (errStatus.state === 'error') break; }
+    assert.strictEqual(errStatus.state, 'error', 'ffmpeg 失败应使状态变为 error: ' + JSON.stringify(errStatus));
+    assert(errStatus.error && errStatus.error.length > 0);
+    assert((await client.send({ op: 'stop' })).ok);
+    const idle = await client.send({ op: 'status' });
+    assert.strictEqual(idle.state, 'idle');
+    console.log('Bilibili player daemon OK (python ' + py.cmd + ')');
+  } finally {
+    client.close();
+    try { child.kill(); } catch (e) { /* ignore */ }
+    await realDelay(200);
+    try { fs.unlinkSync(frameFile); } catch (e) { /* ignore */ }
+    try { fs.unlinkSync(statusFile); } catch (e) { /* ignore */ }
+  }
+}
+
+if (process.argv.includes('--daemon-only')) {
+  testPlayerDaemon().then(() => {
+    process.exitCode = missing.size ? 1 : 0;
+  }).catch((e) => { console.error(e && e.stack || e); process.exitCode = 1; });
+} else {
+  testStateMachine().then(() => testPlayerDaemon()).then(() => {
+    if (missing.size) {
+      console.log('MISSING GLYPHS: ' + Array.from(missing.entries()).map((x) => x[0] + 'x' + x[1]).join(' '));
+      process.exitCode = 1;
+    } else {
+      console.log('Bilibili preview OK: ' + (process.argv.includes('--preview') ? 'previews in dist/bilibili/preview-*.png' : 'no previews written'));
+    }
+  }).catch((e) => { console.error(e && e.stack || e); process.exitCode = 1; });
+}

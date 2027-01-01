@@ -1,0 +1,26 @@
+{
+  "id": "bilibili-player",
+  "kind": "tool",
+  "version": "0.1.0",
+  "title": "Bilibili Player",
+  "description": "为哔哩哔哩应用解码视频并输出音频：ffmpeg、I420 视频帧文件、ALSA 叠加通道。",
+  "mguHmi": ["ID8"],
+  "optional": true,
+  "uninstallable": true,
+  "files": [
+    { "path": "biliplay.py", "mode": "0644" },
+    { "path": "alsa_play.py", "mode": "0644" },
+    { "path": "biliplay.sh", "mode": "0755" },
+    { "path": "ffmpeg", "mode": "0755" },
+    { "path": "LICENSES.txt", "mode": "0644" }
+  ],
+  "units": [
+    { "name": "bilibili-player.service" }
+  ],
+  "enable": [
+    { "unit": "bilibili-player.service", "target": "oapcontroller.service" }
+  ],
+  "recmgr": ["bilibili-player"],
+  "restart": ["bilibili-player.service"],
+  "keepRunning": true
+}

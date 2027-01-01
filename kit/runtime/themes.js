@@ -48,6 +48,17 @@ const THEMES = {
         glow: '#ff9d0050', stripes: ['#ff9d00'], oil: '#ff9d00', bar: '#ff9d00', sel: '#ff9d00', marker: '#ffe2b0', ramp: ['#8a4b00', '#ff9d00', '#ffd27a'],
         hotRamp: ['#8a4b00', '#ff9d00', '#ff9d00', '#ff6a1f', '#ff3b1f'],
     },
+    bilibili: {
+        name: 'Bilibili Pink',
+        // 哔哩哔哩应用：深色底、品牌粉强调色、天蓝辅助色。
+        bg: '#080b12', panelTop: '#171d2c', panelBottom: '#101421', panelEdge: '#2a3347',
+        tab: '#f5f7fb', track: '#1b2232', tick: '#4d5a6b', text: '#f5f7fb', dim: '#94a0b8',
+        accent: '#fb7299', accent2: '#00aeec', ok: '#00aeec', warn: '#ffbf5a', crit: '#ff4d6a', cold: '#7fd1ff',
+        glow: '#fb729955', stripes: ['#fb7299'], oil: '#ff4d6a', bar: '#fb7299', hang: '#ff8fb3',
+        sel: '#fb7299', selText: '#ffffff', marker: '#ffffff',
+        ramp: ['#7a2f52', '#fb7299', '#ffb3c9'],
+        hotRamp: ['#7a2f52', '#fb7299', '#ff8fb3', '#ffbf5a', '#ffffff'],
+    },
 };
 
 function theme(id) { return THEMES[id] || THEMES.m_tricolour; }

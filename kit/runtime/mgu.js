@@ -615,6 +615,10 @@ async function runInner(impl) {
         peekVolume(ms) { return display.peekVolume(ms); },
         /** Kit 控屏时 hideButton(id) 隐藏已由页面控件代替的按钮。 */
         hideButton(id) { display.hideButton(id); },
+        /** 登记 mgu-render 视频帧文件（/dev/shm/mgu-video-<名称>），供 Recorder.video() 引用。 */
+        video(id, file) { return display.video(id, file); },
+        /** 渲染器是否报告视频能力（mgu-render/1 的 X_READY caps 含 16）。 */
+        videoSupported() { return display.videoSupported(); },
         /**
          * cv.scroll=true 时，手指拖动或旋钮滚动调用 onScroll 的 fn(dy)，正值向下滚，尽头返回 false。
          * 若 cv.scroll 提供 y 和 bar 的矩形，焦点先走过 y 上方按钮，再以滚动条高亮标识列表。

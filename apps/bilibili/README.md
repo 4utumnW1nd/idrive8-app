@@ -1,0 +1,178 @@
+# 哔哩哔哩（Bilibili）车机应用
+
+在宝马 iDrive 8（MGU）车机上浏览并播放 B 站内容：热门、全区排行、热搜搜索、视频详情、扫码登录，
+以及在停车时播放视频（含音频与叠加通道）。界面使用本仓库的 Kit 运行时绘制。
+
+> **阶段状态：0.2.0。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）。
+> **尚未在车机或模拟器上运行。** 已在电脑上通过：离线界面预览、完整入口状态机（假客户端/假播放器/假音频路由）、
+> 以及真实 `biliplay.py` 守护进程的集成测试（TCP 控制、假 ffmpeg、临时帧文件）。
+> 实车解码性能、音频是否可听、Store 对工具组件的安装都还需要上车验证。
+
+## 预览（电脑离屏渲染，非车机实拍）
+
+![热门](../../docs/screens/bilibili-hot.png)
+![热搜](../../docs/screens/bilibili-search-hot.png)
+![播放中](../../docs/screens/bilibili-detail-playing.png)
+![行驶中暂停](../../docs/screens/bilibili-detail-paused.png)
+![扫码登录](../../docs/screens/bilibili-mine-qr.png)
+
+## 功能
+
+| 页面/功能 | 内容 |
+|---|---|
+| 热门 | 热门视频第一组（1 条头图 + 4 条列表）；「下一组」翻页并自动取下一批接口数据 |
+| 排行 | 全区排行榜 100 条，每页 5 条，循环翻页 |
+| 搜索 | 热搜词（10 条）→ 点按查看搜索结果；结果页「返回」回到热搜。还没有屏幕键盘 |
+| 我的 | B 站客户端扫码登录、显示用户名/大会员、二次确认退出；Cookie 存在应用数据目录 |
+| 视频详情/播放 | 16:9 视频区；播放/暂停、±15 秒跳转、进度条与时间；点视频区域切换暂停；顶部「重播/重试/继续」按钮 |
+| 安全门 | 视频只在**新鲜车速信号且 ≤ 0.5 km/h** 时允许开始或继续；行驶中自动暂停；信号丢失按不允许处理 |
+| 设置 | 视频清晰度（480P/720P/1080P）、播放帧率（15/24/30）、音频输出（叠加通道/关闭）、配色、布局、渲染方式 |
+
+底栏按钮：**下一组**、**刷新**、**返回**、**切换栏目**、**设置**（由 `app.json` 生成）。
+触摸与 iDrive 旋钮焦点由 Kit 的 `cv.target` 处理。
+
+## 播放器架构
+
+```
+App (OAP Node 8, uid 应用)
+ ├─ bili.js         获取 playurl：选 AVC 视频流 + 音频流；请求使用 mgu-uplink 租约 DNS（uplink.js）
+ ├─ cdn_proxy.js    仅监听 127.0.0.1 的 HTTPS CONNECT 代理，只允许 B 站 CDN 域名:443，用租约 DNS 解析
+ ├─ audio_route.js  通过音频管理器把 1048 OAPGenericOverlay 接到 1024 MediaSink_Front
+ ├─ player_client.js  /run/bilibili-player/ctl.sock，一行一个 JSON
+ └─ mgu-render 视频协议：ctx.video(1, '/dev/shm/mgu-video-bili') + Recorder.video() → VIDEO op 19
+
+bilibili-player 服务 (root, mgu-python)                     biliplay.py
+ ├─ 视频 ffmpeg：URL → rawvideo I420（解码尺寸由 App 计算，如 854×480@24）
+ │    → /dev/shm/mgu-video-bili（64 字节头 + 3 槽环形缓冲，mgu-render 视频协议）
+ ├─ 音频 ffmpeg：URL → S16LE → alsa_play.py → plug:smartx:<叠加通道>（24 kHz 单声道）
+ └─ 暂停 = 停止读取 + SIGSTOP；继续 = SIGCONT；跳转 = 用 -ss 重启 ffmpeg
+```
+
+- 应用声明 `"internet": true`；MGU Store 构建写入 `mguInternet: true`，`mgu-uplink` 按应用 uid 放行并写租约。
+- 系统 resolver 不能解析公网域名：B 站 API 的 HTTPS 请求与 CDN 代理都用 `uplink.json` / `lease.json` 里的 DNS 服务器
+ （`dns.Resolver.setServers`）。`bili.js` 的 `https.request` 传入自定义 `lookup`。
+- 解码服务以 root 运行，写 `/dev/shm/mgu-video-bili`（mgu-render 允许 root 拥有的帧文件）。它自己**不**直连外网：
+  ffmpeg 通过 `http_proxy` 指向 App 启动的本机代理；代理由 App 的 uid 联网。
+- 音频：`alsa_play.py`（复制自本仓库 `tools/iconix-audiod/alsa_play.py`）打开 `plug:smartx:<通道>`；
+  `audio_route.js` 按 `car_route.js` 的 overlay 路由，把叠加音源接到前排输出。连接（实车约 6 秒）期间车机会压低原音乐，
+  停止/结束时断开恢复。音频输出为 **24 kHz 单声道**，是原车叠加提示音通道的格式。
+- 应用在播放期间每 450 ms 轮询一次 `status`；每帧重绘时间隔 ≤450 ms，保证渲染器保活（>3 秒静默会被隐藏）。
+
+### 播放流程
+
+1. 详情页点击「播放」→ 先检查渲染器 `video` 能力、车速信号新鲜且停车。
+2. `playurl(bvid, cid, qn)`：清晰度设置映射到 qn（480→32、720→64、1080→80）；未登录实际只能拿到 480P/360P。
+3. 计算解码尺寸：`decodeHeight = min(视频流高度, 清晰度高度)`，宽高取偶数；分辨率上限 2048，且需满足 mgu-render 的
+   单帧 ≤ 12 MiB 限制。
+4. 「音频输出=叠加通道」时先 `route.connect(9000)`；失败则提示并仅播放画面。
+5. 启动本机 CDN 代理，向播放器发送 `play`：URL、Referer/User-Agent、解码尺寸、fps、时长、代理地址。
+6. 播放器回 `ok` 后，App 用 `status` 推进阶段（starting→playing/paused/ended/error），并更新进度。
+7. 返回列表 / 切栏目 / 换视频 / 播放结束 / 出错时停止或释放：`stop`、断开音频通道、关闭 CDN 代理。
+
+### 安全门（重要）
+
+- 订阅 `de.bmw.infotainment.vehicle.Vehicle2.statusCarSpeed2`，原值 × 0.015625 km/h；65535 无效；
+  新鲜窗口 8 秒。**没有新鲜车速或信号不可用时不播放、不恢复。**
+- 轮询循环中持续检查：行驶中（或信号过期）正在播放 → 自动 `pause`，显示“行驶中已暂停，停车后可继续”；
+  在 `starting` 阶段检测到移动 → `stop` 并提示重新播放。暂停时点「继续」仍会再次检查停车状态。
+- 这只是应用层限制，不是原厂 DRM/安全认证；使用者仍需遵守当地法规，不要在行车中观看视频。
+
+## 安装
+
+1. 车机上已有 MGU Store 及基础组件：`mgu-render` **≥ 0.4.0**（视频协议，`X_READY` caps 含 16）、
+   `mgu-uplink`（联网）、`mgu-python`（随更新器安装）。
+2. Store → 设置 → 添加来源 `4utumnW1nd/idrive8-app`，分支 `main`，检查更新。
+3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.1.0`，Store 会同时安装工具源里的
+   **Bilibili Player**（`tools/bilibili-player`）。工具也可在 Store 的 Tools 页单独看到。
+4. 按提示重启车机（iDrive 8 下次启动生效）。
+5. 打开应用，进设置选择清晰度/帧率/音频输出；详情页点击播放（需停车）。
+
+## 构建与验证
+
+离线预览（不需要 BMW SDK，产物不可安装）：
+
+```powershell
+python kit/tools/build.py bilibili --language zh-CN --preview-only
+node kit/tools/test_bilibili.js --preview
+```
+
+设置环境变量 `BILIPLAY_PYTHON` 为 Python 3 可执行文件后，测试还会启动
+`tools/bilibili-player/biliplay.py`（测试模式：`--tcp 127.0.0.1:端口`、`--frame` 临时文件、假 ffmpeg），
+经 `PlayerClient` 做真实进程集成测试。没有 Python 时该项自动跳过。
+
+测试覆盖：
+
+- 12 个界面状态离屏绘制、字形覆盖、可点击区域边界与注册顺序（播放按钮不被视频区域盖住）；
+- `Recorder.video()` 的 op 19 编码、视频标识集合在 reset/append 中的行为；
+- 入口状态机（假客户端/假播放器/假音频路由/假 CDN 代理）：栏目、搜索、详情、播放全流程、跳转、用户暂停与继续、
+  行驶自动暂停、行驶中拒绝继续、返回停止并断开音频、翻页、扫码、登录、二次确认退出；
+- 播放器守护进程：帧文件头（magic/version/尺寸/nslot/matrix/range/seq/slot）、帧数据与 seq 一致性、
+  按帧率推进、暂停冻结位置与帧序号、继续、跳转、自然结束、拒绝非法尺寸、ffmpeg 失败进入 error、
+  代理环境变量传给 ffmpeg、停止后回到 idle。
+
+可安装车机构建：
+
+1. 将自己从车机导出的 BMW OAP SDK 放到仓库根目录的 `oap-sdk/`（`index.js`、`package.json`）。
+2. `python kit/tools/build.py bilibili --language zh-CN`；产物在 `dist/`。不要公开分发含宝马专有 SDK 的构建产物。
+
+### 车机/模拟器上待验证（当前无环境）
+
+- Store 是否能从 `mgu-repo.json` 的 `tools` 源安装 `bilibili-player`（含 7.5 MB 的 ffmpeg 文件），以及
+  `recmgr` / `keepRunning` / systemd 单元在该固件上的行为；
+- 车机自带 ffmpeg 二进制（FFmpeg 7.1.5）解码 B 站 DASH（带 `Referer`/`User-Agent`）是否正常、AVC 硬/软解帧率；
+- 通过本机 CONNECT 代理（`http_proxy` 环境变量）取流是否正常，代理对 CDN 主机名白名单是否完整；
+- SOME/IP 车速信号（iDrive 8 上接口与字段可用性）和 `audio_route.js` 的叠加路由是否与 iconix_sounds 一样工作、
+  ALSA `plug:smartx:Media_Overlay_Converter_Source_CF_24_MONO` 是否存在、24 kHz 单声道是否可听、是否会把原音乐压低/恢复；
+- mgu-render 是否报告 `video` 能力、视频帧是否被接受（root 拥有）、叠加控件的触摸/旋钮命中；
+- 480P@24 在 Atom 上的 CPU、内存与音画同步（当前没有做显式的音画时钟对齐，视频按墙钟节奏、音频由 ALSA 自行推进）；
+- 登录后 720P/1080P 的清晰度、DASH 流 URL 过期与重新获取。
+
+## 已知限制与风险
+
+- **非官方接口**：B 站网页端接口没有开放平台承诺，可能变更或触发风控（-412/-352）；第三方客户端的使用需自行遵守
+  B 站用户协议，账号风险由使用者承担。未实现番剧/直播/动态/弹幕/字幕、离线下载、封面图（JPEG 解码）。
+- 音频只有叠加通道（24 kHz 单声道）或关闭；没有片内音量/音轨选择；暂停后恢复可能有 ALSA 欠载杂音，尚未实车调校。
+- 暂停时不允许跳转；播放结束停止音频解码；`stop` 后位置归零。跳转时视频与音频分别以 `-ss` 重启，不保证毫秒级对齐。
+- 守护进程每帧写入前按 `k/fps` 墙钟节拍；解码落后会直接写最新帧（渲染器丢中间帧），长时间落后时音画会偏移。
+- 应用文字清洗会丢弃字库没有的字符（表情符号等），生僻字同样会被丢弃；字库仍为 3916 字 32px 图集（约 1.37 MB），
+  会被切成约 8 块占用 mgu-render 共享字形图集，需上车用 `journalctl -u mgu-render` 确认空间。
+- `MAX_FRAME_BYTES` 检查的是单帧 12 MiB；mgu-render 也按 `w×h×3` 计算占用，1080P（约 6.2 MB）单路可用，4K 解码未启用。
+- 仅声明 iDrive 8（`mguHmi: ["ID8"]`）。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `app.json` | 应用标识、按钮、设置、`internet`、`requires`、车速与音频管理器信号声明 |
+| `main.js` | 入口与状态机：列表/详情/登录/播放流程、安全门、轮询、绘制循环 |
+| `bili.js` | Node 内置模块实现的 B 站客户端：Cookie、WBI 签名、接口、playurl、错误归类 |
+| `ui.js` | 全部画面绘制与可点击区域（含播放器叠加控件） |
+| `player_client.js` | 播放器控制 Socket 客户端（一行一个 JSON；支持测试用 TCP） |
+| `audio_route.js` | 音频管理器叠加通道（1048→1024）的连接/校验/断开/清理 |
+| `cdn_proxy.js` | 127.0.0.1 上的 HTTPS CONNECT 代理（B 站 CDN 白名单 + 租约 DNS） |
+| `uplink.js` | 读取 mgu-uplink 租约，提供 `dns.LookupFunction` |
+| `bilibili-cjk.json` | 应用专用中文字库（脚本生成，约 1.37 MB） |
+| `common3500.txt` | 通用规范汉字表一级字，字库烘焙输入 |
+| `icon.png` | 应用图标 |
+| `../../tools/bilibili-player/biliplay.py` | 播放器守护进程（ffmpeg、I420 帧文件、ALSA、控制 Socket） |
+| `../../tools/bilibili-player/alsa_play.py` | ALSA 播放助手（来自 iconix-audiod，MIT） |
+| `../../tools/bilibili-player/ffmpeg` | FFmpeg 7.1.5 静态 x86-64 二进制（LGPL-2.1+，OpenSSL 1.1.1） |
+| `../../tools/bilibili-player/test_fake_ffmpeg.py` | 测试用假 ffmpeg（不安装到车机） |
+| `../../kit/runtime/record.js` / `display.js` / `renderd.js` / `mgu.js` | Kit 视频渲染支持：op 19、VIDEO 消息、`ctx.video`、能力检测 |
+| `../../kit/runtime/themes.js` / `fonts.js` | `bilibili` 主题；无 cyrillic 字库时回退 cjk |
+| `../../kit/tools/build.py` | 写入 `mguInternet`；应用自带字库替换 |
+| `../../kit/tools/bake_bilibili_fonts.py` | 字库烘焙 |
+| `../../kit/tools/test_bilibili.js` | 预览、状态机与守护进程集成测试 |
+| `../../kit/tools/bilibili-fixtures.json` | 真实接口抓取的预览数据 |
+| `../../mgu-repo.json` | 注册 `bilibili-player` 工具 |
+
+## 致谢与许可证
+
+- 非官方第三方项目，与哔哩哔哩（bilibili）及宝马（BMW）均无关联。
+- 播放器参考了社区项目 [IterioDev/car-apps](https://github.com/IterioDev/car-apps)（`mgu-ytplay`）与
+  [NamelsMissing/mgu-apps](https://github.com/NamelsMissing/mgu-apps)（MGU Video Hub）的思路；
+  `bilibili-player` 的 `ffmpeg` 二进制来自社区工具 `drake1804-ytplay` 0.1.16（AQ_MGU 目录，
+  sha256 `84cfdce824a07dc575697d1462a7fe64433d4ba0f791e87837366e6de6a24655`，FFmpeg 7.1.5，LGPL-2.1-or-later，
+  链接 OpenSSL 1.1.1）。许可证说明见 `tools/bilibili-player/LICENSES.txt`；分发时请自行评估 LGPL 合规（提供源码/可替换方式）。
+- `alsa_play.py` 复制自本仓库 `tools/iconix-audiod`（MIT）。
+- 中文字形来自 Noto Sans SC（SIL OFL 1.1，许可证见 `kit/runtime/fonts/OFL-NotoSansSC.txt`）。

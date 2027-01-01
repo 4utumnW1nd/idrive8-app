@@ -1,0 +1,28 @@
+# 哔哩哔哩播放器服务，由 MGU Store 按 tools/bilibili-player/component.json 安装。
+# 以 root 运行：负责写 /dev/shm/mgu-video-bili（mgu-render 接受 root 拥有的帧文件）和打开 ALSA 叠加通道；
+# ffmpeg 只连接应用在本机 127.0.0.1 上启动的 CDN 代理，不需要 root 直接访问外网。
+[Unit]
+Description=Bilibili player (ffmpeg decode, mgu-render video frames, ALSA audio)
+After=oapcontroller.service avbstreamhandler.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+RuntimeDirectory=bilibili-player
+RuntimeDirectoryMode=0755
+ExecStart=/bin/sh /var/opt/bilibili-player/current/biliplay.sh
+Restart=always
+RestartSec=3
+# 与界面协调调度，避免解码高峰拖慢 HMI。
+Slice=standard.slice
+Nice=5
+CPUQuota=250%
+# 与 ytplay 相同的上限：cgroup v1 用 MemoryLimit，v2 用 MemoryMax。
+MemoryLimit=400M
+MemoryMax=400M
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=oapcontroller.service

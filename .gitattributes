@@ -5,3 +5,5 @@
 *.gif binary
 *.mgu binary
 *.pack binary
+# bilibili-player 随工具发布的 Linux x86-64 ffmpeg 可执行文件，禁止换行转换。
+tools/bilibili-player/ffmpeg binary
