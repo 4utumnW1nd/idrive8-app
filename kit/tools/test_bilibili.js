@@ -62,7 +62,8 @@ function blankState() {
     logoutArmedUntil: 0,
     playback: null,
     videoSupported: true,
-    speedGateOn: true
+    speedGateOn: true,
+    audioRouteReady: true
   };
 }
 
@@ -164,6 +165,10 @@ assert(hasLabel(r, '1:23 / 6:45'), '播放进度时间缺失');
 assert(r.hits.some((h) => h.key === 'seek-15') && r.hits.some((h) => h.key === 'seek+15'), '缺少 ±15 秒目标');
 // 视频区域目标必须最后注册，避免盖住 ±15 秒按钮。
 assert.strictEqual(r.hits[r.hits.length - 1].key, 'play-box');
+
+/* ---------- 详情：播放中，音频叠加通道仍在连接/重试 ---------- */
+r = render('detail-audio-pending', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid), audioRouteReady: false }));
+assert(r.labels.includes('音频连接中…'), '音频通道未就绪时应显示连接中提示');
 
 /* ---------- 详情：行驶中暂停 ---------- */
 r = render('detail-paused', stateWith({ detail: detailState.detail, playback: pb(fixtures.detail.bvid, { phase: 'paused', pausedBy: 'motion', position: 83 }) }));
@@ -328,10 +333,14 @@ async function testStateMachine() {
       return Promise.resolve({ ok: true });
     }
   };
-  const routeState = { connects: 0, disconnects: 0 };
+  const routeState = { connects: 0, disconnects: 0, hold: false, pending: null };
   let proxyRoutes = null;
   function FakeRoute() {
-    this.connect = () => { routeState.connects++; return Promise.resolve(true); };
+    this.connect = () => {
+      routeState.connects++;
+      if (routeState.hold) return new Promise((resolve) => { routeState.pending = () => resolve(true); });
+      return Promise.resolve(true);
+    };
     this.disconnect = () => { routeState.disconnects++; return Promise.resolve(); };
     this.cleanup = () => Promise.resolve();
   }
@@ -373,7 +382,7 @@ async function testStateMachine() {
   global.setTimeout = (fn, ms) => { timers.push({ fn: fn, ms: ms, cleared: false }); return timers.length; };
   global.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; };
   const handlers = {};
-  let loopFn = null, targets = [];
+  let loopFn = null, targets = [], lastLabels = [];
   const noop = () => {};
   const log = { info: noop, warn: noop, error: noop, debug: noop };
   const settings = { values: {}, get(k) { return this.values[k]; }, set: noop };
@@ -383,6 +392,9 @@ async function testStateMachine() {
     canvas: (w, h) => {
       const cv = new Canvas(w, h);
       targets = [];
+      lastLabels = [];
+      const origText = cv.text.bind(cv);
+      cv.text = (s, x, y, size, color, opts) => { lastLabels.push(String(s)); return origText(s, x, y, size, color, opts); };
       cv.target = (x, y, w2, h2, run, key, r) => { targets.push({ x: x, y: y, w: w2, h: h2, run: run, key: key, r: r }); };
       return cv;
     },
@@ -502,6 +514,22 @@ async function testStateMachine() {
     assert(key('hero-search'), '详情返回后不在搜索结果');
     assert(reqCount('stop') > stopsBefore, '返回时没有停止播放器');
     assert(routeState.disconnects >= 1, '返回时没有断开音频通道');
+
+    // 音频通道连接慢：不阻塞视频开始，界面显示「音频连接中…」；就绪后提示消失。
+    routeState.hold = true;
+    await press('hero-search');
+    const playsBeforeHold = reqCount('play');
+    await press('primary');
+    await flush(14); await frame(); await frame();
+    assert(reqCount('play') === playsBeforeHold + 1, '音频通道未就绪时视频没有启动');
+    assert.strictEqual(playerState.lastPlay.audioDevice, 'smartx:Media_Overlay_Converter_Source_CF_24_MONO', '音频通道未就绪时播放器应已带音频启动');
+    assert(typeof routeState.pending === 'function', '后台没有在连接音频通道');
+    assert(lastLabels.indexOf('音频连接中…') >= 0, '音频连接中提示缺失: ' + lastLabels.slice(0, 10).join('|'));
+    routeState.pending(); routeState.hold = false;
+    await flush(4); await frame();
+    assert(lastLabels.indexOf('音频连接中…') < 0, '音频通道就绪后提示应消失');
+    handlers.BTN_BACK(); await flush(8); await frame();
+    assert(key('hero-search'), '第二次返回后不在搜索结果');
 
     handlers.BTN_BACK(); await flush(); await frame();
     assert(key('hot-0'), '搜索结果按返回应回到热搜');

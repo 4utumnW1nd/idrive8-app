@@ -3,7 +3,7 @@
 在宝马 iDrive 8（MGU）车机上浏览并播放 B 站内容：热门、全区排行、热搜搜索、视频详情、扫码登录，
 以及在停车时播放视频（含音频与叠加通道）。界面使用本仓库的 Kit 运行时绘制。
 
-> **阶段状态：0.2.4。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
+> **阶段状态：0.2.5。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
 > 0.2.1 新增「车速限制」设置，可在车辆未启动（无车速信号）或行驶中时关闭车速检测播放视频；
 > 0.2.2 修复中文发虚：字库改为 40px，界面中文逻辑字号限制在 30 以内；
 > 0.2.3 修复“视频解码中断（ffmpeg 退出码 8）”：B 站 playurl 会优先返回非 443 端口的 PCDN 主机
@@ -12,7 +12,10 @@
 > 0.2.4 修复“Protocol not found”：随包 ffmpeg 的协议白名单（file,pipe,tcp,tls,http,https,crypto）**没有 httpproxy**，
 > 而 ffmpeg 的 https 走代理时会打开 `httpproxy`。现改为 App 内的 **HTTP 反向代理**：App 用 Node https（租约 DNS，
 > 支持 PCDN 非 443 端口与备用地址回退）取上游流，ffmpeg 只读本机 `http://127.0.0.1:<port>/media/<id>`，只用 http 协议。
-> 随 0.2.3/0.2.4 更新 **Bilibili Player 工具需 0.1.1**（`app.json` 的 `requires` 已同步，Store 会先装工具）。
+> 0.2.5 修复“音频通道未就绪，只能播放视频”：音频叠加通道不再阻塞视频开始（实车约 6 秒、个别车机更慢），
+> 改为后台等待/重试，连接就绪后声音自然可听；播放中未就绪时视频左上角显示“音频连接中…”。音频管理器接口补上与
+> 模拟声浪相同的广播订阅。
+> 随 0.2.3/0.2.5 更新 **Bilibili Player 工具需 0.1.1**（`app.json` 的 `requires` 已同步，Store 会先装工具）。
 > **尚未在车机或模拟器上运行。** 已在电脑上通过：离线界面预览、完整入口状态机（假客户端/假播放器/假音频路由）、
 > 以及真实 `biliplay.py` 守护进程的集成测试（TCP 控制、假 ffmpeg、临时帧文件）。
 > 实车解码性能、音频是否可听、Store 对工具组件的安装都还需要上车验证。
@@ -48,7 +51,7 @@ App (OAP Node 8, uid 应用)
  ├─ bili.js         获取 playurl：选 AVC 视频流 + 音频流；请求使用 mgu-uplink 租约 DNS（uplink.js）
  ├─ cdn_proxy.js    仅监听 127.0.0.1 的本地 HTTP 媒体代理：App 用 Node https（租约 DNS）读取本次 playurl 的
  │                  视频/音频主地址，4xx/超时自动回退备用地址，再以 http://127.0.0.1:<port>/media/<id> 提供给 ffmpeg；透传 Range
- ├─ audio_route.js  通过音频管理器把 1048 OAPGenericOverlay 接到 1024 MediaSink_Front
+ ├─ audio_route.js  通过音频管理器把 1048 OAPGenericOverlay 接到 1024 MediaSink_Front；后台等待 CS_CONNECTED 并重试
  ├─ player_client.js  /run/bilibili-player/ctl.sock，一行一个 JSON
  └─ mgu-render 视频协议：ctx.video(1, '/dev/shm/mgu-video-bili') + Recorder.video() → VIDEO op 19
 
@@ -67,6 +70,9 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 - 音频：`alsa_play.py`（复制自本仓库 `tools/iconix-audiod/alsa_play.py`）打开 `plug:smartx:<通道>`；
   `audio_route.js` 按 `car_route.js` 的 overlay 路由，把叠加音源接到前排输出。连接（实车约 6 秒）期间车机会压低原音乐，
   停止/结束时断开恢复。音频输出为 **24 kHz 单声道**，是原车叠加提示音通道的格式。
+  与 iconix_sounds 一样，先订阅 `volumeChanged / mainVolumeChanged / sinkVolumeChanged` 再调用音频管理器；
+  播放一开始就带音频启动解码器，叠加通道在后台等待 `CS_CONNECTED`（最长 20 秒后重新尝试，直到停止/结束/出错），
+  因此开头几秒可能听不到声音，通道就绪后即可听到，且不阻塞画面。
 - 应用在播放期间每 450 ms 轮询一次 `status`；每帧重绘时间隔 ≤450 ms，保证渲染器保活（>3 秒静默会被隐藏）。
 
 ### 播放流程
@@ -75,7 +81,8 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 2. `playurl(bvid, cid, qn)`：清晰度设置映射到 qn（480→32、720→64、1080→80）；未登录实际只能拿到 480P/360P。
 3. 计算解码尺寸：`decodeHeight = min(视频流高度, 清晰度高度)`，宽高取偶数；分辨率上限 2048，且需满足 mgu-render 的
    单帧 ≤ 12 MiB 限制。
-4. 「音频输出=叠加通道」时先 `route.connect(9000)`；失败则提示并仅播放画面。
+4. 「音频输出=叠加通道」时后台开始 `route.connect(20000)` 并在未就绪时每 2.5 秒重试；不等待它，直接带音频启动播放器。
+   播放中音频通道未就绪时左上角显示“音频连接中…”，就绪后消失；若播放器报音频输出失败则提示仅播放画面。
 5. 启动本机 HTTP 媒体代理，向播放器发送 `play`：本机视频/音频地址（`/media/video`、`/media/audio`）、请求头、解码尺寸、fps、时长。
 6. 播放器回 `ok` 后，App 用 `status` 推进阶段（starting→playing/paused/ended/error），并更新进度。
 7. 返回列表 / 切栏目 / 换视频 / 播放结束 / 出错时停止或释放：`stop`、断开音频通道、关闭本地媒体代理。
@@ -117,12 +124,13 @@ node kit/tools/test_bilibili.js --preview
 
 测试覆盖：
 
-- 13 个界面状态离屏绘制（含关闭车速限制的提示）、字形覆盖、可点击区域边界与注册顺序（播放按钮不被视频区域盖住）；
+- 14 个界面状态离屏绘制（含关闭车速限制与“音频连接中…”提示）、字形覆盖、可点击区域边界与注册顺序（播放按钮不被视频区域盖住）；
 - 字体清晰度回归：所有中文逻辑字号必须 ≤ 30（iDrive 8 全屏放大 1.319 倍后仍小于 40px 图集），
   字库基础字号必须 ≥ 40；
 - `Recorder.video()` 的 op 19 编码、视频标识集合在 reset/append 中的行为；
 - 入口状态机（假客户端/假播放器/假音频路由/假 CDN 代理）：栏目、搜索、详情、播放全流程、跳转、用户暂停与继续、
-  行驶自动暂停、行驶中拒绝继续、关闭车速限制后行驶中不暂停且可继续、返回停止并断开音频、翻页、扫码、登录、二次确认退出；
+  行驶自动暂停、行驶中拒绝继续、关闭车速限制后行驶中不暂停且可继续、音频通道未就绪时视频照常开始并显示“音频连接中…”、
+  就绪后提示消失、返回停止并断开音频、翻页、扫码、登录、二次确认退出；
 - 播放器守护进程：帧文件头（magic/version/尺寸/nslot/matrix/range/seq/slot）、帧数据与 seq 一致性、
   按帧率推进、暂停冻结位置与帧序号、继续、跳转、自然结束、拒绝非法尺寸、ffmpeg 失败进入 error、
   `-http_proxy` 参数传给 ffmpeg、停止后回到 idle；
@@ -142,6 +150,7 @@ node kit/tools/test_bilibili.js --preview
   （4483/8082 等）是否可达（主地址失败会自动回退备用地址）；实车解码帧率与音画同步；
 - SOME/IP 车速信号（iDrive 8 上接口与字段可用性）和 `audio_route.js` 的叠加路由是否与 iconix_sounds 一样工作、
   ALSA `plug:smartx:Media_Overlay_Converter_Source_CF_24_MONO` 是否存在、24 kHz 单声道是否可听、是否会把原音乐压低/恢复；
+  若仍无声音，查看应用日志里的 `bilibili: audio route …` / `bilibili: AM …` 行与 `/tmp/bilibili-player.json` 的 `audio` 字段；
 - mgu-render 是否报告 `video` 能力、视频帧是否被接受（root 拥有）、叠加控件的触摸/旋钮命中；
 - 480P@24 在 Atom 上的 CPU、内存与音画同步（当前没有做显式的音画时钟对齐，视频按墙钟节奏、音频由 ALSA 自行推进）；
 - 登录后 720P/1080P 的清晰度、DASH 流 URL 过期与重新获取。

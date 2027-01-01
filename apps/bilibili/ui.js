@@ -358,6 +358,13 @@ function drawDetail(cv, st) {
     }
   }
 
+  // 音频叠加通道仍在连接/重试时，在视频左上角提示；声音就绪后自动消失。
+  if (pb && (pb.phase === 'playing' || pb.phase === 'starting') && pb.audio && st.audioRouteReady === false) {
+    const w = Wd(cv, '音频连接中…', 18) + 30;
+    cv.roundRect(px + 16, py + 16, w, 32, 16, '#0b0f17d9');
+    T(cv, '音频连接中…', px + 16 + w / 2, py + 16 + 22, 18, C.amber, { align: 'center' });
+  }
+
   /* 右侧信息 */
   const playingNow = pb && (pb.phase === 'playing' || pb.phase === 'starting');
   cv.roundRect(1392, 100, 176, 46, 23, playingNow ? '#232b3e' : C.pink);

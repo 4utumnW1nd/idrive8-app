@@ -72,12 +72,14 @@ mgu.run({
       playback: null,
       videoSupported: false,
       speedGateOn: true,
+      audioRouteReady: false,
       dirty: true
     };
     let qrTimer = null;
     let lastDraw = 0;
     let lastPoll = 0, pollBusy = false, playSeq = 0;
     let proxy = null;
+    let audioRouteTimer = null;
 
     function setting(key, def) {
       try {
@@ -211,6 +213,8 @@ mgu.run({
     async function stopPlayback() {
       const pb = st.playback;
       st.playback = null; st.dirty = true;
+      stopAudioRouteRetry();
+      st.audioRouteReady = false;
       if (pb && pb.token) { try { await player.send({ op: 'stop' }); } catch (e) { /* ignore */ } }
       try { await route.disconnect(); } catch (e) { /* ignore */ }
       await closeProxy();
@@ -225,6 +229,37 @@ mgu.run({
     async function closeProxy() {
       const p = proxy; proxy = null;
       if (p) { try { await p.close(); } catch (e) { /* ignore */ } }
+    }
+
+    function stopAudioRouteRetry() {
+      if (audioRouteTimer) { clearTimeout(audioRouteTimer); audioRouteTimer = null; }
+    }
+    /**
+     * 音频叠加通道（1048→1024）在实车约需 6 秒才 CS_CONNECTED，个别车机更慢或暂时拒绝。
+     * 不阻塞视频开始：先带音频启动播放器，连接在后台等待/重试，就绪后声音自然可听；失败也不影响画面。
+     */
+    function beginAudioRoute(token) {
+      stopAudioRouteRetry();
+      const attempt = () => {
+        audioRouteTimer = null;
+        const pb = st.playback;
+        if (!pb || pb.token !== token || !pb.audio) return;
+        Promise.resolve().then(() => route.connect(20000)).then((ok) => {
+          const cur = st.playback;
+          if (!cur || cur.token !== token || !cur.audio) return;
+          if (ok) {
+            if (!st.audioRouteReady) { st.audioRouteReady = true; st.dirty = true; log.info('bilibili: 音频通道已就绪'); }
+            return;
+          }
+          audioRouteTimer = setTimeout(attempt, 2500);
+        }, (e) => {
+          const cur = st.playback;
+          if (!cur || cur.token !== token || !cur.audio) return;
+          log.warn('bilibili: 音频通道连接失败，稍后重试: ' + (e && e.stack || e));
+          audioRouteTimer = setTimeout(attempt, 2500);
+        });
+      };
+      attempt();
     }
 
     async function playVideo() {
@@ -246,6 +281,7 @@ mgu.run({
       const token = v.bvid + '-' + (++playSeq);
       st.playback = { bvid: v.bvid, token: token, phase: 'preparing', position: 0, duration: Number(v.duration) || 0,
         message: '正在获取播放地址…', pausedBy: null, audio: false, at: Date.now() };
+      st.audioRouteReady = false;
       st.dirty = true;
       try {
         if (!d.full) await reloadDetail();
@@ -261,14 +297,12 @@ mgu.run({
         if (dh > 2048) dh = 2048;
         if (dw > 2048) dw = 2048;
         const useAudio = String(setting('audio', 'overlay')) === 'overlay' && pu.audio && pu.audio.url;
-        let audioOn = false;
+        const audioOn = !!useAudio;
         if (useAudio) {
-          st.playback.message = '正在连接音频通道（最多约 9 秒）…'; st.dirty = true;
-          let ok = false;
-          try { ok = await route.connect(9000); } catch (e) { log.warn('bilibili: audio route: ' + (e && e.stack || e)); }
-          if (!st.playback || st.playback.token !== token) { try { await route.disconnect(); } catch (e) { /* ignore */ } return; }
-          audioOn = !!ok;
-          if (!ok) markNotice('音频通道未就绪，先只播放画面');
+          st.playback.audio = true;
+          st.playback.message = '正在连接音频通道（约需数秒）…'; st.dirty = true;
+          markNotice('正在连接音频通道（约需数秒）…');
+          beginAudioRoute(token);
         }
         if (!parked()) throw new Error(speedFresh() ? '车辆开始移动，已取消播放' : '车速信号不可用，已取消播放');
         // 本机媒体代理：App 用 Node https（租约 DNS，可访问 PCDN 非 443 端口）取上游流，再以普通 HTTP 给 ffmpeg。
@@ -297,6 +331,8 @@ mgu.run({
         const cur = st.playback;
         if (cur && cur.token === token) {
           cur.phase = 'error'; cur.message = friendly(e); cur.audio = false;
+          stopAudioRouteRetry();
+          st.audioRouteReady = false;
           try { await player.send({ op: 'stop' }); } catch (e2) { /* ignore */ }
           try { await route.disconnect(); } catch (e2) { /* ignore */ }
           await closeProxy();
@@ -360,12 +396,16 @@ mgu.run({
       } else if (s.state === 'ended') {
         if (pb.phase !== 'ended') {
           pb.phase = 'ended'; pb.message = '播放结束'; pb.pausedBy = null;
+          stopAudioRouteRetry();
+          st.audioRouteReady = false;
           route.disconnect().catch(() => {});
           closeProxy();
         }
       } else if (s.state === 'error') {
         if (pb.phase !== 'error') {
           pb.phase = 'error'; pb.message = s.error || '播放器错误'; pb.pausedBy = null;
+          stopAudioRouteRetry();
+          st.audioRouteReady = false;
           route.disconnect().catch(() => {});
           closeProxy();
         }
@@ -377,7 +417,12 @@ mgu.run({
           pb.phase = 'error'; pb.message = '播放器没有开始播放';
         }
       }
-      if (s.audio === 'error' && pb.audio) { pb.audio = false; pb.message = '音频输出失败，仅播放画面'; }
+      if (s.audio === 'error' && pb.audio) {
+        pb.audio = false; pb.message = '音频输出失败，仅播放画面';
+        stopAudioRouteRetry();
+        st.audioRouteReady = false;
+        route.disconnect().catch(() => {});
+      }
     }
 
     async function pollPlayer(force) {
@@ -413,6 +458,8 @@ mgu.run({
         st.dirty = true;
       } else if (pb.phase === 'starting') {
         pb.phase = 'error'; pb.message = speedFresh() ? '车辆开始移动，播放已取消；停车后请重新点击播放' : '车速信号不可用，播放已取消';
+        stopAudioRouteRetry();
+        st.audioRouteReady = false;
         st.dirty = true;
         player.send({ op: 'stop' });
         route.disconnect().catch(() => {});

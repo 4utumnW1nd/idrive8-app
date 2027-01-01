@@ -54,6 +54,16 @@ class OverlayRoute {
     if (this.am) return;
     if (!this.signals || typeof this.signals.proxy !== 'function') throw new Error('SOME/IP-Schnittstelle nicht verfügbar');
     this.am = await this.signals.proxy(AM, INSTANCE);
+    // 与 iconix_sounds 的 car_route 一样：开机初期先完成订阅，音频管理器接口才开始接受调用。
+    if (typeof this.signals.on === 'function') {
+      ['volumeChanged', 'mainVolumeChanged', 'sinkVolumeChanged'].forEach((n) => {
+        try { Promise.resolve(this.signals.on(this.am, n, () => {}, this.log)).catch(() => {}); } catch (e) { /* 当前环境缺少该广播时忽略。 */ }
+      });
+    }
+    if (typeof this.signals.onAvailable === 'function') {
+      try { Promise.resolve(this.signals.onAvailable(this.am, () => {})).catch(() => {}); } catch (e) { /* 忽略。 */ }
+    }
+    this.log.info('bilibili: 音频管理器代理已获取');
   }
 
   async _call(method, params) {
@@ -129,6 +139,7 @@ class OverlayRoute {
         }
       }
       const res = await this._call('connect', { sourceID: SOURCE, sinkID: SINK });
+      this.log.info('bilibili: AM connect(' + SOURCE + '->' + SINK + ') => ' + JSON.stringify(res).slice(0, 200));
       if (!okReply(res)) throw new Error('音频通道连接被拒绝: ' + errOf(res));
       try {
         list = await this._connections();
@@ -138,6 +149,7 @@ class OverlayRoute {
     this.conn = { id: mine ? mine.id : null };
     this._save();
     this.connState = mine ? mine.state : null;
+    this.log.info('bilibili: AM 连接状态 ' + this.connState + '（mainConnectionID ' + (this.conn ? this.conn.id : '?') + '），等待 CS_CONNECTED…');
     // 等待 CS_CONNECTED（实车约 6 秒）。没有状态字段的固件等待 1.5 秒后视为可用。
     let waited = 0;
     while (true) {
@@ -148,7 +160,12 @@ class OverlayRoute {
         list = await this._connections();
         mine = list.filter((c) => c.source === SOURCE && c.sink === SINK)[0] || null;
         if (!mine) { this.conn = { id: null }; this.connState = null; }
-        else { this.conn = { id: mine.id }; this.connState = mine.state; if (!mine.state && waited >= 1500) return true; }
+        else {
+          this.conn = { id: mine.id };
+          if (mine.state !== this.connState) { this.connState = mine.state; this.log.info('bilibili: AM 连接状态 ' + mine.state + '（已等待 ' + waited + ' ms）'); }
+          if (!mine.state && waited >= 1500) return true;
+          if (mine.state === 'CS_CONNECTED') { this.log.info('bilibili: 音频叠加通道已可听（' + waited + ' ms）'); return true; }
+        }
       } catch (e) { /* 继续等待。 */ }
     }
     this.log.warn('bilibili: 音频叠加通道在 ' + timeoutMs + ' 毫秒内未就绪');
