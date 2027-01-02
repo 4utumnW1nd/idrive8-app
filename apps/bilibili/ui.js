@@ -1,16 +1,16 @@
 'use strict';
 /**
- * 哔哩哔哩应用的界面绘制（0.4，按 iDrive 8 的宽屏内容区重排）。
+ * 哔哩哔哩应用的界面绘制（0.6，按 iDrive 8 的宽屏内容区重排）。
  *
- * 逻辑内容区 1600×380：Kit 用 screens[].fullSrc 把它映射到 2880×684（scale 1.8），
- * 正好铺满 ID8 状态条下方、去掉底部按钮栏后的整个应用区域。顶栏标签由 Kit 绘制
- * （cv.chrome.tabs），本文件只画内容区；画布 y=0 从 Kit 顶栏下方开始，不会被状态栏遮住。
+ * 逻辑内容区 1600×424：Kit 用 screens[].fullSrc 把它映射到 2880×764（scale 1.8），
+ * 正好铺满 ID8 状态条下方、去掉顶栏和底部按钮栏后的整个应用区域。
+ * "head": false 隐藏 Kit 顶栏；栏目和设置都放在左侧 80px 图标栏，本文件只画内容区。
  *
- * 列表：左侧 80px 图标栏 + 2 列 × 3 行的小封面卡片（封面 152×86，标题在右侧自动换行）。
- * 详情：640×360 大视频 + 右侧简介/播放控制 + 最右侧后续推荐；弹幕叠在视频上。
+ * 列表：左侧图标栏 + 3 列 × 3 行封面卡片（封面 184×104，标题在右侧自动换行）。
+ * 详情：720×405 大视频 + 右侧简介/播放控制 + 最右侧 4 条后续推荐；弹幕叠在视频上。
  * 字体：device = 逻辑字号 × 1.8；40px CJK 图集要求中文逻辑字号 ≤ 22，本文件中文不超过 22。
  */
-const W = 1600, H = 380;
+const W = 1600, H = 424;
 const fonts = require('./kit/fonts');
 const C = {
   bg: '#0b0c10', rail: '#101116', railActive: '#241d38',
@@ -30,14 +30,15 @@ const TABS = [
 const PAGE_SIZE = 9;      // 3 列 × 3 行
 const RAIL = { x: 0, y: 0, w: 80, h: H };
 const RAIL_BOX = TABS.map((t, i) => ({ x: 8, y: 8 + i * 58, w: 64, h: 56 }));
-const RAIL_REFRESH = { x: 8, y: 296, w: 64, h: 28, r: 14 };
-const RAIL_BACK = { x: 8, y: 330, w: 64, h: 28, r: 14 };
+const RAIL_SETTINGS = { x: 8, y: 280, w: 64, h: 56, r: 16 };
+const RAIL_REFRESH = { x: 8, y: 346, w: 64, h: 30, r: 15 };
+const RAIL_BACK = { x: 8, y: 382, w: 64, h: 30, r: 15 };
 const CONTENT = { x: 96, y: 0, w: 1488, h: H };
 const CENTER = CONTENT.x + CONTENT.w / 2;
 const LIST_GAP = 21;
 const LIST_COL_W = (CONTENT.w - 2 * LIST_GAP) / 3;
-const LIST_ROW_STEP = 102;
-const CARD = { coverW: 152, coverH: 86 };
+const LIST_ROW_STEP = 122;
+const CARD = { coverW: 184, coverH: 104 };
 const CARD_BOX = [];
 for (let i = 0; i < PAGE_SIZE; i++) {
   CARD_BOX.push({
@@ -45,13 +46,13 @@ for (let i = 0; i < PAGE_SIZE; i++) {
     w: LIST_COL_W, h: CARD.coverH
   });
 }
-const PAGE_ARROW_L = { x: CENTER - 96, y: 332, w: 32, h: 26, r: 13 };
-const PAGE_ARROW_R = { x: CENTER + 64, y: 332, w: 32, h: 26, r: 13 };
+const PAGE_ARROW_L = { x: CENTER - 96, y: 384, w: 32, h: 26, r: 13 };
+const PAGE_ARROW_R = { x: CENTER + 64, y: 384, w: 32, h: 26, r: 13 };
 /* 搜索页（仿 BLBL）：顶部输入框，下面三栏：内置键盘 / 历史+联想 / 热搜 */
 const SEARCH_BAR = { x: CONTENT.x, y: 6, w: CONTENT.w, h: 42, r: 21 };
-const SEARCH_EDIT_BOX = { x: CONTENT.x, y: 330, w: 420, h: 32, r: 16 };
+const SEARCH_EDIT_BOX = { x: CONTENT.x, y: 380, w: 420, h: 32, r: 16 };
 const SEARCH_MAX = 60;
-const KEY = { x: CONTENT.x, y: 96, w: 600, h: 35, gap: 6, step: 40 };
+const KEY = { x: CONTENT.x, y: 98, w: 600, h: 39, gap: 6, step: 44 };
 const KEY_COL_W = (KEY.w - 5 * KEY.gap) / 6;
 const KEY_ROWS = ['ABCDEF', 'GHIJKL', 'MNOPQR', 'STUVWX', 'YZ1234', '567890'];
 const KEYBOARD = [];
@@ -67,29 +68,29 @@ const SEARCH_TOP_ACTIONS = [
 ];
 const ACTION_W = (KEY.w - 2 * KEY.gap) / 3;
 const SEARCH_ACTION_BOX = SEARCH_TOP_ACTIONS.map((a, i) => ({
-  id: a.id, label: a.label, act: a.act, x: KEY.x + i * (ACTION_W + KEY.gap), y: 56, w: ACTION_W, h: 34, r: 12
+  id: a.id, label: a.label, act: a.act, x: KEY.x + i * (ACTION_W + KEY.gap), y: 56, w: ACTION_W, h: 36, r: 12
 }));
-const SEARCH_SUBMIT_BOX = { x: KEY.x, y: 338, w: KEY.w, h: 38, r: 12 };
-const SEARCH_HISTORY_CLEAR = { x: 720, y: 338, w: 420, h: 38, r: 12 };
+const SEARCH_SUBMIT_BOX = { x: KEY.x, y: 370, w: KEY.w, h: 40, r: 12 };
+const SEARCH_HISTORY_CLEAR = { x: 720, y: 376, w: 420, h: 38, r: 12 };
 const SEARCH_MIDDLE_BOX = [];
-for (let i = 0; i < 8; i++) {
-  SEARCH_MIDDLE_BOX.push({ x: 720, y: 84 + i * 27, w: 420, h: 27 });
+for (let i = 0; i < 9; i++) {
+  SEARCH_MIDDLE_BOX.push({ x: 720, y: 84 + i * 30, w: 420, h: 30 });
 }
 const HOT_BOX = [];
 for (let i = 0; i < 10; i++) {
-  HOT_BOX.push({ x: 1164, y: 84 + i * 27, w: 420, h: 27 });
+  HOT_BOX.push({ x: 1164, y: 84 + i * 30, w: 420, h: 30 });
 }
 const QR_BOX = { x: 1318, y: 36, w: 250, h: 250 };
-const PBOX = { x: 96, y: 8, w: 640, h: 360 };
-const IX = 752, IW = 408;
-const RIX = 1176, RIW = 408;
-const PRIMARY_BOX = { x: IX, y: 250, w: 112, h: 38, r: 19 };
-const SEEK_M15_BOX = { x: IX + 120, y: 250, w: 54, h: 38, r: 19 };
-const SEEK_P15_BOX = { x: IX + 182, y: 250, w: 54, h: 38, r: 19 };
-const DANMAKU_BOX = { x: IX + 244, y: 250, w: 96, h: 38, r: 19 };
+const PBOX = { x: 96, y: 6, w: 720, h: 405 };
+const IX = 832, IW = 352;
+const RIX = 1200, RIW = 384;
+const PRIMARY_BOX = { x: IX, y: 300, w: 112, h: 38, r: 19 };
+const SEEK_M15_BOX = { x: IX + 120, y: 300, w: 54, h: 38, r: 19 };
+const SEEK_P15_BOX = { x: IX + 182, y: 300, w: 54, h: 38, r: 19 };
+const DANMAKU_BOX = { x: IX + 244, y: 300, w: 96, h: 38, r: 19 };
 const REC_BOX = [];
 for (let i = 0; i < 4; i++) {
-  REC_BOX.push({ x: RIX, y: 36 + i * 80, w: RIW, h: 72, coverW: 128, coverH: 72 });
+  REC_BOX.push({ x: RIX, y: 40 + i * 88, w: RIW, h: 76, coverW: 136, coverH: 76 });
 }
 const LOGOUT_BOX = { x: 236, y: 176, w: 140, h: 38, r: 19 };
 const CARD_PLACEHOLDER_TV = 24;
@@ -213,6 +214,14 @@ function iconUser(cv, cx, cy, col) {
   cv.circle(cx, cy - 6, 6, col);
   cv.roundRect(cx - 11, cy + 3, 22, 11, 8, col);
 }
+function iconGear(cv, cx, cy, col, hole) {
+  cv.arc(cx, cy, 8.2, 11.4, 0, 360, col);
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    cv.line(cx + Math.cos(a) * 9, cy + Math.sin(a) * 9, cx + Math.cos(a) * 13.2, cy + Math.sin(a) * 13.2, 3.4, col);
+  }
+  cv.circle(cx, cy, 3.4, hole || C.rail);
+}
 function drawTV(cv, cx, cy, w, h, lw, col) {
   const top = cy - h / 2;
   cv.line(cx - w * 0.16, top - h * 0.24, cx, top, lw, col);
@@ -272,6 +281,11 @@ function drawRail(cv, st) {
     else iconUser(cv, cx, cy, col);
     T(cv, t.label, cx, r.y + 46, 14, col, { align: 'center' });
   });
+  // 原来 Kit 顶栏里的设置标签移到左侧栏，顶栏因此可以整条去掉。
+  const sr = RAIL_SETTINGS;
+  cv.roundRect(sr.x, sr.y, sr.w, sr.h, sr.r, '#15171d');
+  iconGear(cv, sr.x + sr.w / 2, sr.y + 22, C.dim, '#15171d');
+  T(cv, '设置', sr.x + sr.w / 2, sr.y + 46, 14, C.dim, { align: 'center' });
   // 原来底栏的刷新/返回放在图标栏的空白处，不再单独占用一整条高度。
   cv.roundRect(RAIL_REFRESH.x, RAIL_REFRESH.y, RAIL_REFRESH.w, RAIL_REFRESH.h, RAIL_REFRESH.r, '#191b22');
   T(cv, '刷新', RAIL_REFRESH.x + RAIL_REFRESH.w / 2, RAIL_REFRESH.y + 19, 13, C.dim, { align: 'center' });
@@ -279,13 +293,6 @@ function drawRail(cv, st) {
     cv.roundRect(RAIL_BACK.x, RAIL_BACK.y, RAIL_BACK.w, RAIL_BACK.h, RAIL_BACK.r, '#191b22');
     T(cv, '返回列表', RAIL_BACK.x + RAIL_BACK.w / 2, RAIL_BACK.y + 19, 13, C.text, { align: 'center' });
   }
-}
-
-/* ---------- 顶栏标签交给 Kit 绘制 ---------- */
-function setChrome(cv, st) {
-  if (!cv.chrome) return;
-  const sel = TABS.map((t) => t.id).indexOf(st.tab);
-  cv.chrome.tabs = { tabs: TABS.map((t) => t.label), sel: sel < 0 ? 0 : sel, badges: [] };
 }
 
 /* ---------- 状态 ---------- */
@@ -334,12 +341,12 @@ function drawCard(cv, st, v, i, index) {
   drawCoverBadges(cv, v, b.x, b.y, CARD.coverW, CARD.coverH, false);
   const tx = b.x + CARD.coverW + 14, tw = b.w - CARD.coverW - 14;
   const lines = wrap(cv, v.title || '（无标题）', 18, tw, 2);
-  lines.forEach((line, j) => T(cv, line, tx, b.y + 18 + j * 22, 18, C.text));
+  lines.forEach((line, j) => T(cv, line, tx, b.y + 22 + j * 23, 18, C.text));
   const date = fmtDate(v.pubdate);
   const owner = 'UP ' + (v.owner || '未知 UP 主');
   const mw = date ? tw - Wd(cv, date, 13) - 10 : tw;
-  T(cv, fit(cv, owner, 13, mw), tx, b.y + 69, 13, C.dim);
-  if (date) T(cv, date, tx + tw, b.y + 69, 13, C.faint, { align: 'right' });
+  T(cv, fit(cv, owner, 13, mw), tx, b.y + 84, 13, C.dim);
+  if (date) T(cv, date, tx + tw, b.y + 84, 13, C.faint, { align: 'right' });
 }
 
 /* ---------- 页码 ---------- */
@@ -364,7 +371,7 @@ function drawPager(cv, info) {
   cv.roundRect(PAGE_ARROW_R.x, PAGE_ARROW_R.y, PAGE_ARROW_R.w, PAGE_ARROW_R.h, PAGE_ARROW_R.r, '#181a21');
   chevron(cv, PAGE_ARROW_L.x + PAGE_ARROW_L.w / 2, PAGE_ARROW_L.y + 13, -1, C.dim);
   chevron(cv, PAGE_ARROW_R.x + PAGE_ARROW_R.w / 2, PAGE_ARROW_R.y + 13, 1, C.dim);
-  T(cv, (info.page + 1) + ' / ' + info.pages, CENTER, 350, 14, C.dim, { align: 'center' });
+  T(cv, (info.page + 1) + ' / ' + info.pages, CENTER, 402, 14, C.dim, { align: 'center' });
 }
 
 function drawList(cv, st, list, label) {
@@ -393,7 +400,7 @@ function searchMiddle(st) {
   const q = String(st.searchInput || '').trim().toLowerCase();
   const out = [], seen = Object.create(null);
   const add = (s, history) => {
-    if (out.length >= 8) return;
+    if (out.length >= 9) return;
     s = String(s == null ? '' : s).trim();
     if (!s) return;
     const k = s.toLowerCase();
@@ -428,18 +435,18 @@ function drawSearchHome(cv, st) {
   /* 左栏：操作按钮 + A-Z/0-9 键盘 + 底部整宽搜索键（BLBL 的顺序） */
   SEARCH_ACTION_BOX.forEach((a) => {
     cv.roundRect(a.x, a.y, a.w, a.h, a.r, '#1c1f27');
-    T(cv, a.label, a.x + a.w / 2, a.y + 23, 14, C.dim, { align: 'center' });
+    T(cv, a.label, a.x + a.w / 2, a.y + 24, 14, C.dim, { align: 'center' });
   });
   KEYBOARD.forEach((k) => {
     cv.roundRect(k.x, k.y, k.w, k.h, k.r, '#1b1e26');
-    T(cv, k.ch, k.x + k.w / 2, k.y + 24, 18, C.text, { align: 'center', font: 'bold' });
+    T(cv, k.ch, k.x + k.w / 2, k.y + 27, 18, C.text, { align: 'center', font: 'bold' });
   });
   cv.roundRect(SEARCH_SUBMIT_BOX.x, SEARCH_SUBMIT_BOX.y, SEARCH_SUBMIT_BOX.w, SEARCH_SUBMIT_BOX.h, SEARCH_SUBMIT_BOX.r, C.pink);
-  T(cv, '搜索', SEARCH_SUBMIT_BOX.x + SEARCH_SUBMIT_BOX.w / 2, SEARCH_SUBMIT_BOX.y + 26, 15, C.white, { align: 'center' });
+  T(cv, '搜索', SEARCH_SUBMIT_BOX.x + SEARCH_SUBMIT_BOX.w / 2, SEARCH_SUBMIT_BOX.y + 27, 15, C.white, { align: 'center' });
 
   /* 中栏：搜索历史 + 输入联想 */
-  cv.line(708, 56, 708, 376, 1, '#1b1d24');
-  cv.line(1152, 56, 1152, 376, 1, '#1b1d24');
+  cv.line(708, 56, 708, 414, 1, '#1b1d24');
+  cv.line(1152, 56, 1152, 414, 1, '#1b1d24');
   T(cv, q ? '搜索联想' : '搜索历史', 720, 74, 14, C.dim);
   const mid = searchMiddle(st);
   if (mid.length) {
@@ -447,11 +454,11 @@ function drawSearchHome(cv, st) {
       const r = SEARCH_MIDDLE_BOX[i];
       cv.roundRect(r.x, r.y, r.w, r.h, 13, '#14161c');
       if (row.history) {
-        T(cv, '历史', r.x + 12, r.y + 19, 12, C.accent2);
-        T(cv, fit(cv, row.text, 15, r.w - 66), r.x + 50, r.y + 19, 15, C.text);
+        T(cv, '历史', r.x + 12, r.y + 21, 12, C.accent2);
+        T(cv, fit(cv, row.text, 15, r.w - 66), r.x + 50, r.y + 21, 15, C.text);
       } else {
-        iconSearch(cv, r.x + 15, r.y + 13, C.faint);
-        T(cv, fit(cv, row.text, 15, r.w - 54), r.x + 36, r.y + 19, 15, C.text);
+        iconSearch(cv, r.x + 15, r.y + 15, C.faint);
+        T(cv, fit(cv, row.text, 15, r.w - 54), r.x + 36, r.y + 21, 15, C.text);
       }
     });
   } else if (q) {
@@ -479,8 +486,8 @@ function drawSearchHome(cv, st) {
   hot.items.slice(0, 10).forEach((item, i) => {
     const r = HOT_BOX[i];
     cv.roundRect(r.x, r.y, r.w, r.h, 13, '#14161c');
-    iconFlame(cv, r.x + 16, r.y + 15, i < 3 ? C.pink : C.faint, '#14161c');
-    T(cv, fit(cv, item.show || item.keyword, 15, r.w - 54), r.x + 36, r.y + 19, 15, C.text);
+    iconFlame(cv, r.x + 16, r.y + 17, i < 3 ? C.pink : C.faint, '#14161c');
+    T(cv, fit(cv, item.show || item.keyword, 15, r.w - 54), r.x + 36, r.y + 21, 15, C.text);
   });
 }
 
@@ -683,8 +690,8 @@ function drawRelated(cv, st, vid) {
     }
     const tx = r.x + r.coverW + 12, tw = r.w - r.coverW - 12;
     const lines = wrap(cv, v.title || '（无标题）', 14, tw, 2);
-    lines.forEach((line, j) => T(cv, line, tx, r.y + 17 + j * 19, 14, C.text));
-    T(cv, fit(cv, 'UP ' + (v.owner || '未知 UP 主'), 12, tw), tx, r.y + 58, 12, C.dim);
+    lines.forEach((line, j) => T(cv, line, tx, r.y + 18 + j * 20, 14, C.text));
+    T(cv, fit(cv, 'UP ' + (v.owner || '未知 UP 主'), 12, tw), tx, r.y + 64, 12, C.dim);
   });
 }
 
@@ -766,7 +773,7 @@ function drawDetail(cv, st, now) {
   T(cv, fit(cv, 'UP ' + (src.owner || '未知 UP 主') + ' · ' + fmtDuration(src.duration), 13, IW), IX, mb + 16, 13, C.dim);
   T(cv, fit(cv, '播放 ' + compact(src.views) + ' · 弹幕 ' + compact(src.danmaku) + ' · 点赞 ' + compact(src.like), 13, IW), IX, mb + 38, 13, C.dim);
   const divY = mb + 52;
-  const ty = 216;   // 进度条的固定 y；简介行数据此裁剪
+  const ty = 256;   // 进度条的固定 y；去掉顶栏后下移，简介可显示 5 行
   cv.line(IX, divY, IX + IW, divY, 1, '#24262e');
   if (d.loading && !full) T(cv, '正在加载视频简介…', IX, divY + 24, 14, C.dim);
   else if (d.error) T(cv, '简介加载失败：' + fit(cv, d.error, 13, IW - 100), IX, divY + 24, 14, C.amber);
@@ -774,7 +781,7 @@ function drawDetail(cv, st, now) {
     const desc = (full && full.desc) || '';
     // 标题占两行时压缩简介行数，保证最后一行不压到固定位置的进度条。
     const descMax = Math.max(1, Math.floor((ty - 10 - (divY + 24)) / 20) + 1);
-    const dl = wrap(cv, desc || '暂无简介', 14, IW, Math.min(4, descMax));
+    const dl = wrap(cv, desc || '暂无简介', 14, IW, Math.min(5, descMax));
     dl.forEach((line, i) => T(cv, line, IX, divY + 24 + i * 20, 14, desc ? C.dim : C.faint));
   }
 
@@ -811,10 +818,10 @@ function drawDetail(cv, st, now) {
   } else {
     statusText = '选择左侧播放按钮开始';
   }
-  if (statusText) T(cv, fit(cv, statusText, 13, IW), IX, 318, 13, statusCol);
+  if (statusText) T(cv, fit(cv, statusText, 13, IW), IX, 380, 13, statusCol);
 
   /* 最右侧：后续推荐 */
-  cv.line(RIX - 8, 8, RIX - 8, 368, 1, '#1b1d24');
+  cv.line(RIX - 8, 8, RIX - 8, H - 8, 1, '#1b1d24');
   drawRelated(cv, st, v.bvid);
 }
 
@@ -822,7 +829,6 @@ function drawDetail(cv, st, now) {
 function draw(cv, st, now) {
   cv.clear(C.bg);
   cv.gradientRect(0, 0, W, H, [[0, '#101116'], [0.55, '#0b0c10'], [1, '#08090c']]);
-  setChrome(cv, st);
   drawRail(cv, st);
   if (st.detail) drawDetail(cv, st, now);
   else if (st.tab === 'search') {
@@ -917,6 +923,7 @@ function hits(st, now) {
     }
   });
   out.push({ key: 'refresh-btn', x: RAIL_REFRESH.x, y: RAIL_REFRESH.y, w: RAIL_REFRESH.w, h: RAIL_REFRESH.h, r: 14, act: 'refresh' });
+  out.push({ key: 'settings-btn', x: RAIL_SETTINGS.x, y: RAIL_SETTINGS.y, w: RAIL_SETTINGS.w, h: RAIL_SETTINGS.h, r: 16, act: 'settings' });
   if (canBack(st)) out.push({ key: st.detail ? 'back-detail' : 'back-nav', x: RAIL_BACK.x, y: RAIL_BACK.y, w: RAIL_BACK.w, h: RAIL_BACK.h, r: 14, act: 'back' });
   if (st.detail) {
     const pb = playbackFor(st);
@@ -950,7 +957,7 @@ function hits(st, now) {
 }
 
 module.exports = {
-  W: W, H: H, C: C, TABS: TABS, PAGE_SIZE: PAGE_SIZE, RAIL: RAIL, RAIL_BOX: RAIL_BOX, RAIL_REFRESH: RAIL_REFRESH, RAIL_BACK: RAIL_BACK,
+  W: W, H: H, C: C, TABS: TABS, PAGE_SIZE: PAGE_SIZE, RAIL: RAIL, RAIL_BOX: RAIL_BOX, RAIL_SETTINGS: RAIL_SETTINGS, RAIL_REFRESH: RAIL_REFRESH, RAIL_BACK: RAIL_BACK,
   CONTENT: CONTENT, CENTER: CENTER, CARD: CARD, CARD_BOX: CARD_BOX, HOT_BOX: HOT_BOX, QR_BOX: QR_BOX,
   SEARCH_BAR: SEARCH_BAR, SEARCH_EDIT_BOX: SEARCH_EDIT_BOX, KEYBOARD: KEYBOARD, SEARCH_ACTION_BOX: SEARCH_ACTION_BOX,
   SEARCH_SUBMIT_BOX: SEARCH_SUBMIT_BOX, SEARCH_MIDDLE_BOX: SEARCH_MIDDLE_BOX, SEARCH_HISTORY_CLEAR: SEARCH_HISTORY_CLEAR,

@@ -209,6 +209,8 @@ class Display {
     hasSettings() { return !!(this.screen && (this.screen.buttons || []).some((b) => b[0] === 'BTN_SETTINGS')); }
     /** 返回应用页和设置页组成的顶栏标签、选中项和状态标签。 */
     _tabList() {
+        // "head": false 隐藏顶栏后，顶栏选项卡既不可见，也不参与旋钮/触摸。
+        if (!this.headH()) return { tabs: [], sel: -1, badges: [], settings: -1 };
         const base = this.tabInfo || { tabs: [], sel: -1, badges: [] };
         const tabs = (base.tabs || []).slice();
         const settings = this.own() && this.hasSettings() ? tabs.push('Settings') - 1 : -1;
@@ -320,6 +322,8 @@ class Display {
         if (this.sheet && !this.sheet.keepOnBar) this.closeSheet();
         c.emit('action', {});
     }
+    /** 打开设置：复用 BTN_SETTINGS 的处理器（Kit 控屏时为设置面板，否则走 HMI 设置页）。 */
+    openSettings() { this._click('BTN_SETTINGS'); }
 
     /** 接收渲染器转发的旋钮旋转、按下和方向推送。 */
     _ccu(v) {
@@ -832,42 +836,53 @@ class Display {
      */
     _drawChrome(r) {
         const pl = this.place, t = this.theme(), W = pl.w, H = pl.h;
+        const head = this.headH();
         const c = this.chromeRec || (this.chromeRec = new Recorder(W, H));
         c.reset();
-        const tb = this.own() ? this._tabList() : r.chrome.tabs || { tabs: [], sel: -1, badges: [] };
-        // 紧凑顶栏使用 HMI 黑底，只占应用名、标签和徽标的宽度，右侧保留电台、信号和系统图标。
         const hx = HMI.left - pl.x;
-        const end = G.header(c, Object.assign({}, t, { bg: HMI.headBg }), hx, 0, HMI.status.x - pl.x - hx, FULL.headH,
-            this.screen.title || this.spec.title, tb.tabs, tb.sel, tb.badges, true, true);
-        // 覆盖面板等顶栏变窄时保留应用曾用的最大宽度，避免露出下方原生 HMI 标题。
-        if (!this.sheet) this.headMax = Math.max(this.headMax || 0, end);
-        const sx = this.headEnd = Math.min(HMI.status.x - pl.x, Math.ceil(Math.max(end, this.headMax || 0)));
-        if (sx > end) { c.fillRect(end, 0, sx - end, FULL.headH - 2, HMI.headBg); c.fillRect(end, FULL.headH - 2, sx - end, 2, G.withAlpha('#ffffff', 0.22)); }
-        // 标出 Display._ccu 控制的选项卡焦点。
-        const ft = this.focusTab != null && (!this.sheet || this.sheetHead) && (c.tabRects || []).find((q) => q.i === this.focusTab);
-        if (ft) c.strokeRoundRect(ft.x + 4, ft.y + 10, ft.w - 8, ft.h - 20, 10, 2, t.sel || t.accent);
+        let sx = 0;
+        if (head) {
+            const tb = this.own() ? this._tabList() : r.chrome.tabs || { tabs: [], sel: -1, badges: [] };
+            // 紧凑顶栏使用 HMI 黑底，只占应用名、标签和徽标的宽度，右侧保留电台、信号和系统图标。
+            const end = G.header(c, Object.assign({}, t, { bg: HMI.headBg }), hx, 0, HMI.status.x - pl.x - hx, FULL.headH,
+                this.screen.title || this.spec.title, tb.tabs, tb.sel, tb.badges, true, true);
+            // 覆盖面板等顶栏变窄时保留应用曾用的最大宽度，避免露出下方原生 HMI 标题。
+            if (!this.sheet) this.headMax = Math.max(this.headMax || 0, end);
+            sx = this.headEnd = Math.min(HMI.status.x - pl.x, Math.ceil(Math.max(end, this.headMax || 0)));
+            if (sx > end) { c.fillRect(end, 0, sx - end, FULL.headH - 2, HMI.headBg); c.fillRect(end, FULL.headH - 2, sx - end, 2, G.withAlpha('#ffffff', 0.22)); }
+            // 标出 Display._ccu 控制的选项卡焦点。
+            const ft = this.focusTab != null && (!this.sheet || this.sheetHead) && (c.tabRects || []).find((q) => q.i === this.focusTab);
+            if (ft) c.strokeRoundRect(ft.x + 4, ft.y + 10, ft.w - 8, ft.h - 20, 10, 2, t.sel || t.accent);
+        } else {
+            this.headEnd = 0;
+            c.tabRects = [];
+        }
         // 高亮旋钮当前按钮或行，以及刚按下的目标。
         const k = pl.scale, onPage = (key) => !this.sheet && key && (this.pageTargets || []).find((q) => 'tgt:' + q.key === key);
         const pt = onPage(this.focusKey), pp = Date.now() - this.pressedT < 300 && onPage(this.pressed);
         if (pp) c.roundRect(pp.x * k + pl.ox, pp.y * k + pl.oy, pp.w * k, pp.h * k, (pp.r != null ? pp.r : pp.h / 2) * k, G.withAlpha(t.sel || t.accent, 0.35));
         // 可滚动页面焦点画外框，若 cv.scroll 有 bar，则按列表实际滚动条位置绘制焦点色。
         const sb = this.focusKey === 'scroll' && !this.sheet && this.pageScroll;
-        if (sb === true) c.strokeRoundRect(hx + 6, FULL.headH + 6, W - hx - 12, H - this.barH() - FULL.headH - 12, 14, 3, G.withAlpha(t.sel || t.accent, 0.8));
+        if (sb === true) c.strokeRoundRect(hx + 6, head + 6, W - hx - 12, H - this.barH() - head - 12, 14, 3, G.withAlpha(t.sel || t.accent, 0.8));
         else if (sb && sb.bar) c.roundRect((sb.bar.x - 2) * k + pl.ox, sb.bar.y * k + pl.oy, (sb.bar.w + 4) * k, sb.bar.h * k, (sb.bar.w / 2 + 2) * k, t.sel || t.accent);
         if (pt) c.strokeRoundRect(pt.x * k + pl.ox - 5, pt.y * k + pl.oy - 5, pt.w * k + 10, pt.h * k + 10, (pt.r != null ? pt.r : pt.h / 2) * k + 5, 3, t.sel || t.accent);
-        // 底边线延伸到透明区。
-        c.fillRect(sx, 0, W - sx, FULL.headH, HMI.headBg);
-        c.fillRect(sx, FULL.headH - 2, W - sx, 2, G.withAlpha('#ffffff', 0.22));
+        if (head) {
+            // 底边线延伸到透明区。
+            c.fillRect(sx, 0, W - sx, FULL.headH, HMI.headBg);
+            c.fillRect(sx, FULL.headH - 2, W - sx, 2, G.withAlpha('#ffffff', 0.22));
+        }
         // 各窄栏标签对齐下方同名 HMI 按钮。
         const by = H - this.barH();
         const btns = this.buttons().map((b) => ({ id: b.id, label: b.label, x: b.x - this.barOff - pl.x, w: b.w }));
         const flash = this.pressed && Date.now() - this.pressedT < 300 ? btns.findIndex((b) => b.id === this.pressed) : -1;
         const focus = btns.findIndex((b) => b.id === this.focused);
         if (btns.length && this.barH()) G.menuBar(c, t, 0, by, W, FULL.barH, btns, focus, 'slim', flash);
-        // HMI 原生状态图标和返回列保持透明。返回列下部遮住原生按钮栏及其溢出标记，例如 eDrive 的长按钮。
-        c.clip(sx, 0, W - sx, HMI.status.h).clear(0).noclip();
-        if (hx > 0) c.clip(0, 0, hx, HMI.colEnd - pl.y).clear(0).noclip();
-        drawCredit(c, W - 18, FULL.headH + 17);
+        if (head) {
+            // HMI 原生状态图标和返回列保持透明。返回列下部遮住原生按钮栏及其溢出标记，例如 eDrive 的长按钮。
+            c.clip(sx, 0, W - sx, HMI.status.h).clear(0).noclip();
+            if (hx > 0) c.clip(0, 0, hx, HMI.colEnd - pl.y).clear(0).noclip();
+            drawCredit(c, W - 18, FULL.headH + 17);
+        }
         const v = this.peeking && HMI.volume;
         if (v) c.clip(v.x - pl.x, v.y - pl.y, v.w, v.h).clear(0).noclip();
         r.xf(1, 0, 0).append(c).xf();
@@ -908,8 +923,8 @@ class Display {
         this.ownHidden.add(id); this._btns = null;
         if (this.place) this._place();
     }
-    /** chrome=false 时标题高度为 0，由应用绘制整个屏幕。 */
-    headH() { return this.screen && this.screen.chrome === false ? 0 : FULL.headH; }
+    /** chrome=false 或 head=false 时标题高度为 0；后者仍保留 mgu-render/1 原生 GPU 渲染。 */
+    headH() { return this.screen && (this.screen.chrome === false || this.screen.head === false) ? 0 : FULL.headH; }
 
     /**
      * 返回 HMI 按钮未滚动时的像素位置和标签。Kit 控屏时移除仅用于翻页的按钮。app.json 的 barEqual=true 使按钮均分整行。

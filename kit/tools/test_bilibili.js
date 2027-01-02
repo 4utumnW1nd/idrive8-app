@@ -45,20 +45,31 @@ function testKitPlacement() {
     area: { x: 0, y: 76, w: 2880, h: 764 }, place: () => {}
   };
   d.ownable = () => true; d.own = () => true; d.blocked = false;
-  d.ui = { visible: () => {} };
+  let settingsClicks = 0;
+  d.ui = { visible: () => {}, rhmi: { getByName: (id) => (id === 'BTN_SETTINGS' ? { emit: () => { settingsClicks++; } } : null) } };
   d._hmiBar = () => {}; d._grab = () => {}; d._layoutChanged = () => {};
   d.recorders = new Map();
   d._place();
-  assert.strictEqual(d.place.scale, 1.8, 'ID8 内容区应铺满 2880×684（scale=1.8），实际 ' + d.place.scale);
+  assert.strictEqual(d.place.scale, 1.8, 'ID8 内容区应铺满 2880×764（scale=1.8），实际 ' + d.place.scale);
   assert.strictEqual(d.place.ox, 0, '左右不应留黑，实际 ox=' + d.place.ox);
-  assert.strictEqual(d.place.oy, 80, '内容应从顶栏下方开始，实际 oy=' + d.place.oy);
+  assert.strictEqual(d.place.oy, 0, '隐藏顶栏后内容应从状态条下方开始，实际 oy=' + d.place.oy);
   assert.strictEqual(d.place.w, 2880); assert.strictEqual(d.place.h, 764);
   assert.strictEqual(d.barH(), 0, 'bar=false 时不应生成底栏高度');
+  assert.strictEqual(d.headH(), 0, 'head=false 时不应生成顶栏高度');
+  const tabs = d._tabList();
+  assert(tabs.tabs.length === 0 && tabs.settings === -1, '隐藏顶栏后选项卡不应再参与触摸/旋钮: ' + JSON.stringify(tabs));
+  d.pageTargets = []; d.pageScroll = false;
+  assert.strictEqual(d._ring().length, 0, '隐藏顶栏且无页面按钮时旋钮焦点应为空');
+  d.openSettings();
+  assert.strictEqual(settingsClicks, 1, 'Display.openSettings 应复用 BTN_SETTINGS 的处理器');
   const fit = d._sheetFit();
-  assert(fit && fit.s === 1.315 && fit.ox === 388 && fit.oy === 80,
-    'Kit 设置覆盖面板应按 1600×520 单独缩放以适配屏幕: ' + JSON.stringify(fit));
+  assert(fit && fit.s === 1.469 && fit.ox === 265 && fit.oy === 0,
+    'Kit 设置覆盖面板应按 1600×520 单独缩放以适配整块屏幕: ' + JSON.stringify(fit));
 }
 testKitPlacement();
+assert.strictEqual(ui.W, 1600); assert.strictEqual(ui.H, 424, '去掉顶栏后内容区应为 1600×424');
+assert.strictEqual(ui.PBOX.w, 720); assert.strictEqual(ui.PBOX.h, 405, '详情视频应放大到 720×405');
+assert.deepStrictEqual([ui.IX, ui.IW, ui.RIX, ui.RIW], [832, 352, 1200, 384], '详情信息/推荐列宽不对');
 
 assert(fonts.has('cjk'), '缺少中文字库');
 // 中文图集必须与 Kit 默认字库（模拟声浪等）同为中粗字重 Medium 500。
@@ -211,8 +222,7 @@ assert(r.hits.some((h) => h.act === 'open' && h.index === 0), '第一张卡片�
 assert(r.hits.some((h) => h.act === 'tab' && h.tab === 'ranking'), '缺少排行标签目标');
 assert.strictEqual(r.hits.filter((h) => h.act === 'open').length, 9, '每页应显示 9 个视频');
 assert(r.hits.some((h) => h.key === 'page-prev') && r.hits.some((h) => h.key === 'page-next'), '缺少翻页目标');
-assert(r.chrome && r.chrome.tabs && r.chrome.tabs.tabs.join(',') === '热门,排行,搜索,我的' && r.chrome.tabs.sel === 0,
-  '顶部标签应交给 Kit 顶栏绘制: ' + JSON.stringify(r.chrome));
+assert(r.chrome && r.chrome.tabs === undefined, '去掉顶栏后应用不应再发送顶栏标签: ' + JSON.stringify(r.chrome));
 
 /* ---------- 排行 ---------- */
 r = render('ranking', stateWith({ tab: 'ranking' }));
@@ -282,7 +292,9 @@ assert(hasLabel(r, '1:23 / 6:45'), '播放进度时间缺失');
 assert(r.hits.some((h) => h.key === 'seek-15') && r.hits.some((h) => h.key === 'seek+15'), '缺少 ±15 秒目标');
 assert.strictEqual(r.images, 4, '播放中当前视频封面不应盖在视频上，只绘制 4 张推荐封面');
 assert(r.hits.some((h) => h.act === 'danmaku' && h.key === 'danmaku-toggle'), '播放页缺少弹幕开关目标');
-assert(r.labels.includes('社牛好强，有点不敢看'), '播放中应把当前进度附近的弹幕画到视频上');
+const activeDm = ui._internal.dmLayout(fixtures.danmaku, ui.PBOX.w).filter((c) => c.time <= 83 && 83 <= c.time + c.dur);
+assert(activeDm.length > 0 && activeDm.some((c) => r.labels.includes(ui.clean(c.text))),
+  '播放中应把当前进度附近的弹幕画到视频上');
 // 视频区域目标必须最后注册，避免盖住 ±15 秒按钮。
 assert.strictEqual(r.hits[r.hits.length - 1].key, 'play-box');
 
@@ -353,7 +365,7 @@ assert(r.labels.includes('加载失败'));
 assert(hasLabel(r, 'Internet uplink'));
 assert(r.hits.some((h) => h.act === 'refresh'));
 
-// 字体清晰度：iDrive 8 上 1600×380 内容区按 1.8 倍映射到 2880×684；中文逻辑字号必须 ≤ 22（设备 39.6px），
+// 字体清晰度：iDrive 8 上 1600×424 内容区按 1.8 倍映射到 2880×764；中文逻辑字号必须 ≤ 22（设备 39.6px），
 // 与 40px 中文图集基本 1:1，避免放大后发虚。字库基础字号必须 ≥ 40。
 assert(maxCjkLogical > 0 && maxCjkLogical <= 22, '中文逻辑字号应不超过 22px，实际 ' + maxCjkLogical);
 const hudCjk = fonts.get('cjk', 40, '中');
@@ -754,6 +766,7 @@ async function testStateMachine() {
   global.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; };
   const handlers = {};
   let loopFn = null, targets = [], lastLabels = [];
+  let openedSettings = 0;
   const noop = () => {};
   const log = { info: noop, warn: noop, error: noop, debug: noop };
   const settings = {
@@ -765,6 +778,7 @@ async function testStateMachine() {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-state-'));
   const ctx = {
     log: log, settings: settings, dataDir: stateRoot,
+    display: { openSettings: () => { openedSettings++; } },
     ui: { onClick: (id, fn) => { handlers[id] = fn; }, image: () => Promise.resolve() },
     canvas: (w, h) => {
       const cv = new Canvas(w, h);
@@ -804,6 +818,9 @@ async function testStateMachine() {
     speedHandler(0);
     await frame();
     assert(key('hero-popular') && key('tab-ranking'), '热门首帧目标缺失');
+    assert(key('settings-btn'), '左侧栏缺少设置按钮');
+    await press('settings-btn');
+    assert.strictEqual(openedSettings, 1, '点击左侧设置没有打开 Kit 设置');
 
     // 排行 → 搜索 → 热搜 → 结果
     await press('tab-ranking');

@@ -926,6 +926,14 @@ mgu.run({
       if (st.tab !== 'popular') { switchTab('popular'); return; }
     }
 
+    /** 左侧栏「设置」：复用 Kit 的 BTN_SETTINGS 处理器（设置面板或 HMI 设置页）。 */
+    function openSettings() {
+      try {
+        if (ctx.display && typeof ctx.display.openSettings === 'function') { ctx.display.openSettings(); return; }
+        if (ctx.ui && typeof ctx.ui.open === 'function') { ctx.ui.open('SETTINGS'); return; }
+      } catch (e) { log.warn('bilibili: settings: ' + (e && e.stack || e)); }
+    }
+
     function onHit(h) {
       if (!h) return;
       if (h.act === 'tab') switchTab(h.tab);
@@ -941,6 +949,7 @@ mgu.run({
       else if (h.act === 'search-submit') runSearch(st.searchInput);
       else if (h.act === 'search-edit') openSearchInput();
       else if (h.act === 'search-history-clear') { st.searchHistory = []; saveSearchHistory(st.searchHistory); st.dirty = true; }
+      else if (h.act === 'settings') openSettings();
       else if (h.act === 'refresh') refresh();
       else if (h.act === 'back') back();
       else if (h.act === 'primary') primaryAction();
@@ -956,12 +965,6 @@ mgu.run({
       ctx.ui.onClick('BTN_BACK', back);
       ctx.ui.onClick('BTN_TAB', () => switchTab(TABS[(TABS.indexOf(st.tab) + 1) % TABS.length]));
     }
-    if (ctx.onTab) {
-      ctx.onTab((i) => {
-        if (i >= 0 && i < TABS.length) switchTab(TABS[i]);
-      });
-    }
-
     /* ---------------- 绘制循环 ---------------- */
     ctx.loop('MAIN', 10, () => {
       const now = Date.now();
