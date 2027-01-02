@@ -10,20 +10,25 @@
  * Protocol: one JSON object per stdout line.
  *   {"event":"ready","status":"HAS_FOCUS","connection":"CS_CONNECTED"}
  *   {"event":"lost","status":"LOST_FOCUS","connection":"..."}
+ *   {"event":"unavailable","error":"...","status":"...","connection":"..."}
  *   {"event":"released","result":"OK"}
  *   {"event":"error","error":"..."}
  * stdin line "release" (or EOF) releases the focus and exits.  SIGTERM/SIGINT
  * also release before exit.  Exit codes: 0 released, 1 startup error,
- * 2 focus lost or release timeout.
+ * 2 focus lost or release timeout, 3 focus or connection not granted within
+ * the wait (another source, normally CarPlay, still holds the speakers).
  *
  * Environment:
  *   BILIPLAY_FOCUS_DESC  optional generated interface JSON (ID8 MainApp21)
  *   BILIPLAY_CLIENT_ID   numeric client id (default 20112)
+ *   BILIPLAY_FOCUS_WAIT_MS  how long a pending request may wait for HAS_FOCUS
+ *                           before the player asks again (default 15000)
  */
 var fs = require('fs');
 var someip = require(process.env.BILIPLAY_SOMEIP || '/usr/lib/someip.node');
 var CLIENT_ID = process.env.BILIPLAY_CLIENT_ID || '20112';
 var DESC = process.env.BILIPLAY_FOCUS_DESC || '/usr/lib/oap-mainapp21/src-gen/someip/de_bmw_infotainment_entertainment_dynamicmediaplayer_DynamicMediaPlayer.json';
+var FOCUS_WAIT_MS = Number(process.env.BILIPLAY_FOCUS_WAIT_MS) > 0 ? Number(process.env.BILIPLAY_FOCUS_WAIT_MS) : 15000;
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -173,12 +178,26 @@ async function main() {
   if (!proxy.isAvailable()) throw new Error('DynamicMediaPlayerMedia not available');
   var r = await proxy.callMethod('getAudioFocus', {
     clientId: CLIENT_ID, clientName: CLIENT_ID, timeOutHeartBeatTimer: 0
-  }, 5000);
-  if (!r || valueName(r.dynMediaPlayerError) !== 'OK' || !r.token) {
-    throw new Error('getAudioFocus failed: ' + JSON.stringify(r));
+  }, 5000).catch(function (e) {
+    emit({ event: 'unavailable', error: 'getAudioFocus call: ' + String(e && e.message || e) });
+    finish(3);
+    return null;
+  });
+  if (!r) return;
+  var focusError = r && valueName(r.dynMediaPlayerError);
+  if (focusError !== 'OK' || !r.token) {
+    // Not enough speakers is a normal state while another source owns them;
+    // only an argument/firmware error is fatal.  Everything else is retried
+    // by the player, which starts its decoder only after a later grant.
+    if (focusError === 'BAD_ARGUMENT' || focusError === 'NOT_SUPPORTED') {
+      throw new Error('getAudioFocus failed: ' + JSON.stringify(r));
+    }
+    emit({ event: 'unavailable', error: 'getAudioFocus returned ' + (focusError || 'no token') });
+    finish(3);
+    return;
   }
   token = r.token;
-  until = Date.now() + 15000;
+  until = Date.now() + FOCUS_WAIT_MS;
   var status = '', conn = '';
   while (Date.now() < until) {
     var f = await proxy.getValue('currentAudioFocus', 2000);
@@ -191,7 +210,8 @@ async function main() {
     }
     await sleep(150);
   }
-  throw new Error('audio focus did not connect (focus=' + status + ', connection=' + conn + ')');
+  emit({ event: 'unavailable', error: 'audio focus not granted', status: status, connection: conn });
+  finish(3);
 }
 
 function onInputLine(line) {

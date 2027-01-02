@@ -1,9 +1,9 @@
 {
   "id": "bilibili-player",
   "kind": "tool",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "title": "Bilibili Player",
-  "description": "为哔哩哔哩应用解码视频并输出音频：ffmpeg、I420 视频帧文件、ID8 原生媒体焦点与 ALSA 输出。",
+  "description": "为哔哩哔哩应用解码视频并输出音频：ffmpeg、I420 视频帧文件、ID8 原生媒体焦点、CarPlay/Android Auto 音乐混音回退与 ALSA 输出。",
   "mguHmi": ["ID8"],
   "optional": true,
   "uninstallable": true,

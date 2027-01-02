@@ -909,6 +909,8 @@ async function testStateMachine() {
       proxyRoutes.video.headers.Referer === vh, '媒体代理未收到视频上游路由/请求头: ' + JSON.stringify(proxyRoutes && proxyRoutes.video));
     assert(proxyRoutes.audio && proxyRoutes.audio.urls[0] === 'https://a.example.invalid/audio.m4s',
       'native 模式应把音频上游交给本地代理');
+    assert.strictEqual(proxyRoutes.audio.stallMs, 1500, '音频上游停顿 1.5 秒就应切换备用镜像，早于约 2 秒的缓冲耗尽');
+    assert.strictEqual(proxyRoutes.video.stallMs, 9000, '视频上游停顿阈值应保持不变');
     assert.strictEqual(routeState.connects, connectsBeforeNoMusic, '默认 native 不应连接叠加通道');
     assert(lastLabels.indexOf('音频连接中…') < 0, 'native 模式不应显示叠加通道连接提示');
     assert.strictEqual(p1.fps, 24);
@@ -1096,6 +1098,35 @@ async function testPlayerDaemon() {
     const res = cp.spawnSync(py.cmd, py.prefix.concat(['-c', code]), { timeout: 8000, encoding: 'utf8' });
     assert.strictEqual(res.status, 0, 'native 声道映射测试失败: ' + (res.stderr || res.stdout));
     assert(/native-map-ok/.test(String(res.stdout || '')), 'native 声道映射测试无输出');
+  }
+  // 自动回退到 mix 时，CarPlay 音乐停止后混音助手应以退出码 6 通知播放器切回 native。
+  {
+    const alsa = path.join(repoRoot, 'tools', 'bilibili-player', 'alsa_play.py').replace(/\\/g, '/');
+    const code = [
+      'import os, struct, subprocess, sys, tempfile',
+      'script = ' + JSON.stringify(alsa),
+      'tmp = tempfile.mkdtemp()',
+      'name = b"x_ringBufferReal"',
+      'per, num, ch, fmt, ss = 256, 4, 2, 2, 2',
+      'off, base = 840, 1024',
+      'b = bytearray(base + per * num * ch * ss + 256)',
+      'b[100:100 + len(name)] = name',
+      'struct.Struct("<9I4Bq").pack_into(b, off, per, num, ch, 0, 0, 0, fmt, ss, 0, 1, 1, 0, 0, base - off - 40)',
+      'open(os.path.join(tmp, "smartx_T_p_ringbuffer"), "wb").write(b)',
+      'env = dict(os.environ, ICONIX_SHM_DIR=tmp)',
+      'p = subprocess.Popen([sys.executable, script, "mix", "T", "24000", "100"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)',
+      'try:',
+      '    rc = p.wait(timeout=5)',
+      'except subprocess.TimeoutExpired:',
+      '    p.kill(); rc = "timeout"',
+      'err = (p.stderr.read() or b"").decode("utf-8", "replace")',
+      'assert rc == 6, (rc, err)',
+      'assert "music stream idle" in err, err',
+      'print("mix-idle-ok")'
+    ].join('\n');
+    const res = cp.spawnSync(py.cmd, py.prefix.concat(['-c', code]), { timeout: 12000, encoding: 'utf8' });
+    assert.strictEqual(res.status, 0, 'mix 空闲退出测试失败: ' + (res.stderr || res.stdout));
+    assert(/mix-idle-ok/.test(String(res.stdout || '')), 'mix 空闲退出测试无输出');
   }
   const daemon = path.join(repoRoot, 'tools', 'bilibili-player', 'biliplay.py');
   const fake = path.join(repoRoot, 'tools', 'bilibili-player', 'test_fake_ffmpeg.py');

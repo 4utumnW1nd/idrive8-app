@@ -136,7 +136,13 @@ def map_native_frames(data, frames, channels=2):
 
 
 def start_native_focus():
-    """Ask mediaapp's DynamicMediaPlayer for audio focus; return its child process."""
+    """Ask mediaapp's DynamicMediaPlayer for focus.
+
+    Returns (helper, None) when the SmartX port may be opened, else
+    (None, reason).  reason 'unavailable' means another source (normally
+    CarPlay) still holds the speakers; the caller retries.  Any other reason
+    is a startup error.
+    """
     node = os.environ.get('BILIPLAY_NODE') or '/usr/bin/node'
     script = os.environ.get('BILIPLAY_FOCUS_SCRIPT') or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), 'native_focus.js')
@@ -146,19 +152,34 @@ def start_native_focus():
     except OSError as e:
         sys.stderr.write('alsa_play: native focus start: %s\n' % e)
         sys.stderr.flush()
-        return None
+        return None, 'fatal'
     deadline = time.monotonic() + 22.0
     try:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                # Drain what was printed before it exited.
-                line = proc.stdout.readline() if proc.stdout else ''
-                if line:
-                    sys.stderr.write('alsa_play: native focus: %s' % line)
+                # Drain everything printed before it exited.  The helper may
+                # have emitted 'unavailable' and closed immediately after.
+                failure = 'unavailable' if proc.returncode == 3 else 'fatal'
+                rest = ''
+                try:
+                    rest = proc.stdout.read() if proc.stdout else ''
+                except Exception:
+                    pass
+                for line in rest.splitlines(True):
+                    if line:
+                        sys.stderr.write('alsa_play: native focus: %s' % line)
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    if msg.get('event') == 'unavailable':
+                        failure = 'unavailable'
+                    elif msg.get('event') == 'error':
+                        failure = 'fatal'
                 sys.stderr.write('alsa_play: native focus exited %s\n' % proc.returncode)
                 sys.stderr.flush()
                 stop_native_focus(proc)
-                return None
+                return None, failure
             ready = select.select([proc.stdout], [], [], 0.25)[0]
             if not ready:
                 continue
@@ -176,16 +197,22 @@ def start_native_focus():
                 sys.stderr.write('alsa_play: native focus ready (%s, %s)\n' %
                                  (msg.get('status'), msg.get('connection')))
                 sys.stderr.flush()
-                return proc
+                return proc, None
+            if event == 'unavailable':
+                sys.stderr.write('alsa_play: native focus unavailable: %s (%s, %s)\n' %
+                                 (msg.get('error'), msg.get('status'), msg.get('connection')))
+                sys.stderr.flush()
+                stop_native_focus(proc)
+                return None, 'unavailable'
             if event == 'error':
                 sys.stderr.write('alsa_play: native focus error: %s\n' % msg.get('error'))
                 sys.stderr.flush()
                 stop_native_focus(proc)
-                return None
+                return None, 'fatal'
         sys.stderr.write('alsa_play: native focus timed out\n')
         sys.stderr.flush()
         stop_native_focus(proc)
-        return None
+        return None, 'unavailable'
     except KeyboardInterrupt:
         stop_native_focus(proc)
         raise
@@ -440,6 +467,15 @@ def cmd_play(dev, rate, latency_us=200000, channels=2, port_channels=None, nativ
     sys.stderr.write('alsa_play: spielt auf %s mit %d Hz, %d Kanal/Kanäle, Puffer %d ms, Periode %d ms, Echtzeit %s\n' % (
         dev, rate, port_ch, bsize.value * 1000 // max(1, rate), psize.value * 1000 // max(1, rate), rt))
     sys.stderr.flush()
+    if native_map and focus is not None:
+        # The player waits for this before starting its audio decoder.  Focus
+        # may be held by CarPlay for minutes; starting the decoder only now
+        # makes it begin at the current video position, not at the position
+        # from before the wait.
+        try:
+            os.write(1, b'R\n')
+        except OSError:
+            pass
     frame_bytes = 2 * channels
     out_frame_bytes = 2 * port_ch
     chunk = 1024 * frame_bytes
@@ -565,12 +601,17 @@ def cmd_play(dev, rate, latency_us=200000, channels=2, port_channels=None, nativ
 
 def cmd_native(rate=48000):
     """ID8: hold DynamicMediaPlayer focus and write stereo PCM to dynamic media port."""
-    focus = start_native_focus()
+    focus, failure = start_native_focus()
     if focus is None:
-        return 2
+        return 4 if failure == 'unavailable' else 2
     try:
-        return cmd_play(NATIVE_PORT, rate, 200000, 2, port_channels=NATIVE_CHANNELS,
-                        native_map=True, focus=focus)
+        rc = cmd_play(NATIVE_PORT, rate, 200000, 2, port_channels=NATIVE_CHANNELS,
+                      native_map=True, focus=focus)
+        # A native port that is still held by the previous writer (often the
+        # one that just lost focus to CarPlay) is transient; a distinct code
+        # lets the player keep retrying instead of treating it as a fatal
+        # audio configuration error.
+        return 5 if rc == 2 else rc
     except KeyboardInterrupt:
         return 0
     finally:
@@ -810,7 +851,7 @@ class Upsample:
         return out.tobytes()
 
 
-def cmd_mix(channel, rate=24000):
+def cmd_mix(channel, rate=24000, idle_exit_ms=0):
     """
     将标准输入的双声道 S16LE 声浪混入 48 kHz SmartX 音乐流。
     由 CarPlay 等原进程继续写入音乐。脚本在 SmartX 读取新音乐前约 10～20 毫秒混入声浪。
@@ -837,11 +878,13 @@ def cmd_mix(channel, rate=24000):
     os.set_blocking(fd, False)
     # 服务的 24 kHz 数据从队列的 qpos 读取，done 是累计消耗的帧数。
     queue, qpos, done, eof = bytearray(), 0, 0, False
+    max_queue = int(rate * 1.0)     # at most one second ahead; the pipe then backpressures ffmpeg
     mixer, conceal, gain = Mixer(ring), Conceal(rate, 2), Gain(rate, 2)
     up = Upsample(mixer.GAIN)
     ready = bytearray()             # 已转换成 48 kHz 但尚未混入的少量帧。
     wlast, moved, live = None, 0.0, False
     idle_at, replaced_at, reported = time.monotonic(), 0.0, -1
+    started_at, idle_since = time.monotonic(), None
     fills, stalled, lates, closing = 0, False, 0, 0.0
 
     def have():
@@ -892,8 +935,11 @@ def cmd_mix(channel, rate=24000):
             # 读取服务提交的音频。
             gain.poll()
             while not eof:
+                room_frames = max_queue - have()
+                if room_frames <= 0:
+                    break
                 try:
-                    d = os.read(fd, 65536)
+                    d = os.read(fd, min(65536, room_frames * 4))
                 except BlockingIOError:
                     break
                 if not d:
@@ -902,10 +948,13 @@ def cmd_mix(channel, rate=24000):
                 queue += d
             now = time.monotonic()
             if eof:
-                # 结束前播放余下音频并淡出。
+                # stdin EOF means no more samples, not that the queued ones are
+                # disposable.  While the music ring is live, play the whole
+                # queue out (the producer can only be one second ahead).
                 if not closing:
-                    closing = now + 1.0
-                if not live or now > closing or (not have() and conceal.active and conceal.pos >= conceal.fade):
+                    closing = now + 0.25
+                drained = not have() and not ready and (not conceal.active or conceal.pos >= conceal.fade)
+                if not live or (drained and now > closing):
                     break
             # 检查缓冲区是否有新的音乐。
             try:
@@ -922,6 +971,7 @@ def cmd_mix(channel, rate=24000):
                 wlast = w
             new = (w - wlast) % ring.frames
             if new:
+                idle_since = None
                 if not live:
                     live = True
                     # 丢弃暂停前残余音频，从最新数据开始淡入。
@@ -956,6 +1006,13 @@ def cmd_mix(channel, rate=24000):
             elif live and now - moved > 0.3:
                 live = False
                 idle_at = now
+                idle_since = now
+            if idle_exit_ms and not live:
+                ref = idle_since if idle_since is not None else started_at
+                if now - ref >= idle_exit_ms / 1000.0:
+                    sys.stderr.write('alsa_play: music stream idle for %d ms; leaving fallback mix\n' % idle_exit_ms)
+                    sys.stderr.flush()
+                    return 6
             # 音乐暂停时实时丢弃服务音频，使合成继续运行并在恢复时使用新鲜数据。
             if not live:
                 n = min(have(), int((now - idle_at) * rate))
@@ -1020,7 +1077,7 @@ if __name__ == '__main__':
         if len(a) >= 3 and a[0] == 'play':
             sys.exit(cmd_play(a[1], int(a[2]), int(a[3]) if len(a) > 3 else 200000, int(a[4]) if len(a) > 4 else 2))
         elif len(a) >= 2 and a[0] == 'mix':
-            sys.exit(cmd_mix(a[1], int(a[2]) if len(a) > 2 else 24000))
+            sys.exit(cmd_mix(a[1], int(a[2]) if len(a) > 2 else 24000, int(a[3]) if len(a) > 3 else 0))
         elif a and a[0] == 'native':
             sys.exit(cmd_native(int(a[1]) if len(a) > 1 else 48000))
         elif a and a[0] == 'rings':

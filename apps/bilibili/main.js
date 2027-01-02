@@ -592,7 +592,8 @@ mgu.run({
         // 随包 ffmpeg 构建没有 httpproxy 协议，不能通过 -http_proxy 直接访问 HTTPS。
         const vh = { 'Referer': 'https://www.bilibili.com/video/' + v.bvid, 'User-Agent': Bili.UA };
         const routes = { video: { urls: [pu.video.url].concat(pu.video.backup || []), headers: vh, connectMs: 8000, stallMs: 9000 } };
-        if (useAudio && pu.audio) routes.audio = { urls: [pu.audio.url].concat(pu.audio.backup || []), headers: vh, connectMs: 8000, stallMs: 6000 };
+        // 音频的 ALSA/SmartX 缓冲实测约 2 秒：上游停顿 1.5 秒就换备用镜像，避免先把缓冲耗尽成一次断音。
+        if (useAudio && pu.audio) routes.audio = { urls: [pu.audio.url].concat(pu.audio.backup || []), headers: vh, connectMs: 8000, stallMs: 1500 };
         let px;
         try { px = await ensureProxy(routes); } catch (e) { throw new Error('无法启动本地媒体代理: ' + (e && e.message || e)); }
         if (!st.playback || st.playback.token !== token) return;

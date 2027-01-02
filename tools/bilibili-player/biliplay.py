@@ -8,7 +8,9 @@
     （mgu-render 视频协议：64 字节头 + 3 个槽的 I420 环形缓冲）；
   - 音频：另一个 ffmpeg 解码为 S16LE，经 alsa_play.py 写入 SmartX：
       * mix:<通道>：混入 CarPlay / Android Auto 音乐环形缓冲；
-      * native：向 DynamicMediaPlayer 申请媒体焦点，再写 ID8 的动态媒体 8 声道端口；
+      * native：向 DynamicMediaPlayer 申请媒体焦点，拿到焦点后才启动音频解码，
+        从当时的画面位置写入 ID8 的动态媒体 8 声道端口。焦点被 CarPlay/Android Auto
+        占用且它的音乐环正在写入时，自动改用 mix；音乐停止后再切回 native；
       * smartx:<叠加通道>：由应用的 audio_route.js 通过音频管理器接到扬声器；
   - 暂停/继续用停止读取 + SIGSTOP/SIGCONT；跳转通过重新启动带 -ss 的 ffmpeg 实现。
 
@@ -35,13 +37,16 @@ import struct
 import sys
 import time
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 MAGIC = 0x4656474D          # 'MGVF'
 NSLOT = 3
 HDR = 64
 MAX_FRAME_BYTES = 12 * 1024 * 1024
 MIX_CHANNELS = ('CarPlayMain_CF_48_STEREO', 'AndroidAutoMedia_CF_48_STEREO')
 MAX_AUDIO_RESTARTS = int(os.environ.get('BILIPLAY_AUDIO_RETRIES', '6'))
+MIX_FALLBACK_IDLE_MS = 2500     # CarPlay fallback: return to native after the music ring stops this long
+NATIVE_MIX_FIRST_PROBE_S = 1.2  # native focus wait before the first CarPlay music-ring look
+NATIVE_MIX_PROBE_INTERVAL_S = 4.0
 
 
 def log(msg):
@@ -163,6 +168,9 @@ class Player:
         self.audio_t0 = 0.0
         self.audio_epoch = 0
         self.audio_restarts = 0
+        self.audio_failures = 0
+        self.audio_preferred = 'off'
+        self.audio_fallback = False
 
     # ---------- 时间与状态 ----------
     def _elapsed(self):
@@ -235,6 +243,20 @@ class Player:
             }
         except Exception as e:
             return {'ok': False, 'error': str(e), 'active': [], 'present': [], 'preferred': None}
+
+    async def _active_mix_channel(self, gen, epoch):
+        """Return a CarPlay/Android Auto music ring that is being written now, or None."""
+        try:
+            probe = await asyncio.wait_for(self.probe_mix(), 5.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if gen != self.gen or epoch != self.audio_epoch:
+            return None
+        active = probe.get('active') if probe and probe.get('ok') else None
+        channel = str(active[0]) if active else ''
+        return channel if channel in MIX_CHANNELS else None
 
     # ---------- ffmpeg 参数 ----------
     def _header_arg(self):
@@ -318,6 +340,7 @@ class Player:
             if not self.ffmpeg_ok():
                 raise ValueError('ffmpeg 不可用: ' + self.ffmpeg)
             self.req = req
+            self.audio_preferred = str(req.get('audioDevice') or 'off')
             self.id = str(req.get('id') or '')
             self.duration = float(req.get('duration') or 0)
             self.fps = fps
@@ -331,6 +354,8 @@ class Player:
             self.state = 'loading'
             self.audio = 'off'
             self.audio_restarts = 0
+            self.audio_failures = 0
+            self.audio_fallback = False
             self.fw = FrameWriter(self.frame_path, w, h)
             self._touch()
             self.gen += 1
@@ -396,12 +421,54 @@ class Player:
                 pass
         t = asyncio.ensure_future(run())
         self.stderr_tasks.append(t)
+        def dropped(_t):
+            try:
+                self.stderr_tasks.remove(_t)
+            except ValueError:
+                pass
+        t.add_done_callback(dropped)
+
+    def _drain_alsa_stdout(self, proc, ready):
+        """Consume alsa_play's stdout; its 'R' line says focus and PCM are ready."""
+        async def run():
+            try:
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    if line.strip() == b'R':
+                        ready.set()
+            except Exception:
+                pass
+        t = asyncio.ensure_future(run())
+        self.stderr_tasks.append(t)
+        def dropped(_t):
+            try:
+                self.stderr_tasks.remove(_t)
+            except ValueError:
+                pass
+        t.add_done_callback(dropped)
 
     async def _start_audio_mode(self, gen, dev, start=None):
         if dev == 'native':
-            await self._start_native(gen, start)
+            if self.audio_preferred == 'native':
+                # A CarPlay / Android Auto music ring that is being written
+                # right now can carry our sound without taking its focus.
+                # Check before asking for native focus so Bili does not pause
+                # a phone's music just to start its own playback.
+                epoch = self.audio_epoch
+                channel = await self._active_mix_channel(gen, epoch)
+                if gen != self.gen or epoch != self.audio_epoch:
+                    return
+                if channel:
+                    self.audio_fallback = True
+                    await self._start_mix(gen, channel, self.position(), fallback=True)
+                    return
+            self.audio_fallback = False
+            await self._start_native(gen)
         elif dev.startswith('mix:'):
-            await self._start_mix(gen, dev[4:], start)
+            fallback = bool(self.audio_fallback and self.audio_preferred == 'native')
+            await self._start_mix(gen, dev[4:], start, fallback=fallback)
         else:
             await self._start_audio(gen, dev, start)
 
@@ -442,7 +509,7 @@ class Player:
         self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, dev, epoch))
         log('audio -> %s (%d Hz, %d ch, from %.2fs)' % (resolved, rate, channels, start or 0.0))
 
-    async def _start_mix(self, gen, channel, start=None):
+    async def _start_mix(self, gen, channel, start=None, fallback=False):
         """把 24 kHz 双声道 S16LE 混入正在播放的 CarPlay / Android Auto 音乐环形缓冲（48 kHz 立体声）。"""
         if channel not in MIX_CHANNELS:
             raise ValueError('unsupported music channel: ' + channel)
@@ -451,8 +518,11 @@ class Player:
             *self._audio_args(24000, 2, start), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
         self.audio_procs.append(ffa)
         self._drain('audio-ffmpeg', ffa.stderr)
+        alsa_args = [sys.executable, self.alsa, 'mix', channel, '24000']
+        if fallback:
+            alsa_args.append(str(MIX_FALLBACK_IDLE_MS))
         alsa = await asyncio.create_subprocess_exec(
-            sys.executable, self.alsa, 'mix', channel, '24000',
+            *alsa_args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         self.audio_procs.append(alsa)
         self._drain('alsa-mix', alsa.stderr)
@@ -463,31 +533,111 @@ class Player:
         self._hold_if_paused(ffa, alsa)
         self.audio = 'on'
         self.audio_source = 'mix:' + channel
+        self.audio_fallback = bool(fallback)
+        if fallback:
+            self.audio_failures = 0
         self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, 'mix:' + channel, epoch))
-        log('audio mix -> %s (24 kHz stereo input, from %.2fs)' % (channel, start or 0.0))
+        log('audio mix -> %s (24 kHz stereo input, from %.2fs%s)' % (
+            channel, start or 0.0, ', CarPlay fallback' if fallback else ''))
 
-    async def _start_native(self, gen, start=None):
-        """ID8: hold DynamicMediaPlayer focus and write 48 kHz stereo PCM to SmartX 8ch."""
+    async def _start_native(self, gen):
+        """ID8: start the focus writer first; the audio decoder follows once focus is held.
+
+        CarPlay can hold the speakers for minutes.  The old order started the
+        audio ffmpeg before the wait, so when focus came back the sound began
+        at the position from before the wait, behind the picture.  Here only
+        the small writer waits; _native_loop starts the decoder at the current
+        video position the moment R says the SmartX port is ours.
+        """
         epoch = self._audio_generation()
-        rate, channels = 48000, 2
-        ffa = await asyncio.create_subprocess_exec(
-            *self._audio_args(rate, channels, start), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
-        self.audio_procs.append(ffa)
-        self._drain('audio-ffmpeg', ffa.stderr)
         alsa = await asyncio.create_subprocess_exec(
-            sys.executable, self.alsa, 'native', str(rate),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            sys.executable, self.alsa, 'native', '48000',
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         self.audio_procs.append(alsa)
         self._drain('alsa-native', alsa.stderr)
+        ready = asyncio.Event()
+        self._drain_alsa_stdout(alsa, ready)
         if gen != self.gen or epoch != self.audio_epoch:
-            await self._stop_proc(ffa)
             await self._stop_proc(alsa)
             return
-        self._hold_if_paused(ffa, alsa)
+        self._hold_if_paused(alsa)
         self.audio = 'on'
         self.audio_source = 'native'
-        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, 'native', epoch))
-        log('audio native -> ID8 dynamic media (48 kHz stereo input, from %.2fs)' % (start or 0.0))
+        self.audio_fallback = False
+        self.audio_task = asyncio.ensure_future(self._native_loop(gen, alsa, epoch, ready))
+        log('audio native -> ID8 dynamic media (waiting for focus)')
+
+    async def _native_loop(self, gen, alsa, epoch, ready):
+        try:
+            next_probe = time.monotonic() + NATIVE_MIX_FIRST_PROBE_S
+            while True:
+                if gen != self.gen or epoch != self.audio_epoch:
+                    return
+                if ready.is_set() and alsa.returncode is None:
+                    break
+                if alsa.returncode is not None or self.state in ('idle', 'ended', 'error'):
+                    break
+                now = time.monotonic()
+                if now >= next_probe:
+                    if self.paused:
+                        next_probe = now + 0.5
+                    else:
+                        channel = await self._active_mix_channel(gen, epoch)
+                        if gen != self.gen or epoch != self.audio_epoch:
+                            return
+                        if channel:
+                            if ready.is_set() and alsa.returncode is None:
+                                break
+                            log('audio native: %s is playing; switching to mix while focus is held' % channel)
+                            await self._stop_proc(alsa)
+                            self.audio_procs = [p for p in self.audio_procs
+                                                if p is not alsa and p.returncode is None]
+                            if gen != self.gen or epoch != self.audio_epoch:
+                                return
+                            try:
+                                await self._start_mix(gen, channel, self.position(), fallback=True)
+                            except asyncio.CancelledError:
+                                return
+                            except Exception as e:
+                                log('audio mix fallback failed: %s' % e)
+                                await self._retry_after_audio_end(gen, 'native', epoch, None, alsa, -1, 4)
+                            return
+                        next_probe = time.monotonic() + NATIVE_MIX_PROBE_INTERVAL_S
+                await asyncio.sleep(0.05)
+            if not ready.is_set() or alsa.returncode is not None:
+                try:
+                    arc2 = await asyncio.wait_for(alsa.wait(), 2.0)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    arc2 = alsa.returncode if alsa.returncode is not None else -1
+                await self._retry_after_audio_end(gen, 'native', epoch, None, alsa, -1, arc2)
+                return
+            # The writer owns focus and the SmartX port.  Use the position of
+            # this moment so a long focus wait never leaves the sound behind.
+            pos = self.position()
+            try:
+                ffa = await asyncio.create_subprocess_exec(
+                    *self._audio_args(48000, 2, pos), stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log('audio native start failed: %s' % e)
+                await self._retry_after_audio_end(gen, 'native', epoch, None, alsa, -1, -1)
+                return
+            self.audio_procs.append(ffa)
+            self._drain('audio-ffmpeg', ffa.stderr)
+            if gen != self.gen or epoch != self.audio_epoch:
+                await self._stop_proc(ffa)
+                return
+            self._hold_if_paused(ffa)
+            self.audio_t0 = time.monotonic()
+            self.audio_failures = 0
+            log('audio native -> ID8 dynamic media (48 kHz stereo input, from %.2fs)' % pos)
+            await self._audio_loop(gen, ffa, alsa, 'native', epoch)
+        except asyncio.CancelledError:
+            return
 
     async def _audio_backoff(self, gen, epoch, delay):
         """等待重启；期间若暂停、换视频或停止则不占用额外资源。"""
@@ -539,7 +689,9 @@ class Player:
                     pass
                 arc = -1
             try:
-                arc2 = await asyncio.wait_for(alsa.wait(), 2.0)
+                # The mix helper may still be draining its one-second queue and
+                # the pipe after the audio ffmpeg exits; do not cut that tail.
+                arc2 = await asyncio.wait_for(alsa.wait(), 4.0 if dev.startswith('mix:') else 2.0)
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -550,55 +702,103 @@ class Player:
                 arc2 = -1
             if gen != self.gen or epoch != self.audio_epoch:
                 return
-            if self.state in ('idle', 'ended', 'error'):
-                return
-            if self.duration and self.position() >= self.duration - 1.0:
-                return
-            # 视频还在播放，但音频输出意外结束（网络截断、CarPlay 音乐流重建、ALSA 异常等）：
-            # 自动从当前位置重新连接并续播，而不是让后面整段都没有声音。
-            self.audio_procs = [p for p in self.audio_procs if p is not ffa and p is not alsa and p.returncode is None]
-            now = time.monotonic()
-            if self.audio_t0 and now - self.audio_t0 > 15.0:
-                self.audio_restarts = 0
-            self.audio_restarts += 1
-            tail = (' ' + self.audio_err[-1]) if self.audio_err else ''
-            if self.audio_restarts > MAX_AUDIO_RESTARTS:
-                self.audio = 'error'
-                log('audio stopped after %d restarts (ffmpeg %s, alsa %s)%s' % (self.audio_restarts, arc, arc2, tail))
-                self._touch()
-                return
-            delay = min(2.0, 0.4 * self.audio_restarts)
-            log('audio ended early (ffmpeg %s, alsa %s); restart %d/%d in %.1fs%s' % (
-                arc, arc2, self.audio_restarts, MAX_AUDIO_RESTARTS, delay, tail))
-            self.audio = 'on'
-            if not await self._audio_backoff(gen, epoch, delay):
-                return
-            if gen != self.gen or epoch != self.audio_epoch:
-                return
-            pos = self.position()
-            newdev = dev
-            if dev.startswith('mix:'):
-                try:
-                    probe = await asyncio.wait_for(self.probe_mix(), 5.0)
-                except asyncio.CancelledError:
-                    return
-                except Exception:
-                    probe = None
-                if gen != self.gen or epoch != self.audio_epoch:
-                    return
-                if probe and probe.get('preferred'):
-                    newdev = 'mix:' + str(probe['preferred'])
-            try:
-                await self._start_audio_mode(gen, newdev, pos)
-            except asyncio.CancelledError:
-                return
-            except Exception as e:
-                self.audio = 'error'
-                self.audio_source = newdev
-                log('audio restart failed: %s' % e)
-                self._touch()
+            await self._retry_after_audio_end(gen, dev, epoch, ffa, alsa, arc, arc2)
         except asyncio.CancelledError:
             return
+
+    async def _retry_after_audio_end(self, gen, dev, epoch, ffa, alsa, arc, arc2):
+        """Reconnect audio while the video keeps playing.
+
+        A native focus loss is a normal interruption (CarPlay took the
+        speakers), not a broken audio stream.  Retrying must not exhaust a
+        six-attempt budget and leave the rest of the video silent.  The focus
+        writer itself waits for the next grant; only after that does
+        _native_loop start a fresh decoder at the current picture position.
+        """
+        if gen != self.gen or epoch != self.audio_epoch:
+            return
+        if self.state in ('idle', 'ended', 'error'):
+            return
+        if self.duration and self.position() >= self.duration - 1.0:
+            return
+        native = dev == 'native'
+        fallback_mix = (not native and dev.startswith('mix:') and self.audio_fallback
+                        and self.audio_preferred == 'native')
+        # 3 focus lost, 4 focus still held by another source, 5 SmartX port
+        # temporarily busy while the previous writer closes.  These are
+        # normal interruptions while CarPlay owns the speakers; they are
+        # retried indefinitely and do not count as audio failures.
+        transient = (native and arc2 in (3, 4, 5)) or fallback_mix
+        self.audio_procs = [p for p in self.audio_procs
+                            if p is not ffa and p is not alsa and p.returncode is None]
+        now = time.monotonic()
+        if not native and self.audio_t0 and now - self.audio_t0 > 15.0:
+            self.audio_restarts = 0
+        self.audio_restarts += 1
+        tail = (' ' + self.audio_err[-1]) if self.audio_err else ''
+        if native and not transient:
+            self.audio_failures += 1
+        if (native and not transient and self.audio_failures > MAX_AUDIO_RESTARTS) or \
+                (not native and not fallback_mix and self.audio_restarts > MAX_AUDIO_RESTARTS):
+            self.audio = 'error'
+            log('audio stopped after %d %s (ffmpeg %s, alsa %s)%s' % (
+                self.audio_failures if native else self.audio_restarts,
+                'native failures' if native else 'restarts', arc, arc2, tail))
+            self._touch()
+            return
+        delay = min(2.0, 0.4 * min(self.audio_restarts, 5))
+        if native and transient:
+            log('audio interrupted (ffmpeg %s, alsa %s); retry %d in %.1fs%s' % (
+                arc, arc2, self.audio_restarts, delay, tail))
+        elif native:
+            log('audio failed (ffmpeg %s, alsa %s); retry %d/%d in %.1fs%s' % (
+                arc, arc2, self.audio_failures, MAX_AUDIO_RESTARTS, delay, tail))
+        elif fallback_mix:
+            log('audio fallback mix ended (ffmpeg %s, alsa %s); retry %d in %.1fs%s' % (
+                arc, arc2, self.audio_restarts, delay, tail))
+        else:
+            log('audio ended early (ffmpeg %s, alsa %s); restart %d/%d in %.1fs%s' % (
+                arc, arc2, self.audio_restarts, MAX_AUDIO_RESTARTS, delay, tail))
+        self.audio = 'on'
+        if not await self._audio_backoff(gen, epoch, delay):
+            return
+        if gen != self.gen or epoch != self.audio_epoch:
+            return
+        pos = self.position()
+        newdev = dev
+        if dev.startswith('mix:') and self.audio_fallback:
+            # A fallback mix ends when its music ring stops (or the ring is
+            # replaced).  With active music keep mixing; without it go back
+            # to the car's native media focus.
+            channel = await self._active_mix_channel(gen, epoch)
+            if gen != self.gen or epoch != self.audio_epoch:
+                return
+            if channel:
+                newdev = 'mix:' + channel
+            else:
+                newdev = self.audio_preferred or 'native'
+                self.audio_fallback = False
+                log('audio fallback mix: music ring stopped; trying %s' % newdev)
+        elif dev.startswith('mix:'):
+            try:
+                probe = await asyncio.wait_for(self.probe_mix(), 5.0)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                probe = None
+            if gen != self.gen or epoch != self.audio_epoch:
+                return
+            if probe and probe.get('preferred'):
+                newdev = 'mix:' + str(probe['preferred'])
+        try:
+            await self._start_audio_mode(gen, newdev, pos)
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            self.audio = 'error'
+            self.audio_source = newdev
+            log('audio restart failed: %s' % e)
+            self._touch()
 
     async def _video_loop(self, gen, proc):
         fsize = self.w * self.h * 3 // 2
@@ -705,6 +905,8 @@ class Player:
         self.paused = False
         self.state = 'loading'
         self.audio_restarts = 0
+        self.audio_failures = 0
+        self.audio_fallback = False
         self._touch()
         await self._kill_procs()
         if gen != self.gen:
