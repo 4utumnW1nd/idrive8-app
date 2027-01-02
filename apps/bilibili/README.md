@@ -1,13 +1,13 @@
 # 哔哩哔哩（Bilibili）车机应用
 
 在宝马 iDrive 8（MGU）车机上浏览并播放 B 站内容：热门、全区排行、热搜搜索、视频详情、扫码登录，
-以及在停车时播放视频（声音可混入 CarPlay / Android Auto 音乐流，或走叠加通道）。界面使用本仓库的 Kit 运行时绘制，
+以及在停车时播放视频（默认走车机原生媒体焦点，也可混入 CarPlay / Android Auto 音乐流或走叠加通道）。界面使用本仓库的 Kit 运行时绘制，
 0.3 起参考第三方大屏客户端 [blbl](https://github.com/cat3399/blbl) 重做；0.4 起按 iDrive 8 的
 宽屏内容区重新排版：深炭灰底、左侧竖排图标导航、三列三行圆角封面卡片、大视频、简介下方的播放控制、
 右侧后续推荐、真实 B 站弹幕，以及 0.5 的内置键盘搜索；0.6 去掉 Kit 顶栏并收回全部高度，视频放大到
-720×405（逻辑尺寸）。
+720×405（逻辑尺寸）；0.7 新增并默认使用车机原生媒体音频。
 
-> **阶段状态：0.6.0。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
+> **阶段状态：0.7.1。** 浏览/登录在 0.1 完成；0.2 新增播放器（App 侧、Kit 视频渲染、root 解码服务）；
 > 0.2.1 新增「车速限制」设置，可在车辆未启动（无车速信号）或行驶中时关闭车速检测播放视频；
 > 0.2.2 修复中文发虚：字库改为 40px，界面中文逻辑字号限制在 30 以内；
 > 0.2.3 修复“视频解码中断（ffmpeg 退出码 8）”：B 站 playurl 会优先返回非 443 端口的 PCDN 主机
@@ -69,6 +69,15 @@
 > （设备 1296×729，约 +12.5% 线性尺寸），简介列 352px、推荐列 384px、简介最多 5 行、推荐封面 136×76。
 > 列表封面放大到 184×104、行距 122，搜索键盘/热搜行也利用新增高度放大。
 > 隐藏顶栏后 `_tabList()` 返回空，顶栏选项卡不再参与触摸/旋钮；顶部应用名和标签不再显示。
+> 0.7.1：新增并默认使用「车机原生媒体」音频模式，不再依赖 CarPlay / Android Auto 正在播放音乐。
+> root 播放器通过 `native_focus.js` 向 ID8 的 `DynamicMediaPlayer`（`0xB0C0`，实例 1）申请媒体焦点，
+> 等待 `HAS_FOCUS + CS_CONNECTED` 后，`alsa_play.py native` 把 48 kHz 立体声 S16LE 写入 SmartX 动态媒体端口
+> `MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL`（8 声道，左右声道写入第 3、4 声道）；
+> 结束或停止时释放焦点。该模式不连接旧的 1048 叠加通道。`audio` 设置带 `reset: "0.7.0"`，升级后会一次性切换到 native；
+> mix / overlay / off 仍可在设置中选择。**Bilibili Player 工具需升到 0.2.0**。
+> 已在 ID8（固件 `23w50.3-1-4`）实车验证：旧的 1046/1048 源在该车为 A_UNAVAILABLE；native 模式播放 8 秒测试视频
+> 得到 `audio=on, source=native, audio_restarts=0`，音频管线退出后焦点释放。native 会接管媒体焦点并暂停正在播放的
+> CarPlay / Android Auto 音乐；本车实测释放后 CarPlay 不会自动恢复播放，需要在手机或车机上按一次播放，或改用 mix。
 
 ## 预览（电脑离屏渲染，非车机实拍）
 
@@ -95,7 +104,7 @@
 | 我的 | B 站客户端扫码登录、显示用户名/大会员、二次确认退出；Cookie 与用户名存在 `ctx.dataDir` 并镜像到 OAP `data/`，重启后自动确认并保留登录资料 |
 | 视频详情/播放 | 左侧 720×405（16:9）大视频区（未播放时显示封面、播放中显示弹幕），中间标题/UP 主/播放·弹幕·点赞/简介（最多 5 行）；简介下方是播放/暂停、±15 秒跳转、弹幕开关、进度条与时间；最右侧 4 条后续推荐可点按切换视频；点视频区域切换暂停 |
 | 安全门 | 默认开启：视频只在**新鲜车速信号且 ≤ 0.5 km/h** 时允许开始或继续；行驶中自动暂停；信号丢失按不允许处理 |
-| 设置 | 左侧栏齿轮按钮打开（复用 Kit 的 `BTN_SETTINGS` 处理器）；**车速限制**（默认开启；关闭后跳过车速检测，未启动无信号或行驶中也能播放）、视频清晰度（480P/720P/1080P）、播放帧率（15/24/30）、**弹幕（开启/关闭，默认开启）**、音频输出（混入音乐流/叠加通道/关闭）、配色、布局、渲染方式 |
+| 设置 | 左侧栏齿轮按钮打开（复用 Kit 的 `BTN_SETTINGS` 处理器）；**车速限制**（默认开启；关闭后跳过车速检测，未启动无信号或行驶中也能播放）、视频清晰度（480P/720P/1080P）、播放帧率（15/24/30）、**弹幕（开启/关闭，默认开启）**、音频输出（默认车机原生媒体；另有混入音乐流/叠加通道/关闭）、配色、布局、渲染方式 |
 
 `app.json` 设置 `"bar": false`、`"head": false`，不再生成底部按钮栏和 Kit 顶栏，两处高度全部归还给画面。
 顶部「热门/排行/搜索/我的」标签不再显示（左侧图标栏已经有同样的栏目），Settings 也移到左侧栏的齿轮按钮。
@@ -166,6 +175,7 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
  ├─ 视频 ffmpeg：URL → rawvideo I420（解码尺寸由 App 计算，如 854×480@24）
  │    → /dev/shm/mgu-video-bili（64 字节头 + 3 槽环形缓冲，mgu-render 视频协议）
  ├─ 音频 ffmpeg：URL → S16LE →
+ │    native：48 kHz 双声道 → alsa_play.py native → DynamicMediaPlayer 焦点 + SmartX 8 声道动态媒体端口
  │    mix：24 kHz 双声道 → alsa_play.py mix → 混入 CarPlayMain / AndroidAutoMedia 的 48 kHz 音乐环形缓冲
  │    overlay：24 kHz 单声道 → alsa_play.py play → plug:smartx:<叠加通道>
  ├─ 音频输出意外结束（网络截断、音乐流重建、ALSA 异常）时从当前进度自动重连，最多 6 次（指数退避）
@@ -178,17 +188,26 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
  对 EHOSTUNREACH 等瞬时网络错误重试 2 次（不重试超时/业务错误）。
 - 解码服务以 root 运行，写 `/dev/shm/mgu-video-bili`（mgu-render 允许 root 拥有的帧文件）。它自己**不**直连外网：
   ffmpeg 只访问 App 在本机 127.0.0.1 启动的 HTTP 媒体代理，不自带 DNS/代理；联网由 App 的 uid 完成。
-- 音频模式（设置 → 音频输出，默认 **混入音乐流**）：
-  - **mix（默认）**：App 播放前经播放器 `audio_probe`（`alsa_play.py rings`）检查
+- 音频模式（设置 → 音频输出，默认 **车机原生媒体 native**）：
+  - **native（默认）**：`alsa_play.py native` 启动同目录的 `native_focus.js`。它使用车机 `/usr/lib/someip.node`
+    和 ID8 MainApp21 生成的 `DynamicMediaPlayer` 接口描述（找不到时用内置最小描述），以数字 `clientId=20112`
+    调用 `getAudioFocus(clientId, clientName, heartbeat=0)`，等待 `currentAudioFocus.status = HAS_FOCUS` 且
+    `connectionState = CS_CONNECTED`。随后写 `plug:smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL`
+    （8 声道、48 kHz、S16_LE；此端口只播放第 3、4 声道，所以把立体声左右声道映射过去，其余声道为静音）。
+    音频 ffmpeg 输出 48 kHz 双声道 S16LE，`alsa_play.py` 负责映射和写入；停止、播完或出错时
+    `releaseAudioFocus` 释放焦点。`native_focus.js` 持续监测焦点，丢失时退出，播放器会从当前进度重连，连续失败
+    达到上限才标记音频错误。**该模式会接管媒体焦点，暂停正在播放的 CarPlay / Android Auto 音乐；释放后本车不会
+    自动恢复 CarPlay，需要手动按一次播放**。该模式依赖 ID8 车机的 root SOME/IP 访问和 `DynamicMediaPlayer` 服务。
+  - **mix（可选）**：App 播放前经播放器 `audio_probe`（`alsa_play.py rings`）检查
     `/dev/shm/smartx_CarPlayMain_CF_48_STEREO_p_ringbuffer` 与 `..._AndroidAutoMedia_CF_48_STEREO_...` 是否在推进
     （即音乐正在播放）；正在播放的流优先，都暂停时只要环形缓冲存在也会选中（0.3.1 起，`present` 回退），
     音乐恢复后继续出声。命中则 `alsa_play.py mix <通道> 24000` 把 24 kHz 立体声 PCM 升采样到 48 kHz，实时混入音乐
     环形缓冲。不需要音频管理器连接，不压低音乐，音量跟随音乐。**需要 CarPlay / Android Auto 正在播放音频**；
     未探测到活动音乐流时本次不带音频、只播放画面并提示（0.3.1 起不再自动改走叠加通道）。
-  - **overlay（需手动选择）**：`alsa_play.py`（复制自 `tools/iconix-audiod/alsa_play.py`）写 `plug:smartx:<叠加通道>`，
+  - **overlay（旧模式，需手动选择）**：`alsa_play.py`（复制自 `tools/iconix-audiod/alsa_play.py`）写 `plug:smartx:<叠加通道>`，
     `audio_route.js` 按 `car_route.js` 的 overlay 路由把 1048 叠加音源接到 1024 前排输出；连接（实车约 6 秒）期间
     车机会压低原音乐，停止/结束时断开恢复；**24 kHz 单声道**。与 iconix_sounds 一样先订阅
-    `volumeChanged / mainVolumeChanged / sinkVolumeChanged`；连接在后台等待 `CS_CONNECTED` 并重试，不阻塞画面，
+    `volumeChanged / sinkMuteStateChanged / mainSinkSoundPropertyChanged`；连接在后台等待 `CS_CONNECTED` 并重试，不阻塞画面，
     未就绪时显示“音频连接中…”。部分车机（包括模拟声浪）此通道无法出声，所以默认不再自动回退到这里。
   - **off**：仅画面。
 - 应用在播放期间每 450 ms 轮询一次 `status`；播放中且弹幕可见时约 45 ms 重绘一帧（约 22fps，滚动更平滑），
@@ -198,12 +217,12 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 
 1. 详情页点击「播放」→ 先检查渲染器 `video` 能力；「车速限制」开启时再检查车速信号新鲜且停车（关闭后跳过这两项）。
 2. `playurl(bvid, cid, qn)`：清晰度设置映射到 qn（480→32、720→64、1080→80）；未登录实际只能拿到 480P/360P。
-   `audio_probe` 与 `playurl` 并行执行，省掉约 0.6 秒的串行等待。
+   选择 mix 时，`audio_probe` 与 `playurl` 并行执行，省掉约 0.6 秒的串行等待；native / overlay 不做音乐流探测。
 3. 计算解码尺寸：`decodeHeight = min(视频流高度, 清晰度高度)`，宽高取偶数；分辨率上限 2048，且需满足 mgu-render 的
    单帧 ≤ 12 MiB 限制。
-4. 音频模式为 mix（默认）时看 `audio_probe` 结果：有活动 CarPlay/AndroidAuto 音乐流则用 `mix:<通道>` 启动音频解码；
-   没有则本次 `audioDevice=off`，只播放画面并提示“先播放 CarPlay 音乐后再重试，或改选叠加通道”。
-   音频模式为 overlay 时才走叠加通道（后台 `route.connect(20000)` 并每 2.5 秒重试，不阻塞画面，左上角显示“音频连接中…”，
+4. native（默认）向播放器发送 `audioDevice: "native"`，由 root 播放器申请焦点并写 SmartX，不需要 App 建立音频管理器连接；
+   mix 才看 `audio_probe` 结果：有活动 CarPlay/AndroidAuto 音乐流则用 `mix:<通道>`，没有则本次 `audioDevice=off`，只播放画面并提示；
+   overlay 才走叠加通道（后台 `route.connect(20000)` 并每 2.5 秒重试，不阻塞画面，左上角显示“音频连接中…”，
    就绪后消失）；off 时不带音频。
 5. 启动本机 HTTP 媒体代理，向播放器发送 `play`：本机视频/音频地址（`/media/video`、`/media/audio`）、请求头、解码尺寸、fps、时长。
 6. 播放器回 `ok` 后，App 用 `status` 推进阶段（starting→playing/paused/ended/error），并更新进度。
@@ -225,11 +244,14 @@ bilibili-player 服务 (root, mgu-python)                     biliplay.py
 1. 车机上已有 MGU Store 及基础组件：`mgu-render` **≥ 0.4.0**（视频协议，`X_READY` caps 含 16）、
    `mgu-uplink`（联网）、`mgu-python`（随更新器安装）。
 2. Store → 设置 → 添加来源 `4utumnW1nd/idrive8-app`，分支 `main`，检查更新。
-3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.1.4`，Store 会同时安装/更新工具源里的
+3. 安装应用「哔哩哔哩」：`app.json` 声明 `requires bilibili-player 0.2.0`，Store 会同时安装/更新工具源里的
    **Bilibili Player**（`tools/bilibili-player`）。工具也可在 Store 的 Tools 页单独看到。
 4. 按提示重启车机（iDrive 8 下次启动生效）。
 5. 打开应用，进设置选择清晰度/帧率/音频输出；详情页点击播放（车速限制开启时需停车）。
    车辆未启动、没有车速信号时，可把「车速限制」改为“关闭”后再播放。
+
+> 在 ID8 上请通过 MGU Store 的更新按钮原地更新哔哩哔哩，让应用管理器保留现有 UID、登录资料和图标入口。
+> 不要用其他安装器反复卸载重装同一个应用。
 
 ## 构建与验证
 
@@ -267,12 +289,13 @@ node kit/tools/test_bilibili.js --preview
 - `Recorder.video()` 的 op 19 编码、视频标识集合在 reset/append 中的行为；
 - 入口状态机（假客户端/假播放器/假音频路由/假 CDN 代理）：栏目、搜索、详情、播放全流程、跳转、用户暂停与继续、
   行驶自动暂停、行驶中拒绝继续、关闭车速限制后行驶中不暂停且可继续、音频通道未就绪时视频照常开始并显示“音频连接中…”、
-  就绪后提示消失、默认 mix 无音乐流时只播放画面且不连接叠加通道、探测到 CarPlay 后用 `mix:CarPlayMain_CF_48_STEREO` 且不建立
+  就绪后提示消失、默认 native 直接请求 `audioDevice=native` 且不探测 CarPlay、不连接叠加通道、探测到 CarPlay 后用 `mix:CarPlayMain_CF_48_STEREO` 且不建立
   叠加通道连接、返回停止并断开音频、翻页（每页 9 条）、打开详情时请求后续推荐与弹幕、点击后续推荐切换视频、
   弹幕开关写入设置并切换文字、左侧设置按钮、扫码、登录、网络暂时不可用时保留资料并自动重试、二次确认退出；
 - 播放器守护进程：帧文件头（magic/version/尺寸/nslot/matrix/range/seq/slot）、帧数据与 seq 一致性、
   按帧率推进、暂停冻结位置与帧序号、继续、跳转、自然结束、拒绝非法尺寸、ffmpeg 失败进入 error、
   `-http_proxy` 参数传给 ffmpeg、`audio_probe` 返回活动音乐流列表、mix 模式调度（测试环境无 /dev/shm 时音频报错但不影响视频）、
+  native 模式调度与 8 声道映射（立体声写入第 3、4 声道；测试环境缺少车机节点时音频报错但不影响视频）、
   停止后回到 idle；
 - 本地媒体代理：主地址返回 503 时自动回退到备用地址，Range 与 Referer 原样送到上游并透传 206/Content-Range，未知 token 返回 404；
   上游中途截断、带 Range 的中途截断、上游只送 1 字节后停顿都会从已发送字节续传到备用地址并拼出完整响应；
@@ -339,10 +362,14 @@ node kit/tools/test_bilibili.js --preview
   （网络慢时更久）。封面依赖 B 站图片缩放参数 `@480w_270h_1c.jpg`，若该服务变更会回退占位图；
   `jpeg.js` 只解码 JPEG（非 JPEG 的 `pic` 也会回退）。封面图占用 `mgu-render` 图像共享内存（每张 480×270×4 ≈ 0.5 MB），
   mgu-render 的原生图像上限是每个应用 64 张、全局共享 96 MiB。
-- 音频默认混入正在播放的 CarPlay / Android Auto 音乐流：需要该音乐流持续活跃，音乐停止时 B 站声音也会听不到（音乐恢复后恢复），
-  音量跟随音乐、没有独立音量调节；音乐流缓冲重建时 `alsa_play.py mix` 会退出，0.3.1 起守护进程从当前进度自动重连并重新探测
-  通道，连续失败 6 次才标记音频错误。没有活动音乐流时本次只播放画面（不自动回退叠加）；手动选 overlay 的叠加通道是
-  24 kHz 单声道，且部分车机上可能无声。没有音轨选择；暂停后恢复可能有欠载杂音，尚未实车调校。
+- native 默认模式需要 ID8 的 `DynamicMediaPlayer` 服务、root 的 `/usr/lib/someip.node` 和可用的动态媒体 SmartX 端口。
+  它会暂停 CarPlay / Android Auto 音乐，释放焦点后该车不会自动恢复 CarPlay（需手动按播放）；焦点被其他媒体源抢走时
+  本轮音频会退出重连，连续失败达到上限后标记音频错误。已实车验证 8 秒测试片段；长时间播放、暂停和焦点被抢后的重连
+  仍需继续观察。没有音轨选择。
+- mix 模式需要 CarPlay / Android Auto 音乐流持续活跃，音量跟随音乐、没有独立音量调节；音乐流缓冲重建时
+  `alsa_play.py mix` 会退出，守护进程从当前进度自动重连并重新探测通道，连续失败 6 次才标记音频错误。没有活动音乐流时
+  本次只播放画面（不自动回退叠加）；手动选 overlay 的叠加通道是 24 kHz 单声道，且部分车机上可能无声。
+  暂停后恢复可能有欠载杂音，尚未实车调校。
 - 暂停时不允许跳转；播放结束停止音频解码；`stop` 后位置归零。跳转时视频与音频分别以 `-ss` 重启，不保证毫秒级对齐。
 - 守护进程每帧写入前按 `k/fps` 墙钟节拍；解码落后会直接写最新帧（渲染器丢中间帧），长时间落后时音画会偏移。
 - 应用文字清洗会丢弃字库没有的字符（表情符号等），不在常用字表/预览数据中的生僻字同样会被丢弃。
@@ -367,7 +394,7 @@ node kit/tools/test_bilibili.js --preview
 
 | 文件 | 作用 |
 |---|---|
-| `app.json` | 应用标识、`bar:false`、`head:false`、`fullSrc:{0,0,1600,424}`、设置（含弹幕）、`internet`、`requires`、车速与音频管理器信号声明 |
+| `app.json` | 应用标识、`bar:false`、`head:false`、`fullSrc:{0,0,1600,424}`、设置（含默认 native 音频与弹幕）、`internet`、`requires`、车速与音频管理器信号声明 |
 | `main.js` | 入口与状态机：列表/详情/推荐/弹幕/登录/播放流程、安全门、轮询、绘制循环（弹幕动画约 45ms 重绘） |
 | `bili.js` | Node 内置模块实现的 B 站客户端：Cookie（多文件镜像保存/加载）、WBI 签名、接口、playurl、相关推荐、弹幕 XML（deflate/raw DEFLATE 兼容）、网络重试与错误归类 |
 | `ui.js` | 全部画面绘制与可点击区域（1600×424 新布局、左侧设置齿轮、720×405 视频、弹幕布局/滚动/描边、简介下方控制、推荐列表） |
@@ -380,8 +407,9 @@ node kit/tools/test_bilibili.js --preview
 | `bilibili-cjk.json` | 应用专用中文字库（脚本生成，40px、Medium 500、3043 字形，约 1.55 MiB） |
 | `common2500.txt` | 《现代汉语常用字表》常用字（2500 字），字库烘焙输入 |
 | `icon.png` | 应用图标 |
-| `../../tools/bilibili-player/biliplay.py` | 播放器守护进程 0.1.4（ffmpeg、I420 帧文件、ALSA、mix 暂停/恢复音乐环探测、音频自动重连、控制 Socket） |
-| `../../tools/bilibili-player/alsa_play.py` | ALSA 播放助手（来自 iconix-audiod，MIT） |
+| `../../tools/bilibili-player/biliplay.py` | 播放器守护进程 0.2.0（ffmpeg、I420 帧文件、native/mix/overlay 音频、音频自动重连、控制 Socket） |
+| `../../tools/bilibili-player/native_focus.js` | ID8 原生媒体焦点 helper（DynamicMediaPlayer getAudioFocus/releaseFocus、焦点丢失监测，Node 8、车机 `someip.node`） |
+| `../../tools/bilibili-player/alsa_play.py` | ALSA 播放助手（来自 iconix-audiod，MIT；新增 native 8 声道映射） |
 | `../../tools/bilibili-player/ffmpeg` | FFmpeg 7.1.5 静态 x86-64 二进制（LGPL-2.1+，OpenSSL 1.1.1） |
 | `../../tools/bilibili-player/test_fake_ffmpeg.py` | 测试用假 ffmpeg（不安装到车机） |
 | `../../kit/runtime/record.js` / `display.js` / `renderd.js` / `mgu.js` / `canvas.js` | Kit 视频渲染（op 19、VIDEO、能力检测）、原生像素图像（IMAGE(10)、op 18 圆角、预乘）、`screens[].fullSrc` 自定义内容框、`bar:false` 无底栏焦点、`head:false` 隐藏顶栏（保留原生 GPU）与 `Display.openSettings()` |

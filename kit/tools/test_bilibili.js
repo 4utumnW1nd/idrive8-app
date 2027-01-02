@@ -32,6 +32,17 @@ const QR = app('kit/qr');
 const NOW = 1800000000000;
 
 assert.strictEqual(spec.id, 'bilibili');
+{
+  const appJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'apps', 'bilibili', 'app.json'), 'utf8'));
+  const playerJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'tools', 'bilibili-player', 'component.json'), 'utf8'));
+  const audioSetting = appJson.settings.filter((s) => s.key === 'audio')[0];
+  assert.strictEqual(audioSetting.default, 'native', 'ID8 默认音频输出应为车机原生媒体');
+  assert.strictEqual(audioSetting.reset, '0.7.0', '升级到 0.7.0 时应一次性迁移旧的音频输出设置');
+  assert(audioSetting.options.some((o) => o[0] === 'native') && audioSetting.options.some((o) => o[0] === 'mix') &&
+    audioSetting.options.some((o) => o[0] === 'overlay'), '应同时保留 native / mix / overlay 选项');
+  assert.strictEqual(appJson.requires['bilibili-player'], playerJson.version, '应用应要求当前 Bilibili Player 版本');
+  assert(playerJson.files.some((f) => f.path === 'native_focus.js'), '播放器工具应安装 native_focus.js');
+}
 
 /* ---------- Kit：ID8 上的实际放置与 fullSrc 覆盖面板缩放 ---------- */
 function testKitPlacement() {
@@ -880,23 +891,26 @@ async function testStateMachine() {
     assert(key('hero-search'), '推荐视频返回后不在搜索结果');
     await press('hero-search');
 
-    // 播放（默认 mix）：没有 CarPlay / Android Auto 音乐流时只播放画面，不再自动回退叠加通道。
+    // 播放（默认 native）：由播放器申请车机媒体焦点并直接写 SmartX，不探测手机音乐，也不连接叠加通道。
     const connectsBeforeNoMusic = routeState.connects;
     await press('primary');
     await flush(12); await frame();
     assert.strictEqual(reqCount('play'), 1, '没有向播放器发送 play');
+    assert.strictEqual(reqCount('audio_probe'), 0, 'native 模式不应探测 CarPlay / Android Auto 音乐流');
     const p1 = playerState.lastPlay;
     assert.strictEqual(p1.videoUrl, 'http://127.0.0.1:45999/media/video');
-    assert.strictEqual(p1.audioUrl, '');
-    assert.strictEqual(p1.audioDevice, 'off');
+    assert.strictEqual(p1.audioUrl, 'http://127.0.0.1:45999/media/audio');
+    assert.strictEqual(p1.audioDevice, 'native');
     assert.strictEqual(p1.headers.Referer, 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid);
     assert(p1.decodeWidth % 2 === 0 && p1.decodeHeight % 2 === 0 && p1.decodeHeight <= 480, '解码尺寸应取偶数且不超过设置高度: ' + p1.decodeWidth + 'x' + p1.decodeHeight);
     assert(!p1.proxy, '媒体代理改走本机 HTTP，播放请求不应再传 proxy 字段');
     const vh = 'https://www.bilibili.com/video/' + fixtures.search.items[0].bvid;
     assert(proxyRoutes && proxyRoutes.video && proxyRoutes.video.urls[0] === 'https://v.example.invalid/video.m4s' &&
       proxyRoutes.video.headers.Referer === vh, '媒体代理未收到视频上游路由/请求头: ' + JSON.stringify(proxyRoutes && proxyRoutes.video));
-    assert(!proxyRoutes.audio, '没有音乐流时不应把音频上游交给代理');
-    assert.strictEqual(routeState.connects, connectsBeforeNoMusic, '默认 mix 无音乐流时不应连接叠加通道');
+    assert(proxyRoutes.audio && proxyRoutes.audio.urls[0] === 'https://a.example.invalid/audio.m4s',
+      'native 模式应把音频上游交给本地代理');
+    assert.strictEqual(routeState.connects, connectsBeforeNoMusic, '默认 native 不应连接叠加通道');
+    assert(lastLabels.indexOf('音频连接中…') < 0, 'native 模式不应显示叠加通道连接提示');
     assert.strictEqual(p1.fps, 24);
     assert.strictEqual(playurls[0].qn, 32, '默认 480P 应请求 qn=32');
     // 状态轮询应把阶段推进到 playing
@@ -977,7 +991,7 @@ async function testStateMachine() {
     handlers.BTN_BACK(); await flush(8); await frame();
     assert(key('hero-search'), '第二次返回后不在搜索结果');
 
-    // 默认 mix 模式：探测到 CarPlay 音乐流时直接混入音乐流，不建立叠加通道连接，也不显示音频连接中提示。
+    // mix 模式：探测到 CarPlay 音乐流时直接混入音乐流，不建立叠加通道连接，也不显示音频连接中提示。
     settings.values.audio = 'mix';
     playerState.mixActive = ['CarPlayMain_CF_48_STEREO'];
     await press('hero-search');
@@ -1066,6 +1080,23 @@ const realDelay = (ms) => new Promise((r) => setTimeout(r, ms));
 async function testPlayerDaemon() {
   const py = findPython();
   if (!py) { console.log('Bilibili player daemon test skipped (no Python)'); return; }
+  // ID8 原生媒体端口：立体声必须写入 8 声道输出的第 3、4 声道，其余保持静音。
+  {
+    const alsa = path.join(repoRoot, 'tools', 'bilibili-player', 'alsa_play.py').replace(/\\/g, '/');
+    const code = [
+      'import importlib.util, struct',
+      'spec = importlib.util.spec_from_file_location("alsa_play", ' + JSON.stringify(alsa) + ')',
+      'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)',
+      'out = m.map_native_frames(struct.pack("<4h", 100, -200, 300, -400), 2)',
+      'v = struct.unpack("<16h", out)',
+      'assert v == (0,0,100,-200,0,0,0,0,0,0,300,-400,0,0,0,0), v',
+      'assert len(m.map_native_frames(b"", 0)) == 0',
+      'print("native-map-ok")'
+    ].join('\n');
+    const res = cp.spawnSync(py.cmd, py.prefix.concat(['-c', code]), { timeout: 8000, encoding: 'utf8' });
+    assert.strictEqual(res.status, 0, 'native 声道映射测试失败: ' + (res.stderr || res.stdout));
+    assert(/native-map-ok/.test(String(res.stdout || '')), 'native 声道映射测试无输出');
+  }
   const daemon = path.join(repoRoot, 'tools', 'bilibili-player', 'biliplay.py');
   const fake = path.join(repoRoot, 'tools', 'bilibili-player', 'test_fake_ffmpeg.py');
   const frameFile = path.join(os.tmpdir(), 'bili-test-frame-' + process.pid);
@@ -1075,7 +1106,7 @@ async function testPlayerDaemon() {
   const port = await freePort();
   try { fs.unlinkSync(frameFile); } catch (e) { /* ignore */ }
   const child = cp.spawn(py.cmd, py.prefix.concat([daemon, '--tcp', '127.0.0.1:' + port, '--frame', frameFile, '--ffmpeg', ffmpegCmd, '--status', statusFile]), {
-    env: Object.assign({}, process.env, { FAKE_FRAMES: '30', FAKE_AUDIO_CHUNKS: '4', PYTHONIOENCODING: 'utf-8', BILIPLAY_AUDIO_RETRIES: '0' }),
+    env: Object.assign({}, process.env, { FAKE_FRAMES: '30', FAKE_AUDIO_CHUNKS: '4', PYTHONIOENCODING: 'utf-8', BILIPLAY_AUDIO_RETRIES: '0', BILIPLAY_NODE: path.join(repoRoot, 'no-such-node-for-tests') }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let out = '';
@@ -1182,6 +1213,23 @@ async function testPlayerDaemon() {
     assert(mixStatus.state === 'playing' || mixStatus.state === 'ended', 'mix 模式音频失败不应影响视频解码: ' + JSON.stringify(mixStatus));
     assert.strictEqual(mixStatus.source, 'mix:CarPlayMain_CF_48_STEREO', '音频源应记录为 CarPlay mix: ' + JSON.stringify(mixStatus));
     assert.strictEqual(mixStatus.audio, 'error', '无 /dev/shm 的测试环境下 mix 音频应报错: ' + JSON.stringify(mixStatus));
+    assert((await client.send({ op: 'stop' })).ok);
+
+    // native 模式：测试环境没有车机节点和 ALSA → 音频应报错，但视频照常解码。
+    const nativePlay = await client.send({
+      op: 'play', id: 'native-1', videoUrl: 'https://example.invalid/video', audioUrl: 'https://example.invalid/audio',
+      headers: {}, audioDevice: 'native', decodeWidth: 160, decodeHeight: 96, fps: 20, duration: 6, startAt: 0
+    });
+    assert(nativePlay && nativePlay.ok, 'native 模式 play 应返回 ok: ' + JSON.stringify(nativePlay));
+    let nativeStatus = null;
+    for (let i = 0; i < 30; i++) {
+      await realDelay(100);
+      nativeStatus = await client.send({ op: 'status' });
+      if (nativeStatus.audio === 'error' || nativeStatus.state === 'ended' || nativeStatus.state === 'error') break;
+    }
+    assert(nativeStatus.state === 'playing' || nativeStatus.state === 'ended', 'native 模式音频失败不应影响视频解码: ' + JSON.stringify(nativeStatus));
+    assert.strictEqual(nativeStatus.source, 'native', 'native 模式应记录 audio source=native: ' + JSON.stringify(nativeStatus));
+    assert.strictEqual(nativeStatus.audio, 'error', '测试环境缺少车机节点时 native 音频应报错: ' + JSON.stringify(nativeStatus));
     assert((await client.send({ op: 'stop' })).ok);
 
     // 非法尺寸与失败 URL

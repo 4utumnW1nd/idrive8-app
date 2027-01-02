@@ -535,7 +535,7 @@ mgu.run({
         const full = d.full || v;
         if (!full.cid) throw new Error('缺少视频 cid，无法获取播放地址');
         const q = QUALITY[String(setting('quality', '480'))] || QUALITY['480'];
-        const audioPref = String(setting('audio', 'mix'));
+        const audioPref = String(setting('audio', 'native'));
         // 音乐流探测与 playurl 并行，省掉启动时约 0.6 秒的串行等待。
         let probePromise = null;
         if (audioPref === 'mix') {
@@ -551,9 +551,9 @@ mgu.run({
         let dw = even(srcW * dh / srcH); if (dw < 16) dw = 16;
         if (dh > 2048) dh = 2048;
         if (dw > 2048) dw = 2048;
-        // 音频模式：默认 mix（混入正在播放的 CarPlay / Android Auto 音乐流，48 kHz 立体声效果，不压低音乐）。
-        // 探测不到活动音乐流时不再自动回退叠加通道：本车（以及模拟声浪）的叠加通道无法出声，
-        // 以前那 20 秒一次的 AM connect 只会制造“是不是在等音频通道”的假象。要叠加请在设置里明确选择 overlay。
+        // 音频模式：ID8 默认 native，由 root 播放器取得 DynamicMediaPlayer 的媒体焦点并写 SmartX
+        // 动态媒体端口，不依赖手机音乐。mix 仍可在有 CarPlay / Android Auto 音乐时手动选用。
+        // overlay 保留作旧固件兼容；探测不到音乐流时不再自动回退到它。
         let useAudio = false, mixChannel = null;
         if (audioPref !== 'off' && pu.audio && pu.audio.url) {
           if (audioPref === 'mix') {
@@ -573,6 +573,10 @@ mgu.run({
             st.audioRouteReady = true;
             st.playback.message = '正在混入当前音乐流…'; st.dirty = true;
             markNotice('音频将混入当前 ' + (mixChannel.indexOf('CarPlay') >= 0 ? 'CarPlay' : 'Android Auto') + ' 音乐流');
+          } else if (audioPref === 'native') {
+            st.audioRouteReady = true;
+            st.playback.message = '正在申请车机媒体焦点…'; st.dirty = true;
+            markNotice('音频将使用车机原生媒体播放（会暂停手机音乐）');
           } else {
             st.playback.message = '正在连接音频通道（约需数秒）…'; st.dirty = true;
             markNotice('正在连接音频通道（约需数秒）…');
@@ -597,7 +601,7 @@ mgu.run({
           op: 'play', id: token, title: full.title || v.title || '',
           videoUrl: px.url('video'), audioUrl: audioOn ? px.url('audio') : '',
           headers: vh,
-          audioDevice: audioOn ? (mixChannel ? 'mix:' + mixChannel : AUDIO_DEVICE) : 'off',
+          audioDevice: audioOn ? (mixChannel ? 'mix:' + mixChannel : (audioPref === 'native' ? 'native' : AUDIO_DEVICE)) : 'off',
           decodeWidth: dw, decodeHeight: dh, fps: Number(setting('fps', '24')) || 24,
           duration: Number(pu.timelength ? pu.timelength / 1000 : 0) || Number(full.duration) || 0,
           startAt: 0
@@ -607,7 +611,7 @@ mgu.run({
         if (!res || !res.ok) throw new Error((res && res.error) || '播放器没有响应');
         st.playback.width = dw; st.playback.height = dh; st.playback.at = Date.now();
         log.info('bilibili: play ' + v.bvid + ' in ' + (Date.now() - t0) + ' ms; audio=' +
-          (useAudio ? (mixChannel ? 'mix:' + mixChannel : 'overlay') : 'off'));
+          (useAudio ? (mixChannel ? 'mix:' + mixChannel : (audioPref === 'native' ? 'native' : 'overlay')) : 'off'));
       } catch (e) {
         const cur = st.playback;
         if (cur && cur.token === token) {
@@ -719,7 +723,7 @@ mgu.run({
       if (s.audio === 'on' && (!pb.audio || pb.audioError)) {
         pb.audio = true; pb.audioError = false; pb.message = '';
         const src = String(s.source || '');
-        if (src.indexOf('mix:') === 0) {
+        if (src.indexOf('mix:') === 0 || src === 'native') {
           st.audioRouteReady = true;
         } else if (src.indexOf('alsa:') === 0) {
           st.audioRouteReady = false;

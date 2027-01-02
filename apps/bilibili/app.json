@@ -3,13 +3,13 @@
   "title": "哔哩哔哩",
   "description": "浏览 B 站热门、排行榜和热搜（带真实封面），扫码登录账号，停车时播放视频。需安装 Bilibili Player 组件。",
   "storeLanguage": "zh-CN",
-  "version": "0.6.0",
+  "version": "0.7.1",
   "vendor": "custom",
   "loggingId": "BILI",
   "mguHmi": ["ID8"],
   "internet": true,
   "requires": {
-    "bilibili-player": "0.1.4"
+    "bilibili-player": "0.2.0"
   },
   "signals": {
     "de.bmw.infotainment.vehicle.Vehicle2": {
@@ -18,7 +18,7 @@
     "org.genivi.am.commandinterface.CommandControl": {
       "_instances": "1",
       "_methods": ["connect", "disconnect", "getListMainConnections"],
-      "_broadcasts": ["volumeChanged", "mainVolumeChanged", "sinkVolumeChanged"],
+      "_broadcasts": ["volumeChanged", "sinkMuteStateChanged", "mainSinkSoundPropertyChanged"],
       "_optional": "BMW 音频管理器叠加通道：把播放器声音接到扬声器"
     }
   },
@@ -88,11 +88,12 @@
       "key": "audio",
       "label": "音频输出",
       "type": "choice",
-      "default": "mix",
-      "reset": "0.3.1",
+      "default": "native",
+      "reset": "0.7.0",
       "options": [
+        ["native", "车机原生媒体（推荐，不依赖手机音乐）"],
         ["mix", "混入音乐流（CarPlay / Android Auto）"],
-        ["overlay", "叠加通道（24 kHz 单声道）"],
+        ["overlay", "叠加通道（旧，24 kHz 单声道）"],
         ["off", "关闭（仅画面）"]
       ]
     },

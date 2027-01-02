@@ -56,7 +56,7 @@ class OverlayRoute {
     this.am = await this.signals.proxy(AM, INSTANCE);
     // 与 iconix_sounds 的 car_route 一样：开机初期先完成订阅，音频管理器接口才开始接受调用。
     if (typeof this.signals.on === 'function') {
-      ['volumeChanged', 'mainVolumeChanged', 'sinkVolumeChanged'].forEach((n) => {
+      ['volumeChanged', 'sinkMuteStateChanged', 'mainSinkSoundPropertyChanged'].forEach((n) => {
         try { Promise.resolve(this.signals.on(this.am, n, () => {}, this.log)).catch(() => {}); } catch (e) { /* 当前环境缺少该广播时忽略。 */ }
       });
     }

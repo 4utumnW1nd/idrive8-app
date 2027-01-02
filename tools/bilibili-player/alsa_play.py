@@ -16,6 +16,7 @@ import os
 import re
 import select
 import signal
+import subprocess
 import struct
 import sys
 import time
@@ -34,6 +35,10 @@ SND_PCM_ACCESS_RW_INTERLEAVED = 3
 EPIPE = 32
 ESTRPIPE = 86
 SND_PCM_STATE_PREPARED = 2
+NATIVE_PORT = 'plug:smartx:MediaSink_AudioOut_Front_CF_48_COMBINED_STEREO_MULTICHANNEL'
+NATIVE_CHANNELS = 8
+NATIVE_LEFT = 2
+NATIVE_RIGHT = 3
 
 
 def load_alsa():
@@ -108,6 +113,124 @@ def open_pcm(lib, dev, rate, latency_us, channels=2):
         lib.snd_pcm_close(h)
         return None, 'set_params: ' + err(lib, r)
     return h, None
+
+
+def map_native_frames(data, frames, channels=2):
+    """Map stereo S16LE into BMW ID8's 8-channel dynamic media port.
+
+    The SmartX port accepts 8 interleaved channels but plays only channel pairs
+    2 and 3 (zero based).  The source is stereo S16LE, so channels 2/3 receive
+    its left/right samples and all other channels stay silent.
+    """
+    if channels != 2:
+        raise ValueError('native media port needs stereo input')
+    if len(data) < frames * 4:
+        raise ValueError('short stereo frame buffer')
+    out = bytearray(frames * 2 * NATIVE_CHANNELS)
+    if frames:
+        out[NATIVE_LEFT * 2::NATIVE_CHANNELS * 2] = data[0:frames * 4:4]
+        out[NATIVE_LEFT * 2 + 1::NATIVE_CHANNELS * 2] = data[1:frames * 4:4]
+        out[NATIVE_RIGHT * 2::NATIVE_CHANNELS * 2] = data[2:frames * 4:4]
+        out[NATIVE_RIGHT * 2 + 1::NATIVE_CHANNELS * 2] = data[3:frames * 4:4]
+    return bytes(out)
+
+
+def start_native_focus():
+    """Ask mediaapp's DynamicMediaPlayer for audio focus; return its child process."""
+    node = os.environ.get('BILIPLAY_NODE') or '/usr/bin/node'
+    script = os.environ.get('BILIPLAY_FOCUS_SCRIPT') or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'native_focus.js')
+    try:
+        proc = subprocess.Popen([node, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=None, universal_newlines=True, bufsize=1)
+    except OSError as e:
+        sys.stderr.write('alsa_play: native focus start: %s\n' % e)
+        sys.stderr.flush()
+        return None
+    deadline = time.monotonic() + 22.0
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                # Drain what was printed before it exited.
+                line = proc.stdout.readline() if proc.stdout else ''
+                if line:
+                    sys.stderr.write('alsa_play: native focus: %s' % line)
+                sys.stderr.write('alsa_play: native focus exited %s\n' % proc.returncode)
+                sys.stderr.flush()
+                stop_native_focus(proc)
+                return None
+            ready = select.select([proc.stdout], [], [], 0.25)[0]
+            if not ready:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                sys.stderr.write('alsa_play: native focus: %s' % line)
+                sys.stderr.flush()
+                continue
+            event = msg.get('event')
+            if event == 'ready':
+                sys.stderr.write('alsa_play: native focus ready (%s, %s)\n' %
+                                 (msg.get('status'), msg.get('connection')))
+                sys.stderr.flush()
+                return proc
+            if event == 'error':
+                sys.stderr.write('alsa_play: native focus error: %s\n' % msg.get('error'))
+                sys.stderr.flush()
+                stop_native_focus(proc)
+                return None
+        sys.stderr.write('alsa_play: native focus timed out\n')
+        sys.stderr.flush()
+        stop_native_focus(proc)
+        return None
+    except KeyboardInterrupt:
+        stop_native_focus(proc)
+        raise
+
+
+def stop_native_focus(proc):
+    """Release the focus token (stdin release) and reap the helper."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                proc.stdin.write('release\n')
+                proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.6)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=0.4)
+                    except Exception:
+                        pass
+        else:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+    finally:
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
 
 
 def realtime():
@@ -296,13 +419,14 @@ class Gain:
         return b''.join(out)
 
 
-def cmd_play(dev, rate, latency_us=200000, channels=2):
+def cmd_play(dev, rate, latency_us=200000, channels=2, port_channels=None, native_map=False, focus=None):
     lib = load_alsa()
     smartx_lock(dev)
-    h, e = open_pcm(lib, dev, rate, latency_us, channels=channels)
+    port_ch = int(port_channels or channels)
+    h, e = open_pcm(lib, dev, rate, latency_us, channels=port_ch)
     if not h and latency_us > 30000:
         # 通道不接受较大缓冲，退回较小缓冲。
-        h, e = open_pcm(lib, dev, rate, 30000, channels=channels)
+        h, e = open_pcm(lib, dev, rate, 30000, channels=port_ch)
     if not h:
         sys.stderr.write('alsa_play: %s (%s)\n' % (e, dev))
         sys.stderr.flush()
@@ -314,9 +438,10 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
     if rp is not None:
         rt += ', Dienst ' + rp
     sys.stderr.write('alsa_play: spielt auf %s mit %d Hz, %d Kanal/Kanäle, Puffer %d ms, Periode %d ms, Echtzeit %s\n' % (
-        dev, rate, channels, bsize.value * 1000 // max(1, rate), psize.value * 1000 // max(1, rate), rt))
+        dev, rate, port_ch, bsize.value * 1000 // max(1, rate), psize.value * 1000 // max(1, rate), rt))
     sys.stderr.flush()
     frame_bytes = 2 * channels
+    out_frame_bytes = 2 * port_ch
     chunk = 1024 * frame_bytes
     pending = b''
     # 通过标准输出向 engine.js 回报 P <已播放帧数>，让服务只补足所需数据。没有反馈时管道中可能积压约 1 秒的音频。
@@ -339,9 +464,17 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
     # 通过 underrun 告知服务加大预写量。
     guard = max(1, rate * 12 // 1000)          # 缓冲剩余不足 12 毫秒就补入静音。
     fill_n = max(1, rate * 10 // 1000)         # 每次补 10 毫秒。
-    zeros = bytes(fill_n * frame_bytes)
+    zeros = bytes(fill_n * out_frame_bytes)
     conceal = Conceal(rate, channels)
     gain = Gain(rate, channels)
+
+    def map_out(data, frames):
+        if native_map:
+            return map_native_frames(data, frames, channels=channels)
+        if port_ch != channels:
+            raise ValueError('unsupported channel mapping')
+        return data
+
     fd = sys.stdin.fileno()
     fills = 0
     stalled = False
@@ -353,6 +486,12 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
             own += w
     try:
         while True:
+            if focus is not None:
+                rc = focus.poll()
+                if rc is not None:
+                    sys.stderr.write('alsa_play: native focus lost (helper exit %s)\n' % rc)
+                    sys.stderr.flush()
+                    return 3
             if total > 0:
                 d = delay.value if lib.snd_pcm_delay(h, ctypes.byref(delay)) >= 0 else 0
                 wait = max(0.002, (d - guard) / float(rate))
@@ -368,7 +507,8 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
                         delay.value = 0
                     if delay.value < guard:
                         conceal.start()
-                        w = lib.snd_pcm_writei(h, gain.run(conceal.fill(fill_n).tobytes()), fill_n)
+                        w = lib.snd_pcm_writei(
+                            h, map_out(gain.run(conceal.fill(fill_n).tobytes()), fill_n), fill_n)
                         if w > 0:
                             total += w
                             own += w
@@ -392,9 +532,10 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
             raw = conceal.join(data[:n * frame_bytes])
             gain.poll()
             buf = gain.run(raw)
+            mapped = map_out(buf, n)
             off = 0
             while off < n:
-                w = lib.snd_pcm_writei(h, buf[off * frame_bytes:], n - off)
+                w = lib.snd_pcm_writei(h, mapped[off * out_frame_bytes:], n - off)
                 if w < 0:
                     if w in (-EPIPE, -ESTRPIPE) and conceal.audible():
                         sys.stderr.write('underrun!!!\n')
@@ -408,6 +549,7 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
                     conceal.start()
                     conceal.pos = conceal.fade
                     buf = buf[:off * frame_bytes] + conceal.join(buf[off * frame_bytes:])
+                    mapped = map_out(buf, n)
                     continue
                 off += w
                 total += w
@@ -419,6 +561,20 @@ def cmd_play(dev, rate, latency_us=200000, channels=2):
         release_parent(rp, gain)
         lib.snd_pcm_close(h)
     return 0
+
+
+def cmd_native(rate=48000):
+    """ID8: hold DynamicMediaPlayer focus and write stereo PCM to dynamic media port."""
+    focus = start_native_focus()
+    if focus is None:
+        return 2
+    try:
+        return cmd_play(NATIVE_PORT, rate, 200000, 2, port_channels=NATIVE_CHANNELS,
+                        native_map=True, focus=focus)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        stop_native_focus(focus)
 
 
 class RingError(Exception):
@@ -865,6 +1021,8 @@ if __name__ == '__main__':
             sys.exit(cmd_play(a[1], int(a[2]), int(a[3]) if len(a) > 3 else 200000, int(a[4]) if len(a) > 4 else 2))
         elif len(a) >= 2 and a[0] == 'mix':
             sys.exit(cmd_mix(a[1], int(a[2]) if len(a) > 2 else 24000))
+        elif a and a[0] == 'native':
+            sys.exit(cmd_native(int(a[1]) if len(a) > 1 else 48000))
         elif a and a[0] == 'rings':
             cmd_rings()
         else:

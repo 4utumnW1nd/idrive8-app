@@ -6,14 +6,17 @@
   - 控制 Socket（默认 /run/bilibili-player/ctl.sock，0666）：一行一个 JSON 请求与响应；
   - 视频：ffmpeg 解码为 rawvideo I420，按 fps 节奏写入 /dev/shm/mgu-video-bili
     （mgu-render 视频协议：64 字节头 + 3 个槽的 I420 环形缓冲）；
-  - 音频：另一个 ffmpeg 解码为 S16LE，经 alsa_play.py 写入 plug:smartx:<叠加通道>；
-    是否把该通道接到扬声器由应用的 audio_route.js 通过音频管理器完成；
+  - 音频：另一个 ffmpeg 解码为 S16LE，经 alsa_play.py 写入 SmartX：
+      * mix:<通道>：混入 CarPlay / Android Auto 音乐环形缓冲；
+      * native：向 DynamicMediaPlayer 申请媒体焦点，再写 ID8 的动态媒体 8 声道端口；
+      * smartx:<叠加通道>：由应用的 audio_route.js 通过音频管理器接到扬声器；
   - 暂停/继续用停止读取 + SIGSTOP/SIGCONT；跳转通过重新启动带 -ss 的 ffmpeg 实现。
 
 请求：
   {"op":"ping"} / {"op":"status"}
   {"op":"play","id":"...","videoUrl":"...","audioUrl":"...","headers":{"Referer":"...","User-Agent":"..."},
-   "audioDevice":"smartx:Media_Overlay_Converter_Source_CF_24_MONO" 或 "off",
+   "audioDevice":"native"、"mix:CarPlayMain_CF_48_STEREO"、
+     "smartx:Media_Overlay_Converter_Source_CF_24_MONO" 或 "off",
    "decodeWidth":854,"decodeHeight":480,"fps":24,"duration":405,"startAt":0}
   {"op":"pause"} / {"op":"resume"} / {"op":"seek","to":12.5} / {"op":"stop"}
 
@@ -32,7 +35,7 @@ import struct
 import sys
 import time
 
-VERSION = '0.1.4'
+VERSION = '0.2.0'
 MAGIC = 0x4656474D          # 'MGVF'
 NSLOT = 3
 HDR = 64
@@ -395,7 +398,9 @@ class Player:
         self.stderr_tasks.append(t)
 
     async def _start_audio_mode(self, gen, dev, start=None):
-        if dev.startswith('mix:'):
+        if dev == 'native':
+            await self._start_native(gen, start)
+        elif dev.startswith('mix:'):
             await self._start_mix(gen, dev[4:], start)
         else:
             await self._start_audio(gen, dev, start)
@@ -460,6 +465,29 @@ class Player:
         self.audio_source = 'mix:' + channel
         self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, 'mix:' + channel, epoch))
         log('audio mix -> %s (24 kHz stereo input, from %.2fs)' % (channel, start or 0.0))
+
+    async def _start_native(self, gen, start=None):
+        """ID8: hold DynamicMediaPlayer focus and write 48 kHz stereo PCM to SmartX 8ch."""
+        epoch = self._audio_generation()
+        rate, channels = 48000, 2
+        ffa = await asyncio.create_subprocess_exec(
+            *self._audio_args(rate, channels, start), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self._ff_env())
+        self.audio_procs.append(ffa)
+        self._drain('audio-ffmpeg', ffa.stderr)
+        alsa = await asyncio.create_subprocess_exec(
+            sys.executable, self.alsa, 'native', str(rate),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        self.audio_procs.append(alsa)
+        self._drain('alsa-native', alsa.stderr)
+        if gen != self.gen or epoch != self.audio_epoch:
+            await self._stop_proc(ffa)
+            await self._stop_proc(alsa)
+            return
+        self._hold_if_paused(ffa, alsa)
+        self.audio = 'on'
+        self.audio_source = 'native'
+        self.audio_task = asyncio.ensure_future(self._audio_loop(gen, ffa, alsa, 'native', epoch))
+        log('audio native -> ID8 dynamic media (48 kHz stereo input, from %.2fs)' % (start or 0.0))
 
     async def _audio_backoff(self, gen, epoch, delay):
         """等待重启；期间若暂停、换视频或停止则不占用额外资源。"""
