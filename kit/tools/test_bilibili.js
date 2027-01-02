@@ -13,6 +13,7 @@ const os = require('os');
 const net = require('net');
 const http = require('http');
 const cp = require('child_process');
+const zlib = require('zlib');
 const root = path.resolve(__dirname, '../../dist/bilibili/source/javascript');
 const repoRoot = path.resolve(__dirname, '../..');
 const app = (name) => require(path.join(root, name));
@@ -60,6 +61,24 @@ function testKitPlacement() {
 testKitPlacement();
 
 assert(fonts.has('cjk'), '缺少中文字库');
+// 中文图集必须与 Kit 默认字库（模拟声浪等）同为中粗字重 Medium 500。
+// Noto Sans SC 是可变字体，未设置轴时 Pillow 默认 Thin(100)，小字笔画抗锯齿后会发虚。
+const cjkAtlas = app('kit/fonts/cjk.json');
+assert.strictEqual(cjkAtlas.weight, 500, '中文图集字重应为 Medium 500，实际 ' + cjkAtlas.weight);
+{
+  const a = cjkAtlas.sizes[0];
+  const alpha = zlib.inflateSync(Buffer.from(a.alpha, 'base64'));
+  let sum = 0, n = 0;
+  for (const ch of '设置播放搜索历史字体测试') {
+    const g = a.glyphs[ch.codePointAt(0)];
+    if (!g || !g[2] || !g[3]) continue;
+    for (let yy = 0; yy < g[3]; yy++) {
+      for (let xx = 0; xx < g[2]; xx++) { sum += alpha[(g[1] + yy) * a.atlasW + g[0] + xx]; n++; }
+    }
+  }
+  const cover = n ? sum / (255 * n) : 0;
+  assert(cover > 0.22 && cover < 0.6, '中文图集笔画覆盖率异常（Thin 约 0.12，Medium 约 0.3）: ' + cover.toFixed(3));
+}
 const cjk = fonts.get('cjk', 32, '哔哩哔哩');
 assert(cjk.glyphs['21734'], '字库缺少「哔」');
 
